@@ -1,15 +1,65 @@
+import { useEffect, type ReactNode } from 'react';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { LoginPage } from '@/pages/LoginPage';
+import { WorkbenchPage } from '@/pages/WorkbenchPage';
+import { useAuthStore } from '@/stores/authStore';
+
+function RequireAuth({ children }: { children: ReactNode }) {
+  const { user, initialized, hydrate } = useAuthStore();
+
+  useEffect(() => {
+    void hydrate();
+  }, [hydrate]);
+
+  if (!initialized) {
+    return (
+      <div
+        className="flex h-full w-full items-center justify-center text-[13px]"
+        style={{ backgroundColor: 'var(--bg-tonal-2)', color: 'var(--fg-muted)' }}
+      >
+        正在校验会话身份…
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <Navigate to="/login" replace />;
+  }
+
+  return <>{children}</>;
+}
+
 export function App() {
   return (
-    <div
-      className="flex h-full w-full items-center justify-center"
-      style={{ backgroundColor: 'var(--bg-tonal-2)', color: 'var(--fg-primary)' }}
-    >
-      <div className="optical-card rounded-[14px] px-6 py-5">
-        <h1 className="text-base font-semibold tracking-tight">Reverie</h1>
-        <p className="mt-1 text-xs" style={{ color: 'var(--fg-muted)' }}>
-          Smoked Optical Workbench — Design System Ready
-        </p>
-      </div>
-    </div>
+    <BrowserRouter>
+      <Routes>
+        <Route path="/login" element={<LoginPage />} />
+        <Route
+          path="/workbench"
+          element={
+            <RequireAuth>
+              <WorkbenchPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/workbench/:projectId"
+          element={
+            <RequireAuth>
+              <WorkbenchPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/workbench/:projectId/:sessionId"
+          element={
+            <RequireAuth>
+              <WorkbenchPage />
+            </RequireAuth>
+          }
+        />
+        <Route path="*" element={<Navigate to="/workbench" replace />} />
+      </Routes>
+    </BrowserRouter>
   );
 }
