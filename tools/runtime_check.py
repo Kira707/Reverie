@@ -1,0 +1,352 @@
+"""Reverie engineering gatekeeper (tools/runtime_check.py).
+
+Verifies runtime invariants, zero Web/ORM import isolation, naming discipline,
+deterministic projection, path security, and an offline multi-step ReAct loop
+without starting any web server or external database.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import sys
+import tempfile
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+# Allow running directly via `python tools/runtime_check.py`.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import httpx
+
+from backend.reverie_runtime.context import RuntimeContext
+from backend.reverie_runtime.events import (
+    AGENT_INTERRUPT,
+    ASSISTANT_MESSAGE,
+    COMPACTION_SUMMARY,
+    CONFIG_SNAPSHOT,
+    CONTEXT_INJECTED,
+    TOOL_RESULT,
+    TURN_END,
+    TURN_ROLLED_BACK,
+    USER_MESSAGE,
+    make_tool_result_data,
+    make_user_message_data,
+)
+from backend.reverie_runtime.llm import (
+    LLMDelta,
+    LLMError,
+    LLMResult,
+    LLMToolCall,
+    LLMUsage,
+    OpenAICompatibleAdapter,
+    ParameterResolver,
+    calculate_cost_usd,
+)
+from backend.reverie_runtime.loop import (
+    InterruptController,
+    load_default_system_prompt,
+    make_default_hook_bus,
+    run_turn,
+)
+from backend.reverie_runtime.sandbox.workspace import PathContainmentError, contained_path
+from backend.reverie_runtime.session import (
+    MemoryEventStore,
+    build_structured_prompt_view,
+    derive_messages,
+)
+from backend.reverie_runtime.session.projection import ORPHAN_TOOL_RESULT_PLACEHOLDER
+from backend.reverie_runtime.tools import (
+    ToolArgumentError,
+    build_default_registry,
+    parse_arguments,
+)
+
+
+class _ScriptedModel:
+    def __init__(self, steps: list[LLMResult]) -> None:
+        self.model_id = "check-model"
+        self.context_window = 128000
+        self._steps = list(steps)
+        self.seen_messages: list[list[dict[str, Any]]] = []
+
+    async def stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        overrides: dict[str, Any] | None = None,
+    ) -> AsyncIterator[LLMDelta]:
+        self.seen_messages.append(messages)
+        result = self._steps.pop(0)
+        if result.content:
+            yield LLMDelta(content_delta=result.content)
+        yield LLMDelta(finish_reason=result.finish_reason, result=result)
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 2048,
+        overrides: dict[str, Any] | None = None,
+    ) -> LLMResult:
+        return self._steps.pop(0)
+
+
+def check_zero_web_or_orm_imports() -> str:
+    runtime_dir = REPO_ROOT / "backend" / "reverie_runtime"
+    forbidden = {
+        "fastapi",
+        "starlette",
+        "sqlalchemy",
+        "redis",
+        "backend.core",
+        "backend.models",
+        "backend.schemas",
+        "backend.services",
+        "backend.routers",
+    }
+    violations: list[str] = []
+    scanned = 0
+    for py_file in sorted(runtime_dir.rglob("*.py")):
+        scanned += 1
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if any(alias.name == f or alias.name.startswith(f"{f}.") for f in forbidden):
+                        violations.append(f"{py_file.relative_to(REPO_ROOT)}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mod = node.module
+                if any(mod == f or mod.startswith(f"{f}.") for f in forbidden):
+                    violations.append(f"{py_file.relative_to(REPO_ROOT)}: from {mod}")
+    assert not violations, f"Forbidden runtime imports detected: {violations}"
+    return f"scanned {scanned} modules under backend/reverie_runtime, 0 violations"
+
+
+def check_legacy_naming_absent() -> str:
+    # Build legacy needles dynamically so this script does not match itself.
+    legacy_terms = ("agent_" + "runtime", "agent-" + "workbench")
+    hits: list[str] = []
+    for root_name in ("backend", "tests", "tools"):
+        root = REPO_ROOT / root_name
+        if not root.exists():
+            continue
+        for fp in root.rglob("*.py"):
+            text = fp.read_text(encoding="utf-8")
+            for term in legacy_terms:
+                if term in text:
+                    hits.append(f"{fp.relative_to(REPO_ROOT)} contains '{term}'")
+    assert not hits, f"Legacy names found: {hits}"
+    return "0 legacy naming regressions"
+
+
+def check_contained_path() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp) / "ws"
+        ws.mkdir()
+        ok = contained_path(ws, "papers/a.md")
+        assert ok.is_relative_to(ws.resolve())
+        for bad in ("../escape", "a/../../b", "/etc/passwd", "C:\\Windows\\win.ini", "x\x00y"):
+            try:
+                contained_path(ws, bad)
+            except PathContainmentError:
+                continue
+            raise AssertionError(f"Path should have been rejected: {bad}")
+    return "blocked traversal, absolute, drive, and NUL inputs"
+
+
+def check_registry_determinism_and_json_diagnostics() -> str:
+    r1 = build_default_registry()
+    r2 = build_default_registry()
+    assert r1.tools_hash() == r2.tools_hash()
+    assert [s["function"]["name"] for s in r1.schemas()] == ["read", "write", "edit", "glob", "grep"]
+
+    parsed = parse_arguments('{"path":"a.py","content":"a\nb"}')
+    assert parsed["content"] == "a\nb"
+    try:
+        parse_arguments('{"path":"a.py","content":"unterminated')
+    except ToolArgumentError as exc:
+        assert "edit" in str(exc)
+    else:
+        raise AssertionError("Expected truncation ToolArgumentError")
+    return f"tools_hash={r1.tools_hash()[:12]}..., dual JSON diagnostics OK"
+
+
+def check_parameter_resolver_and_pricing() -> str:
+    resolved, warnings, _ = ParameterResolver.resolve(
+        "o3-mini", {"max_tokens": 4096, "temperature": 0.5}
+    )
+    assert "max_completion_tokens" in resolved and "temperature" not in resolved and warnings
+    cost = calculate_cost_usd(
+        "deepseek-chat",
+        LLMUsage(prompt_tokens=1_000_000, completion_tokens=500_000, cached_tokens=800_000),
+    )
+    assert abs(cost - (0.2 * 0.27 + 0.8 * 0.07 + 0.5 * 1.10)) < 1e-6
+    return f"o3 mapping & cache-discounted pricing verified (${cost:.4f})"
+
+
+async def check_projection_invariants() -> str:
+    store = MemoryEventStore()
+    sid = "check-proj"
+    await store.append(sid, CONFIG_SNAPSHOT, {"system_prompt": "FROZEN_PREFIX", "tools_hash": "abc"})
+    u1 = await store.append(sid, USER_MESSAGE, make_user_message_data("Q1"))
+    assert u1.data["is_synthetic"] is False
+    await store.append(
+        sid,
+        ASSISTANT_MESSAGE,
+        {
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "name": "write", "arguments": "{}"},
+                {"id": "c2", "name": "read", "arguments": "{}"},
+            ],
+        },
+    )
+    await store.append(
+        sid,
+        TOOL_RESULT,
+        make_tool_result_data(
+            tool_call_id="c1",
+            name="write",
+            content="Wrote file.md",
+            ui_diff="--- a/file.md\n+++ b/file.md\n@@ -0,0 +1 @@\n+hi\n",
+        ),
+    )
+    await store.append(sid, CONTEXT_INJECTED, {"source": "skill", "key": "k", "content": "tail"})
+    u2 = await store.append(sid, USER_MESSAGE, make_user_message_data("Q2_rollback"))
+    await store.append(sid, ASSISTANT_MESSAGE, {"content": "A2_rollback", "tool_calls": []})
+    await store.append(sid, TURN_ROLLED_BACK, {"target_user_seq": u2.seq, "reverted_to_seq": u2.seq - 1})
+
+    log = await store.read(sid)
+    assert [e.seq for e in log] == list(range(len(log)))
+    msgs = derive_messages(log)
+    assert msgs[0] == {"role": "system", "content": "FROZEN_PREFIX"}
+    assert msgs[3] == {"role": "tool", "tool_call_id": "c1", "content": "Wrote file.md"}
+    assert msgs[4] == {"role": "tool", "tool_call_id": "c2", "content": ORPHAN_TOOL_RESULT_PLACEHOLDER}
+    assert all("Q2_rollback" not in str(m.get("content") or "") for m in msgs)
+
+    await store.append(
+        sid,
+        COMPACTION_SUMMARY,
+        {"covers_to_seq": u1.seq, "pruned_calls": ["c1"], "summary": "Summary block"},
+    )
+    log2 = await store.read(sid)
+    msgs2 = derive_messages(log2)
+    assert msgs2[0] == {"role": "system", "content": "FROZEN_PREFIX"}
+    view = build_structured_prompt_view(log2)
+    assert view["blocks"][0]["category"] == "system_core"
+    return "rollback, compaction, static prefix freeze, orphan guard & ui_diff isolation OK"
+
+
+async def check_reasoning_length_guard() -> str:
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=(
+                b'data: {"choices":[{"delta":{"reasoning_content":"..."},"finish_reason":"length"}]}\n\n'
+                b"data: [DONE]\n\n"
+            ),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = OpenAICompatibleAdapter(
+            base_url="https://api.example.com/v1",
+            api_key="sk-x",
+            model_id="deepseek-reasoner",
+            client=client,
+        )
+        try:
+            async for _ in adapter.stream([{"role": "user", "content": "x"}]):
+                pass
+        except LLMError:
+            return "explicit LLMError raised on reasoning-exhausted empty length stop"
+    raise AssertionError("Expected LLMError for length-truncated empty output")
+
+
+async def check_offline_react_loop_and_interrupt() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp)
+        (ws / "big.txt").write_text("line of text\n" * 900, encoding="utf-8")
+        store = MemoryEventStore()
+        model = _ScriptedModel(
+            [
+                LLMResult(
+                    content="Reading big file",
+                    tool_calls=[LLMToolCall(id="tc1", name="read", arguments='{"path":"big.txt","start_line":1,"end_line":900}')],
+                    finish_reason="tool_calls",
+                ),
+                LLMResult(
+                    content="Writing output",
+                    tool_calls=[LLMToolCall(id="tc2", name="write", arguments='{"path":"note.md","content":"hello\\n"}')],
+                    finish_reason="tool_calls",
+                ),
+                LLMResult(content="Done.", finish_reason="stop"),
+            ]
+        )
+        ctx = RuntimeContext(
+            session_id="s-loop",
+            project_id="p-loop",
+            workspace_root=ws,
+            store=store,
+            model=model,
+            tools=build_default_registry(),
+            system_prompt=load_default_system_prompt(),
+            hooks=make_default_hook_bus(),
+        )
+        events = [e async for e in run_turn(ctx, "Inspect big.txt and write note.md")]
+        persisted = await store.read("s-loop")
+        assert len(events) == len(persisted)
+        res_tc1 = next(e for e in persisted if e.type == TOOL_RESULT and e.data["tool_call_id"] == "tc1")
+        assert res_tc1.data["artifacts"] and (ws / res_tc1.data["artifacts"][0]["path"]).exists()
+        res_tc2 = next(e for e in persisted if e.type == TOOL_RESULT and e.data["tool_call_id"] == "tc2")
+        assert "+hello" in res_tc2.data["ui_diff"]
+        assert persisted[-1].type == TURN_END
+
+        # Interrupt check
+        ctrl = InterruptController()
+        ctrl.trigger("cancel")
+        ctx2 = RuntimeContext(
+            session_id="s-int",
+            project_id="p-loop",
+            workspace_root=ws,
+            store=store,
+            model=_ScriptedModel([LLMResult(content="unused")]),
+            tools=build_default_registry(),
+            system_prompt="SYS",
+            interrupt=ctrl,
+        )
+        int_evs = [e async for e in run_turn(ctx2, "stop me")]
+        assert any(e.type == AGENT_INTERRUPT for e in int_evs)
+        assert int_evs[-1].data["stop_reason"] == "interrupted"
+    return "multi-step loop, L3 artifact offload, ui_diff & cooperative interrupt OK"
+
+
+async def main() -> int:
+    checks: list[tuple[str, Any]] = [
+        ("1. Runtime zero Web/ORM imports (AST)", check_zero_web_or_orm_imports),
+        ("2. Naming discipline (no legacy names)", check_legacy_naming_absent),
+        ("3. Workspace path containment", check_contained_path),
+        ("4. ToolRegistry determinism & JSON diagnostics", check_registry_determinism_and_json_diagnostics),
+        ("5. ParameterResolver & cache-aware pricing", check_parameter_resolver_and_pricing),
+        ("6. derive_messages() invariants", check_projection_invariants),
+        ("7. Reasoning empty-output length guard", check_reasoning_length_guard),
+        ("8. Offline ReAct loop, L3 offload & interrupt", check_offline_react_loop_and_interrupt),
+    ]
+
+    passed = 0
+    for name, fn in checks:
+        result = fn()
+        if asyncio.iscoroutine(result):
+            result = await result
+        passed += 1
+        print(f"[PASS] {name}: {result}")
+
+    print(f"\nALL {passed}/{len(checks)} RUNTIME CHECKS PASSED.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(main()))
