@@ -103,6 +103,7 @@ async def send_message(
         mode=payload.mode,
         model_overrides=payload.model_overrides,
         api_key_id=payload.api_key_id,
+        goal_contract=payload.goal_contract,
     )
     return StreamingResponse(
         turn_manager.stream_sse(session_id, after_seq=cursor_seq),

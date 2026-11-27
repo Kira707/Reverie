@@ -67,6 +67,11 @@ class Settings(BaseSettings):
     rerank_api_key: str = ""
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
 
+    # Dynamic skills directory override and optional web search provider credentials.
+    skills_dir: Path | None = None
+    tavily_api_key: str = ""
+    searxng_url: str = ""
+
     @property
     def effective_sandbox_mode(self) -> Literal["worker", "local"]:
         if self.sandbox_mode == "auto":

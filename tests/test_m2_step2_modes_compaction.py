@@ -389,7 +389,7 @@ async def test_three_tier_compaction_l1_l2_deterministic_and_api_route(tmp_path:
                 await client.post(
                     "/api/sessions",
                     headers=headers,
-                    json={"project_id": pid, "title": "Goal Compact", "mode": "goal"},
+                    json={"project_id": pid, "title": "Standard Compact", "mode": "standard"},
                 )
             ).json()["id"]
 
@@ -407,7 +407,14 @@ async def test_three_tier_compaction_l1_l2_deterministic_and_api_route(tmp_path:
             assert body["tier"] == "l2"
             assert "API compacted summary" in body["summary"]
 
-            r_det = await client.get(f"/api/sessions/{sid_api}")
+            sid_goal = (
+                await client.post(
+                    "/api/sessions",
+                    headers=headers,
+                    json={"project_id": pid, "title": "Goal Progress View", "mode": "goal"},
+                )
+            ).json()["id"]
+            r_det = await client.get(f"/api/sessions/{sid_goal}")
             assert r_det.status_code == 200
             assert r_det.json()["goal_progress"] is not None
     await db.dispose()

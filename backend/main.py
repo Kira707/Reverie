@@ -70,6 +70,7 @@ def create_app(
             coordinator=coord,
             quota_service=quota_service,
             project_service=project_service,
+            rag_service=rag_service,
             http_client=http_client,
             model_factory=model_factory,
         )
