@@ -220,7 +220,11 @@ def build_default_registry() -> ToolRegistry:
     return registry
 
 
-def build_runtime_registry(*, include_sandbox: bool = True) -> ToolRegistry:
+def build_runtime_registry(
+    *,
+    include_sandbox: bool = True,
+    include_workflow: bool = True,
+) -> ToolRegistry:
     """Build deterministic multi-module builtin registry sorted by contract filename."""
     from .builtin.fs import HANDLERS as FS_HANDLERS
 
@@ -229,6 +233,10 @@ def build_runtime_registry(*, include_sandbox: bool = True) -> ToolRegistry:
         from .builtin.sandbox_exec import HANDLERS as SANDBOX_HANDLERS
 
         handlers.update(SANDBOX_HANDLERS)
+    if include_workflow:
+        from .builtin.workflow import HANDLERS as WORKFLOW_HANDLERS
+
+        handlers.update(WORKFLOW_HANDLERS)
 
     registry = ToolRegistry()
     registry.load_contracts_and_bind(

@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.core.errors import ConflictError, NotFoundError, ValidationError
 from backend.core.redis import CoordinationBackend
 from backend.models import Project, Session, SessionEventRecord
+from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
 from backend.reverie_runtime.events import (
     AGENT_ERROR,
     ASSISTANT_MESSAGE,
@@ -29,13 +30,18 @@ from backend.reverie_runtime.events import (
     now_ms,
 )
 from backend.reverie_runtime.llm.profiles import match_model_profile
+from backend.reverie_runtime.loop.modes import GoalContract, compute_goal_progress
+from backend.reverie_runtime.loop.runner import load_default_system_prompt
+from backend.reverie_runtime.session.compaction import compact_session as run_compaction
 from backend.reverie_runtime.session.projection import (
     _filter_rolled_back,
     build_structured_prompt_view,
 )
 from backend.reverie_runtime.tools import build_default_registry
 from backend.schemas.sessions import (
+    CompactResponse,
     EventPageResponse,
+    GoalProgressOut,
     PromptBlockOut,
     RollbackResponse,
     SessionCreate,
@@ -306,6 +312,18 @@ class SessionService:
                 if sid == sess.id:
                     own_tokens += tt
 
+        goal_progress: GoalProgressOut | None = None
+        if sess.mode == "goal":
+            raw_contract = (sess.model_overrides_json or {}).get("goal_contract")
+            contract = (
+                GoalContract.from_dict(raw_contract)
+                if isinstance(raw_contract, dict)
+                else GoalContract(objective=sess.title)
+            )
+            own_log = await self._store.read(str(sess.id))
+            gp = compute_goal_progress(own_log, contract)
+            goal_progress = GoalProgressOut(**gp.to_dict())
+
         return SessionDetailOut(
             **self._to_session_out(sess, step_count=own_steps, total_tokens=own_tokens).model_dump(),
             usage=SessionUsageSummary(
@@ -318,6 +336,7 @@ class SessionService:
                 child_session_count=len(child_ids),
             ),
             latest_seq=latest_seq,
+            goal_progress=goal_progress,
         )
 
     async def delete_session(
@@ -438,6 +457,51 @@ class SessionService:
             rolled_back_user_seq=target.seq,
             reverted_to_seq=reverted_to_seq,
             restored_user_text=str(target.data.get("content") or ""),
+        )
+
+    async def compact_session(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        session_id: uuid.UUID,
+        *,
+        keep_hint: str = "",
+        api_key_id: uuid.UUID | None = None,
+        turn_manager: TurnManager,
+    ) -> CompactResponse:
+        sess = await self.get_owned_session(db, user_id, session_id)
+        if sess.status == "running" or turn_manager.is_running_locally(str(sess.id)):
+            raise ConflictError("Cannot compact while a turn is actively running")
+
+        model_override = (sess.model_overrides_json or {}).get("model")
+        adapter = await turn_manager.build_model_adapter(
+            db,
+            user_id,
+            api_key_id=api_key_id,
+            model_override=str(model_override) if model_override else None,
+        )
+        ctx = RuntimeContext(
+            session_id=str(sess.id),
+            project_id=str(sess.project_id),
+            workspace_root=turn_manager.workspace_dir(sess.project_id),
+            store=self._store,
+            model=adapter,
+            tools=build_default_registry(),
+            system_prompt=load_default_system_prompt(),
+            execution_mode=sess.mode,
+            runtime_mode=RuntimeMode.LIVE,
+        )
+        res = await run_compaction(ctx, keep_hint=keep_hint, force=True)
+        sess.updated_at = _utcnow()
+        await db.commit()
+        return CompactResponse(
+            session_id=sess.id,
+            compacted=res.compacted,
+            tier=res.tier,
+            covers_to_seq=res.covers_to_seq,
+            pruned_count=len(res.pruned_calls),
+            estimated_saved_tokens=res.estimated_saved_tokens,
+            summary=res.summary,
         )
 
     async def get_events_page(

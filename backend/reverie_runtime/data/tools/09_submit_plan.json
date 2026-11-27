@@ -1,0 +1,31 @@
+{
+  "name": "submit_plan",
+  "description": "Submit a concrete execution plan in Plan Mode and pause for human approval. Once approved, write and execution tools unlock.",
+  "permission": "read",
+  "stops_turn": false,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "title": {
+        "type": "string",
+        "description": "Concise title of the proposed plan."
+      },
+      "steps": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Ordered actionable implementation or research steps."
+      },
+      "risks": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Optional list of key risks, assumptions, or rollback notes."
+      }
+    },
+    "required": ["title", "steps"],
+    "additionalProperties": false
+  }
+}

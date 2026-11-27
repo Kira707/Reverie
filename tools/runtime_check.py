@@ -48,9 +48,13 @@ from backend.reverie_runtime.llm import (
     calculate_cost_usd,
 )
 from backend.reverie_runtime.loop import (
+    GoalContract,
+    HookBus,
     InterruptController,
+    attach_mode_hooks,
     load_default_system_prompt,
     make_default_hook_bus,
+    resume_turn,
     run_turn,
 )
 from backend.reverie_runtime.sandbox import (
@@ -62,6 +66,7 @@ from backend.reverie_runtime.sandbox import (
 from backend.reverie_runtime.session import (
     MemoryEventStore,
     build_structured_prompt_view,
+    compact_session,
     derive_messages,
 )
 from backend.reverie_runtime.session.projection import ORPHAN_TOOL_RESULT_PLACEHOLDER
@@ -70,6 +75,7 @@ from backend.reverie_runtime.tools import (
     StrictApprovalPolicy,
     ToolArgumentError,
     build_default_registry,
+    build_runtime_registry,
     parse_arguments,
 )
 
@@ -360,6 +366,98 @@ async def check_sandbox_execve_timeout_and_approval_policies() -> str:
     return "execve shell guard, timeout tree kill, ApprovalPolicy & StrictApprovalPolicy OK"
 
 
+async def check_plan_goal_modes_and_compaction() -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp)
+        store = MemoryEventStore()
+        reg = build_runtime_registry(include_sandbox=False, include_workflow=True)
+
+        # Plan mode locks write until submit_plan is approved.
+        p_bus = HookBus()
+        attach_mode_hooks(p_bus, "plan")
+        p_model = _ScriptedModel(
+            [
+                LLMResult(
+                    content="planning",
+                    tool_calls=[
+                        LLMToolCall("w0", "write", '{"path":"x.txt","content":"no"}'),
+                        LLMToolCall("p0", "submit_plan", '{"title":"T","steps":["S1"]}'),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                LLMResult(
+                    content="executing",
+                    tool_calls=[LLMToolCall("w1", "write", '{"path":"x.txt","content":"yes"}')],
+                    finish_reason="tool_calls",
+                ),
+                LLMResult(content="done", finish_reason="stop"),
+            ]
+        )
+        p_ctx = RuntimeContext(
+            session_id="chk-plan",
+            project_id="p",
+            workspace_root=ws,
+            store=store,
+            model=p_model,
+            tools=reg,
+            system_prompt="SYS",
+            execution_mode="plan",
+            hooks=p_bus,
+        )
+        evs1 = [e async for e in run_turn(p_ctx, "plan")]
+        assert not (ws / "x.txt").exists()
+        evs2 = [e async for e in resume_turn(p_ctx, "p0", approved=True)]
+        assert (ws / "x.txt").read_text(encoding="utf-8") == "yes"
+        assert evs2[-1].type == TURN_END
+
+        # Goal mode injects is_synthetic=True continuation and finishes on complete_goal.
+        g_bus = HookBus()
+        contract = GoalContract(objective="ship", max_steps=5, max_cost_usd=1.0, max_consecutive_errors=2)
+        attach_mode_hooks(g_bus, "goal", goal_contract=contract)
+        g_model = _ScriptedModel(
+            [
+                LLMResult(content="premature stop", finish_reason="stop"),
+                LLMResult(
+                    content="completing",
+                    tool_calls=[LLMToolCall("cg", "complete_goal", '{"summary":"shipped"}')],
+                    finish_reason="tool_calls",
+                ),
+            ]
+        )
+        g_ctx = RuntimeContext(
+            session_id="chk-goal",
+            project_id="p",
+            workspace_root=ws,
+            store=store,
+            model=g_model,
+            tools=reg,
+            system_prompt="SYS",
+            execution_mode="goal",
+            hooks=g_bus,
+            metadata={"goal_contract": contract},
+        )
+        g_evs = [e async for e in run_turn(g_ctx, "goal")]
+        assert any(e.type == USER_MESSAGE and e.data.get("is_synthetic") is True for e in g_evs)
+        assert g_evs[-1].data["goal_progress"]["completed"] is True
+
+        # L2 compaction preserves static prefix.
+        c_model = _ScriptedModel([LLMResult(content="Compacted summary.")])
+        c_ctx = RuntimeContext(
+            session_id="chk-goal",
+            project_id="p",
+            workspace_root=ws,
+            store=store,
+            model=c_model,
+            tools=reg,
+            system_prompt="SYS",
+        )
+        comp = await compact_session(c_ctx, keep_hint="preserve shipped", force=True)
+        assert comp.compacted is True
+        msgs = derive_messages(await store.read("chk-goal"))
+        assert msgs[0] == {"role": "system", "content": "SYS"}
+    return "Plan readonly lock/unlock, Goal synthetic continuation & L2 compaction prefix freeze OK"
+
+
 async def main() -> int:
     checks: list[tuple[str, Any]] = [
         ("1. Runtime zero Web/ORM imports (AST)", check_zero_web_or_orm_imports),
@@ -371,6 +469,7 @@ async def main() -> int:
         ("7. Reasoning empty-output length guard", check_reasoning_length_guard),
         ("8. Offline ReAct loop, L3 offload & interrupt", check_offline_react_loop_and_interrupt),
         ("9. Sandbox execve/timeout & HITL approval policies", check_sandbox_execve_timeout_and_approval_policies),
+        ("10. Plan/Goal modes & cache-aware compaction", check_plan_goal_modes_and_compaction),
     ]
 
     passed = 0

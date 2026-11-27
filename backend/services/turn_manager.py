@@ -97,6 +97,25 @@ class TurnManager:
         task = self._tasks.get(session_id)
         return task is not None and not task.done()
 
+    def workspace_dir(self, project_id: uuid.UUID):
+        return self._projects.workspace_dir(project_id)
+
+    async def build_model_adapter(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        *,
+        api_key_id: uuid.UUID | None = None,
+        model_override: str | None = None,
+    ) -> ModelAdapter:
+        creds = await self._quota.resolve_llm_credentials(
+            db,
+            user_id,
+            api_key_id=api_key_id,
+            model_override=model_override,
+        )
+        return self._model_factory(creds, self._http_client)
+
     async def request_interrupt(self, session_id: str) -> bool:
         await self._coordinator.publish_interrupt(session_id)
         ctrl = self._interrupts.get(session_id)

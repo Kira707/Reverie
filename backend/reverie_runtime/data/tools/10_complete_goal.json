@@ -1,0 +1,24 @@
+{
+  "name": "complete_goal",
+  "description": "Declare that the active Goal Mode objective and all acceptance criteria have been verified and completed, ending the current turn.",
+  "permission": "read",
+  "stops_turn": true,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "summary": {
+        "type": "string",
+        "description": "Concise summary of the achieved goal and final result."
+      },
+      "evidence": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Concrete verification evidence (file paths, test results, artifacts, or cited lines)."
+      }
+    },
+    "required": ["summary"],
+    "additionalProperties": false
+  }
+}

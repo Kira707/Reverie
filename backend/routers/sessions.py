@@ -19,6 +19,8 @@ from backend.routers.deps import (
 )
 from backend.schemas.sessions import (
     ApprovalRequest,
+    CompactRequest,
+    CompactResponse,
     EventPageResponse,
     RollbackResponse,
     SendMessageRequest,
@@ -182,6 +184,26 @@ async def rollback_session(
 ) -> RollbackResponse:
     return await session_service.rollback_last_turn(
         db, user.id, session_id, turn_manager=turn_manager
+    )
+
+
+@router.post("/{session_id}/compact", response_model=CompactResponse)
+async def compact_session(
+    session_id: uuid.UUID,
+    payload: CompactRequest | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    session_service: SessionService = Depends(get_session_service),
+    turn_manager: TurnManager = Depends(get_turn_manager),
+) -> CompactResponse:
+    body = payload or CompactRequest()
+    return await session_service.compact_session(
+        db,
+        user.id,
+        session_id,
+        keep_hint=body.keep_hint,
+        api_key_id=body.api_key_id,
+        turn_manager=turn_manager,
     )
 
 

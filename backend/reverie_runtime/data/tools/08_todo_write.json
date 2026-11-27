@@ -1,0 +1,20 @@
+{
+  "name": "todo_write",
+  "description": "Update the structured task checklist for the current session to track multi-step progress.",
+  "permission": "read",
+  "stops_turn": false,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        },
+        "description": "Ordered list of task objects, each containing id, content, and status ('pending'|'in_progress'|'completed')."
+      }
+    },
+    "required": ["items"],
+    "additionalProperties": false
+  }
+}

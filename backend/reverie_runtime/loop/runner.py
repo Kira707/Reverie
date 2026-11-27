@@ -9,7 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from ..context import RuntimeContext
+from ..context import RuntimeContext, RuntimeMode
 from ..events import (
     AGENT_ERROR,
     AGENT_INTERRUPT,
@@ -32,8 +32,10 @@ from ..events import (
 )
 from ..llm.types import LLMError, LLMResult, LLMToolCall
 from ..protocols import ToolContext, ToolOutput
+from ..session.compaction import compact_session
 from ..session.projection import _filter_rolled_back, derive_messages
 from .hooks import HookBus, make_default_hook_bus
+from .modes import GoalCircuitBreakerTripped, GoalContract, compute_goal_progress
 
 _CHUNK_CHAR_THRESHOLD = 32
 _CHUNK_TIME_THRESHOLD_S = 0.15
@@ -179,14 +181,47 @@ async def _execute_tool_calls(
         yield ("event", ev_res)
 
         if output.stops_turn:
-            ev_step_end = await _append_yield(
-                ctx, STEP_END, {"step": step, "stopped": True}
-            )
+            ev_step_end = await _append_step_end(ctx, step, stopped=True)
             yield ("event", ev_step_end)
             yield ("status", "stops_turn")
             return
 
     yield ("status", "completed")
+
+
+async def _goal_progress_payload(ctx: RuntimeContext) -> dict[str, Any] | None:
+    if ctx.execution_mode != "goal":
+        return None
+    raw_contract = ctx.metadata.get("goal_contract")
+    if isinstance(raw_contract, GoalContract):
+        contract = raw_contract
+    elif isinstance(raw_contract, dict):
+        contract = GoalContract.from_dict(raw_contract)
+    else:
+        contract = GoalContract(objective="", max_steps=ctx.max_steps)
+    log = await ctx.store.read(ctx.session_id)
+    progress = compute_goal_progress(log, contract)
+    payload = progress.to_dict()
+    ctx.metadata["goal_progress"] = payload
+    return payload
+
+
+async def _append_step_end(ctx: RuntimeContext, step: int, *, stopped: bool) -> SessionEvent:
+    data: dict[str, Any] = {"step": step, "stopped": stopped}
+    gp = await _goal_progress_payload(ctx)
+    if gp is not None:
+        data["goal_progress"] = gp
+    return await _append_yield(ctx, STEP_END, data)
+
+
+async def _append_turn_end(
+    ctx: RuntimeContext, turn_id: str, *, stop_reason: str
+) -> SessionEvent:
+    data: dict[str, Any] = {"turn_id": turn_id, "stop_reason": stop_reason}
+    gp = await _goal_progress_payload(ctx)
+    if gp is not None:
+        data["goal_progress"] = gp
+    return await _append_yield(ctx, TURN_END, data)
 
 
 async def _run_steps(
@@ -201,6 +236,12 @@ async def _run_steps(
             async for ev in _emit_interrupted(ctx, turn_id, f"step_{step}_start"):
                 yield ev
             return
+
+        # Passive cache-aware compaction when live prompt_tokens exceed threshold (disabled in DETERMINISTIC).
+        if ctx.runtime_mode == RuntimeMode.LIVE and ctx.metadata.get("auto_compact", True):
+            comp = await compact_session(ctx)
+            if comp.compacted and comp.event is not None:
+                yield comp.event
 
         log = await ctx.store.read(ctx.session_id)
 
@@ -219,7 +260,25 @@ async def _run_steps(
 
         ev_step_start = await _append_yield(ctx, STEP_START, {"step": step})
         yield ev_step_start
-        await hooks.emit_pre_step(ctx, step)
+        try:
+            await hooks.emit_pre_step(ctx, step)
+        except GoalCircuitBreakerTripped as exc:
+            ev_err = await _append_yield(
+                ctx,
+                AGENT_ERROR,
+                {
+                    "stage": "goal_breaker",
+                    "breaker": exc.breaker,
+                    "message": str(exc),
+                    "goal_progress": exc.progress.to_dict(),
+                },
+            )
+            yield ev_err
+            ev_step_end = await _append_step_end(ctx, step, stopped=True)
+            yield ev_step_end
+            ev_end = await _append_turn_end(ctx, turn_id, stop_reason="goal_breaker")
+            yield ev_end
+            return
 
         messages = derive_messages(log)
         tools_schema = ctx.tools.schemas()
@@ -349,20 +408,18 @@ async def _run_steps(
                 # Suspend coroutine without emitting turn/end; resume_turn() will continue.
                 return
             if batch_status == "stops_turn":
-                ev_end = await _append_yield(
-                    ctx, TURN_END, {"turn_id": turn_id, "stop_reason": "tool_stop"}
-                )
+                ev_end = await _append_turn_end(ctx, turn_id, stop_reason="tool_stop")
                 yield ev_end
                 return
 
-            ev_step_end = await _append_yield(ctx, STEP_END, {"step": step, "stopped": False})
+            ev_step_end = await _append_step_end(ctx, step, stopped=False)
             yield ev_step_end
             continue
 
         # Model emitted no tool calls -> evaluate STOP_GUARD.
         stop_decision = await hooks.emit_stop_guard(ctx, step, final_result)
         if not stop_decision.allow_stop and stop_decision.synthetic_user_prompt:
-            ev_step_end = await _append_yield(ctx, STEP_END, {"step": step, "stopped": False})
+            ev_step_end = await _append_step_end(ctx, step, stopped=False)
             yield ev_step_end
             ev_syn = await _append_yield(
                 ctx,
@@ -372,11 +429,9 @@ async def _run_steps(
             yield ev_syn
             continue
 
-        ev_step_end = await _append_yield(ctx, STEP_END, {"step": step, "stopped": True})
+        ev_step_end = await _append_step_end(ctx, step, stopped=True)
         yield ev_step_end
-        ev_end = await _append_yield(
-            ctx, TURN_END, {"turn_id": turn_id, "stop_reason": "stop"}
-        )
+        ev_end = await _append_turn_end(ctx, turn_id, stop_reason="stop")
         yield ev_end
         return
 
@@ -387,9 +442,7 @@ async def _run_steps(
         {"stage": "loop", "message": f"Reached maximum step budget ({ctx.max_steps})"},
     )
     yield ev_err
-    ev_end = await _append_yield(
-        ctx, TURN_END, {"turn_id": turn_id, "stop_reason": "max_steps"}
-    )
+    ev_end = await _append_turn_end(ctx, turn_id, stop_reason="max_steps")
     yield ev_end
 
 

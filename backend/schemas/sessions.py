@@ -51,9 +51,21 @@ class SessionOut(BaseModel):
     updated_at: datetime
 
 
+class GoalProgressOut(BaseModel):
+    steps_used: int = 0
+    max_steps: int = 12
+    cost_usd: float = 0.0
+    max_cost_usd: float = 1.0
+    consecutive_errors: int = 0
+    max_consecutive_errors: int = 3
+    completed: bool = False
+    tripped_breaker: str | None = None
+
+
 class SessionDetailOut(SessionOut):
     usage: SessionUsageSummary
     latest_seq: int = -1
+    goal_progress: GoalProgressOut | None = None
 
 
 class SendMessageRequest(BaseModel):
@@ -62,6 +74,22 @@ class SendMessageRequest(BaseModel):
     mode: Literal["standard", "plan", "goal"] | None = None
     model_overrides: dict[str, Any] | None = None
     api_key_id: uuid.UUID | None = None
+    goal_contract: dict[str, Any] | None = None
+
+
+class CompactRequest(BaseModel):
+    keep_hint: str = Field(default="", max_length=2000)
+    api_key_id: uuid.UUID | None = None
+
+
+class CompactResponse(BaseModel):
+    session_id: uuid.UUID
+    compacted: bool
+    tier: Literal["none", "l1", "l2"] = "none"
+    covers_to_seq: int = -1
+    pruned_count: int = 0
+    estimated_saved_tokens: int = 0
+    summary: str = ""
 
 
 class ApprovalRequest(BaseModel):
