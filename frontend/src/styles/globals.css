@@ -1,0 +1,252 @@
+@import "tailwindcss";
+@import "./tokens.css";
+@import "./highlights.css";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg-tonal-2);
+    color: var(--fg-primary);
+    font-family: var(--font-sans);
+    font-size: var(--text-body);
+    line-height: var(--leading-body);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow: hidden;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--border-subtle);
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font: inherit;
+    color: inherit;
+  }
+
+  code,
+  pre,
+  kbd,
+  samp {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Tabular numbers invariant: prevents horizontal jitter on live numeric readouts */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+  font-size: var(--text-code);
+  line-height: var(--leading-code);
+  tab-size: 2;
+}
+
+/* Smoked optical surfaces */
+.optical-card {
+  background-color: var(--bg-tonal-3);
+  border: 1px solid var(--border-card);
+  box-shadow: var(--shadow-card);
+}
+
+.optical-popover {
+  background-color: var(--surface-glass);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-popover);
+  backdrop-filter: blur(16px);
+}
+
+.composer-focus-ring:focus-within {
+  border-color: var(--mode-accent-border);
+  box-shadow: var(--shadow-card),
+    0 0 0 2px color-mix(in srgb, var(--mode-accent) 32%, transparent);
+}
+
+/* Custom ultra-thin scrollbars */
+.rev-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.rev-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.rev-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.rev-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--border-card);
+  border-radius: 999px;
+}
+
+.rev-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--border-strong);
+}
+
+/* Active-only running animations (strictly 0fps when idle) */
+@keyframes rev-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes rev-pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.84);
+  }
+}
+
+.animate-rev-spin {
+  animation: rev-spin 0.9s linear infinite;
+}
+
+.animate-rev-pulse {
+  animation: rev-pulse-dot 1.4s ease-in-out infinite;
+}
+
+/* Safe AST Markdown rendering typography */
+.rev-markdown {
+  font-size: var(--text-body);
+  line-height: var(--leading-body);
+  color: var(--fg-primary);
+  word-break: break-word;
+}
+
+.rev-markdown > *:first-child {
+  margin-top: 0;
+}
+
+.rev-markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.rev-markdown p {
+  margin: 0.55em 0;
+}
+
+.rev-markdown h1,
+.rev-markdown h2,
+.rev-markdown h3,
+.rev-markdown h4 {
+  color: var(--fg-primary);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  margin: 1em 0 0.45em;
+  line-height: 1.35;
+}
+
+.rev-markdown h1 {
+  font-size: 1.25rem;
+}
+
+.rev-markdown h2 {
+  font-size: 1.1rem;
+}
+
+.rev-markdown h3 {
+  font-size: 1rem;
+}
+
+.rev-markdown ul,
+.rev-markdown ol {
+  margin: 0.5em 0;
+  padding-left: 1.4em;
+}
+
+.rev-markdown ul {
+  list-style-type: disc;
+}
+
+.rev-markdown ol {
+  list-style-type: decimal;
+}
+
+.rev-markdown li {
+  margin: 0.25em 0;
+}
+
+.rev-markdown blockquote {
+  margin: 0.7em 0;
+  padding: 0.2em 0 0.2em 0.9em;
+  border-left: 2px solid var(--border-strong);
+  color: var(--fg-secondary);
+}
+
+.rev-markdown a {
+  color: var(--accent-cobalt-solid);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.rev-markdown :not(pre) > code {
+  background-color: var(--bg-tonal-0);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-xs);
+  padding: 0.1em 0.36em;
+  font-size: 12.5px;
+  color: var(--fg-primary);
+}
+
+.rev-markdown pre {
+  margin: 0.75em 0;
+  padding: 12px 14px;
+  background-color: var(--bg-tonal-0);
+  border: 1px solid var(--border-card);
+  border-radius: var(--r-md);
+  overflow-x: auto;
+  font-size: var(--text-code);
+  line-height: var(--leading-code);
+  tab-size: 2;
+}
+
+.rev-markdown pre code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--fg-primary);
+}
+
+.rev-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75em 0;
+  font-size: 13px;
+}
+
+.rev-markdown th,
+.rev-markdown td {
+  border: 1px solid var(--border-card);
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.rev-markdown th {
+  background-color: var(--bg-tonal-1);
+  color: var(--fg-secondary);
+  font-weight: 600;
+}
+
+.rev-markdown hr {
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  margin: 1em 0;
+}

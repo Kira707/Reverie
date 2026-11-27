@@ -1,0 +1,21 @@
+/* Native CSS.highlights zero-DOM-node 5-stage streaming ink feathering */
+
+::highlight(rev-stream-f0) {
+  color: color-mix(in srgb, var(--fg-primary) 22%, transparent);
+}
+
+::highlight(rev-stream-f1) {
+  color: color-mix(in srgb, var(--fg-primary) 45%, transparent);
+}
+
+::highlight(rev-stream-f2) {
+  color: color-mix(in srgb, var(--fg-primary) 68%, transparent);
+}
+
+::highlight(rev-stream-f3) {
+  color: color-mix(in srgb, var(--fg-primary) 86%, transparent);
+}
+
+::highlight(rev-stream-f4) {
+  color: color-mix(in srgb, var(--fg-primary) 95%, transparent);
+}
