@@ -1,0 +1,70 @@
+"""Environment configuration with strict production safety validation."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEV_JWT_PLACEHOLDER = "dev-insecure-jwt-secret-change-in-production-32bytes"
+_DEV_BYOK_PLACEHOLDER = "0" * 64  # 32-byte hex dev key
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="REVERIE_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    env: Literal["dev", "test", "prod"] = "dev"
+    app_name: str = "Reverie"
+
+    database_url: str = "postgresql+asyncpg://reverie:reverie@localhost:5432/reverie"
+    redis_url: str = "redis://localhost:6379/0"
+
+    jwt_secret: str = _DEV_JWT_PLACEHOLDER
+    jwt_algorithm: str = "HS256"
+    jwt_expire_minutes: int = 60 * 24 * 7
+    cookie_secure: bool = False
+    cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    auth_cookie_name: str = "reverie_access"
+    csrf_cookie_name: str = "reverie_csrf"
+    csrf_header_name: str = "X-CSRF-Token"
+
+    # 32-byte hex or urlsafe base64 key used for AES-256-GCM BYOK encryption.
+    byok_master_key: str = _DEV_BYOK_PLACEHOLDER
+
+    data_dir: Path = Field(default_factory=lambda: Path("var/workspaces"))
+    max_workspace_bytes: int = 512 * 1024 * 1024  # 512 MiB per project
+    max_upload_bytes: int = 50 * 1024 * 1024  # 50 MiB per file
+
+    rate_limit_per_min: int = 20
+    turn_lock_ttl_seconds: int = 360
+
+    default_llm_base_url: str = ""
+    default_llm_api_key: str = ""
+    default_llm_model: str = "deepseek-chat"
+
+    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+    admin_bootstrap_invite: str = ""
+
+    @model_validator(mode="after")
+    def _validate_production_invariants(self) -> Settings:
+        if self.env == "prod":
+            if self.jwt_secret == _DEV_JWT_PLACEHOLDER or len(self.jwt_secret) < 32:
+                raise ValueError("REVERIE_JWT_SECRET must be set to >=32 random chars in prod")
+            if self.byok_master_key == _DEV_BYOK_PLACEHOLDER:
+                raise ValueError("REVERIE_BYOK_MASTER_KEY must be configured in prod")
+            if not self.cookie_secure:
+                raise ValueError("REVERIE_COOKIE_SECURE must be true in prod")
+        return self
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
