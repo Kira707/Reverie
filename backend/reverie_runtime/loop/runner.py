@@ -176,6 +176,7 @@ async def _execute_tool_calls(
                 artifacts=output.artifacts,
                 stops_turn=output.stops_turn,
                 ui_diff=output.ui_diff,
+                citations=output.citations or None,
             ),
         )
         yield ("event", ev_res)

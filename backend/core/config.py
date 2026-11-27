@@ -58,6 +58,15 @@ class Settings(BaseSettings):
     sandbox_socket_path: str = "/run/reverie-sandbox/worker.sock"
     sandbox_container_workspace_base: str = "/workspace"
 
+    # Optional Hybrid RAG cloud Embedding / Rerank APIs (fallback to deterministic local in dev/test).
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
+    embedding_model: str = "text-embedding-3-small"
+    embedding_dim: int = 1536
+    rerank_base_url: str = ""
+    rerank_api_key: str = ""
+    rerank_model: str = "BAAI/bge-reranker-v2-m3"
+
     @property
     def effective_sandbox_mode(self) -> Literal["worker", "local"]:
         if self.sandbox_mode == "auto":

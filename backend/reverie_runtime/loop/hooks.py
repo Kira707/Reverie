@@ -150,6 +150,7 @@ def make_l3_artifact_offload_hook(
             artifacts=artifacts,
             stops_turn=output.stops_turn,
             ui_diff=output.ui_diff,
+            citations=list(output.citations),
         )
 
     return _offload

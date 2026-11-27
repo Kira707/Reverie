@@ -224,6 +224,7 @@ def build_runtime_registry(
     *,
     include_sandbox: bool = True,
     include_workflow: bool = True,
+    include_rag: bool = False,
 ) -> ToolRegistry:
     """Build deterministic multi-module builtin registry sorted by contract filename."""
     from .builtin.fs import HANDLERS as FS_HANDLERS
@@ -237,6 +238,10 @@ def build_runtime_registry(
         from .builtin.workflow import HANDLERS as WORKFLOW_HANDLERS
 
         handlers.update(WORKFLOW_HANDLERS)
+    if include_rag:
+        from .builtin.rag_search import HANDLERS as RAG_HANDLERS
+
+        handlers.update(RAG_HANDLERS)
 
     registry = ToolRegistry()
     registry.load_contracts_and_bind(

@@ -19,11 +19,13 @@ from backend.core.redis import CoordinationBackend, RedisCoordinator
 from backend.core.security import verify_csrf_token
 from backend.routers import auth as auth_router
 from backend.routers import configs as configs_router
+from backend.routers import kb as kb_router
 from backend.routers import projects as projects_router
 from backend.routers import sessions as sessions_router
 from backend.services.pg_event_store import PgEventStore
 from backend.services.project_service import ProjectService
 from backend.services.quota_service import QuotaService
+from backend.services.rag_service import RAGService
 from backend.services.session_service import SessionService
 from backend.services.turn_manager import ModelFactory, TurnManager
 
@@ -53,6 +55,13 @@ def create_app(
         event_store = PgEventStore(db_mgr.session_factory)
         quota_service = QuotaService(cfg)
         project_service = ProjectService(cfg, parse_pool=parse_pool)
+        rag_service = RAGService(
+            settings=cfg,
+            session_factory=db_mgr.session_factory,
+            project_service=project_service,
+            coordinator=coord,
+            http_client=http_client,
+        )
         session_service = SessionService(event_store, default_model=cfg.default_llm_model)
         turn_manager = TurnManager(
             settings=cfg,
@@ -71,6 +80,7 @@ def create_app(
         app.state.event_store = event_store
         app.state.quota_service = quota_service
         app.state.project_service = project_service
+        app.state.rag_service = rag_service
         app.state.session_service = session_service
         app.state.turn_manager = turn_manager
 
@@ -139,6 +149,7 @@ def create_app(
     app.include_router(auth_router.router)
     app.include_router(configs_router.router)
     app.include_router(projects_router.router)
+    app.include_router(kb_router.router)
     app.include_router(sessions_router.router)
     return app
 

@@ -139,10 +139,11 @@ def make_tool_result_data(
     artifacts: list[dict[str, Any]] | None = None,
     stops_turn: bool = False,
     ui_diff: str | None = None,
+    citations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Canonical payload for ``tool/result`` events.
 
-    ``ui_diff`` is strictly for frontend diff rendering and is NEVER merged into LLM ``content``.
+    ``ui_diff`` and ``citations`` are structured UI metadata and are NEVER merged into LLM ``content``.
     """
     data: dict[str, Any] = {
         "tool_call_id": tool_call_id,
@@ -154,4 +155,6 @@ def make_tool_result_data(
     }
     if ui_diff is not None:
         data["ui_diff"] = ui_diff
+    if citations:
+        data["citations"] = list(citations)
     return data

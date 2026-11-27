@@ -458,6 +458,55 @@ async def check_plan_goal_modes_and_compaction() -> str:
     return "Plan readonly lock/unlock, Goal synthetic continuation & L2 compaction prefix freeze OK"
 
 
+async def check_kb_search_citations_contract() -> str:
+    from backend.reverie_runtime.protocols import RetrievedChunk, ToolContext
+
+    class _FakeRetriever:
+        async def search(self, project_id: str, query: str, top_k: int) -> list[RetrievedChunk]:
+            return [
+                RetrievedChunk(
+                    chunk_id="chk-1",
+                    doc_name="paper.pdf",
+                    page_no=2,
+                    content="Prefix cache hit rate is 94.2%.",
+                    score=0.95,
+                    parsed_path=".parsed/paper.md",
+                    start_line=10,
+                    end_line=15,
+                    snippet="Prefix cache hit rate is 94.2%.",
+                    vector_score=0.88,
+                    fts_score=0.77,
+                    rrf_score=0.032,
+                    rerank_score=0.95,
+                )
+            ]
+
+    reg = build_runtime_registry(include_sandbox=False, include_workflow=False, include_rag=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        out = await reg.execute(
+            "kb_search",
+            '{"query":"prefix cache","top_k":3}',
+            ToolContext("s", "p", Path(tmp), "c_kb", retriever=_FakeRetriever()),
+        )
+    assert not out.is_error
+    assert "[ref:chk-1 | paper.pdf | p.2 | L10-L15]" in out.content
+    assert len(out.citations) == 1
+    assert {
+        "chunk_id",
+        "doc_name",
+        "page_no",
+        "parsed_path",
+        "start_line",
+        "end_line",
+        "snippet",
+        "vector_score",
+        "fts_score",
+        "rrf_score",
+        "rerank_score",
+    } <= set(out.citations[0].keys())
+    return "kb_search [ref:...] formatting & 11-field citations[] contract OK"
+
+
 async def main() -> int:
     checks: list[tuple[str, Any]] = [
         ("1. Runtime zero Web/ORM imports (AST)", check_zero_web_or_orm_imports),
@@ -470,6 +519,7 @@ async def main() -> int:
         ("8. Offline ReAct loop, L3 offload & interrupt", check_offline_react_loop_and_interrupt),
         ("9. Sandbox execve/timeout & HITL approval policies", check_sandbox_execve_timeout_and_approval_policies),
         ("10. Plan/Goal modes & cache-aware compaction", check_plan_goal_modes_and_compaction),
+        ("11. Hybrid RAG kb_search citations contract", check_kb_search_citations_contract),
     ]
 
     passed = 0

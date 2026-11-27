@@ -1,0 +1,23 @@
+{
+  "name": "kb_search",
+  "description": "Perform Hybrid RAG search (dense vector + full-text RRF fusion + reranking) over the project's indexed knowledge base. Returns passages tagged with [ref:chunk_id | doc | page | lines] for grounded citations.",
+  "permission": "read",
+  "stops_turn": false,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "description": "Natural-language search query or technical keywords."
+      },
+      "top_k": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "description": "Number of ranked passages to retrieve (default: 6)."
+      }
+    },
+    "required": ["query"],
+    "additionalProperties": false
+  }
+}

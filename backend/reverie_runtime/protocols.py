@@ -27,7 +27,30 @@ class RetrievedChunk:
     page_no: int | None
     content: str
     score: float
+    parsed_path: str = ""
+    start_line: int = 1
+    end_line: int = 1
+    snippet: str = ""
+    vector_score: float = 0.0
+    fts_score: float = 0.0
+    rrf_score: float = 0.0
+    rerank_score: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_citation_dict(self) -> dict[str, Any]:
+        return {
+            "chunk_id": self.chunk_id,
+            "doc_name": self.doc_name,
+            "page_no": self.page_no,
+            "parsed_path": self.parsed_path,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "snippet": self.snippet or self.content[:240],
+            "vector_score": round(float(self.vector_score), 6),
+            "fts_score": round(float(self.fts_score), 6),
+            "rrf_score": round(float(self.rrf_score), 6),
+            "rerank_score": round(float(self.rerank_score), 6),
+        }
 
 
 @dataclass(slots=True)
@@ -39,6 +62,7 @@ class ToolOutput:
     artifacts: list[dict[str, Any]] = field(default_factory=list)
     stops_turn: bool = False
     ui_diff: str | None = None
+    citations: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)

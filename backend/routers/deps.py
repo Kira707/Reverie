@@ -16,6 +16,7 @@ from backend.core.security import decode_access_token
 from backend.models import User
 from backend.services.project_service import ProjectService
 from backend.services.quota_service import QuotaService
+from backend.services.rag_service import RAGService
 from backend.services.session_service import SessionService
 from backend.services.turn_manager import TurnManager
 
@@ -47,6 +48,10 @@ def get_session_service(request: Request) -> SessionService:
 
 def get_turn_manager(request: Request) -> TurnManager:
     return request.app.state.turn_manager
+
+
+def get_rag_service(request: Request) -> RAGService:
+    return request.app.state.rag_service
 
 
 async def get_current_user(

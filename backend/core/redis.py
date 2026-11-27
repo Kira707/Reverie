@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from typing import Protocol
@@ -54,6 +55,10 @@ class CoordinationBackend(Protocol):
     async def publish_interrupt(self, session_id: str, ttl_s: int = 60) -> None: ...
     async def has_interrupt(self, session_id: str) -> bool: ...
     async def clear_interrupt(self, session_id: str) -> None: ...
+    async def get_embedding_cache(self, sha256_key: str) -> list[float] | None: ...
+    async def set_embedding_cache(
+        self, sha256_key: str, vector: list[float], ttl_s: int = 3600
+    ) -> None: ...
     async def close(self) -> None: ...
 
 
@@ -138,6 +143,17 @@ class RedisCoordinator:
     async def clear_interrupt(self, session_id: str) -> None:
         await self._client.delete(self._interrupt_key(session_id))
 
+    async def get_embedding_cache(self, sha256_key: str) -> list[float] | None:
+        raw = await self._client.get(f"emb:cache:{sha256_key}")
+        if raw is None:
+            return None
+        return [float(x) for x in json.loads(raw)]
+
+    async def set_embedding_cache(
+        self, sha256_key: str, vector: list[float], ttl_s: int = 3600
+    ) -> None:
+        await self._client.set(f"emb:cache:{sha256_key}", json.dumps(vector), ex=ttl_s)
+
     async def close(self) -> None:
         await self._client.aclose()
 
@@ -150,6 +166,7 @@ class InMemoryCoordinator:
         self._rate_hits: dict[str, list[float]] = {}
         self._turn_locks: dict[str, tuple[str, float]] = {}
         self._interrupts: dict[str, float] = {}
+        self._emb_cache: dict[str, tuple[list[float], float]] = {}
 
     async def check_rate_limit(self, user_id: str, limit: int = 20, window_s: int = 60) -> None:
         async with self._lock:
@@ -209,6 +226,20 @@ class InMemoryCoordinator:
     async def clear_interrupt(self, session_id: str) -> None:
         async with self._lock:
             self._interrupts.pop(session_id, None)
+
+    async def get_embedding_cache(self, sha256_key: str) -> list[float] | None:
+        async with self._lock:
+            item = self._emb_cache.get(sha256_key)
+            if item is None or item[1] <= time.monotonic():
+                self._emb_cache.pop(sha256_key, None)
+                return None
+            return list(item[0])
+
+    async def set_embedding_cache(
+        self, sha256_key: str, vector: list[float], ttl_s: int = 3600
+    ) -> None:
+        async with self._lock:
+            self._emb_cache[sha256_key] = (list(vector), time.monotonic() + ttl_s)
 
     async def close(self) -> None:
         return None

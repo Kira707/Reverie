@@ -14,6 +14,7 @@ from .auth import (
     RegisterRequest,
     UserOut,
 )
+from .kb import CitationOut, KBIndexResponse, KBSearchRequest, KBSearchResponse
 from .projects import (
     FileEntry,
     FilePreviewResponse,
@@ -46,6 +47,7 @@ __all__ = [
     "ApiKeyUpdate",
     "ApprovalRequest",
     "AuthResponse",
+    "CitationOut",
     "CompactRequest",
     "CompactResponse",
     "EventPageResponse",
@@ -55,6 +57,9 @@ __all__ = [
     "GoalProgressOut",
     "InviteCodeCreate",
     "InviteCodeOut",
+    "KBIndexResponse",
+    "KBSearchRequest",
+    "KBSearchResponse",
     "LoginRequest",
     "ProjectCreate",
     "ProjectOut",
