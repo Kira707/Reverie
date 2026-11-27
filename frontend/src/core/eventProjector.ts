@@ -282,6 +282,20 @@ export function projectSessionUiState(
         break;
       }
 
+      case EVENT_TYPES.SESSION_FORKED: {
+        // Fork snapshots copy history up to assistant/message (before turn/end),
+        // so the forked boundary cleanly terminates any copied turn as idle.
+        turnActive = false;
+        stopCurrentStepStreaming();
+        if (currentTurn) {
+          currentTurn.isRunning = false;
+          if (!currentTurn.stopReason) {
+            currentTurn.stopReason = 'forked';
+          }
+        }
+        break;
+      }
+
       case EVENT_TYPES.CONFIG_SNAPSHOT: {
         if (ev.data.mode) currentMode = ev.data.mode;
         break;

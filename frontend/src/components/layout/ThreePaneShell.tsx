@@ -56,7 +56,7 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
 
       {/* Center Stage: Conversation & Autonomous Execution Canvas */}
       <main
-        className="relative flex h-full min-w-[480px] flex-1 flex-col overflow-hidden"
+        className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden"
         style={{ backgroundColor: 'var(--bg-tonal-2)' }}
       >
         {centerPane}

@@ -27,6 +27,11 @@ const SAFE_COMPONENTS: Components = {
       </a>
     );
   },
+  table: ({ children }) => (
+    <div className="rev-scroll my-2.5 w-full overflow-x-auto">
+      <table>{children}</table>
+    </div>
+  ),
 };
 
 interface SafeMarkdownProps {

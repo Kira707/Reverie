@@ -156,4 +156,20 @@ describe('eventProjector (pure deterministic projection)', () => {
     expect(state.waterline.isEstimated).toBe(true);
     expect(state.waterline.promptTokens).toBeLessThan(96000);
   });
+
+  it('settles forked sessions to idle when session/forked follows assistant/message without turn/end', () => {
+    const events: SessionEvent[] = [
+      ev(0, 'session/start', { mode: 'standard' }),
+      ev(1, 'user/message', { content: 'Analyze paper' }),
+      ev(2, 'turn/start', { turn_id: 't1', mode: 'standard' }),
+      ev(3, 'step/start', { step: 0 }),
+      ev(4, 'assistant/message', { content: 'Summary done.', tool_calls: [], finish_reason: 'stop' }),
+      ev(5, 'session/forked', { from_session_id: 'src-1', at_seq: 4 }),
+    ];
+
+    const state = projectSessionUiState(events);
+    expect(state.derivedStatus).toBe('idle');
+    expect(state.turns[0]?.isRunning).toBe(false);
+    expect(state.canRollback).toBe(true);
+  });
 });
