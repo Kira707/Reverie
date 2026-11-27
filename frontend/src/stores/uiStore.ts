@@ -1,0 +1,151 @@
+import { create } from 'zustand';
+import type { ExecutionMode } from '@/types/api';
+import type { InspectorTab, ThemeMode } from '@/types/ui';
+
+const THEME_STORAGE_KEY = 'reverie-theme';
+
+function readInitialTheme(): ThemeMode {
+  if (typeof document !== 'undefined') {
+    const attr = document.documentElement.dataset.theme;
+    if (attr === 'light' || attr === 'dark') return attr;
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === 'light' || saved === 'dark') return saved;
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }
+  return 'dark';
+}
+
+function readInitialRightOpen(): boolean {
+  if (typeof window === 'undefined') return true;
+  return window.innerWidth >= 1440;
+}
+
+export interface ToastNotice {
+  id: number;
+  tone: 'info' | 'success' | 'error';
+  text: string;
+}
+
+interface UiState {
+  theme: ThemeMode;
+  mode: ExecutionMode;
+  leftWidth: number;
+  leftOpen: boolean;
+  rightWidth: number;
+  rightOpen: boolean;
+  inspectorTab: InspectorTab;
+  inspectorPulse: boolean;
+  byokModalOpen: boolean;
+  newProjectModalOpen: boolean;
+  toast: ToastNotice | null;
+
+  setTheme: (theme: ThemeMode) => void;
+  toggleTheme: () => void;
+  setMode: (mode: ExecutionMode) => void;
+  setLeftWidth: (width: number) => void;
+  resetLeftWidth: () => void;
+  toggleLeft: () => void;
+  setRightWidth: (width: number) => void;
+  resetRightWidth: () => void;
+  setRightOpen: (open: boolean) => void;
+  toggleRight: () => void;
+  setInspectorTab: (tab: InspectorTab) => void;
+  openInspectorTab: (tab: InspectorTab) => void;
+  triggerInspectorPulse: () => void;
+  setByokModalOpen: (open: boolean) => void;
+  setNewProjectModalOpen: (open: boolean) => void;
+  showToast: (text: string, tone?: 'info' | 'success' | 'error') => void;
+  clearToast: () => void;
+}
+
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let pulseTimer: ReturnType<typeof setTimeout> | null = null;
+
+export const useUiStore = create<UiState>((set, get) => ({
+  theme: readInitialTheme(),
+  mode: 'standard',
+  leftWidth: 260,
+  leftOpen: true,
+  rightWidth: 420,
+  rightOpen: readInitialRightOpen(),
+  inspectorTab: 'prompt',
+  inspectorPulse: false,
+  byokModalOpen: false,
+  newProjectModalOpen: false,
+  toast: null,
+
+  setTheme: (theme) => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    set({ theme });
+  },
+
+  toggleTheme: () => {
+    get().setTheme(get().theme === 'dark' ? 'light' : 'dark');
+  },
+
+  setMode: (mode) => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.mode = mode;
+    }
+    set({ mode });
+  },
+
+  setLeftWidth: (width) => {
+    const clamped = Math.max(210, Math.min(360, Math.round(width)));
+    set({ leftWidth: clamped, leftOpen: true });
+  },
+
+  resetLeftWidth: () => set({ leftWidth: 260, leftOpen: true }),
+
+  toggleLeft: () => set((s) => ({ leftOpen: !s.leftOpen })),
+
+  setRightWidth: (width) => {
+    const clamped = Math.max(340, Math.min(640, Math.round(width)));
+    set({ rightWidth: clamped, rightOpen: true });
+  },
+
+  resetRightWidth: () => set({ rightWidth: 420, rightOpen: true }),
+
+  setRightOpen: (open) => set({ rightOpen: open }),
+
+  toggleRight: () => set((s) => ({ rightOpen: !s.rightOpen })),
+
+  setInspectorTab: (tab) => set({ inspectorTab: tab }),
+
+  openInspectorTab: (tab) => set({ rightOpen: true, inspectorTab: tab }),
+
+  triggerInspectorPulse: () => {
+    if (pulseTimer) clearTimeout(pulseTimer);
+    set({ inspectorPulse: true });
+    pulseTimer = setTimeout(() => set({ inspectorPulse: false }), 1600);
+  },
+
+  setByokModalOpen: (open) => set({ byokModalOpen: open }),
+  setNewProjectModalOpen: (open) => set({ newProjectModalOpen: open }),
+
+  showToast: (text, tone = 'info') => {
+    if (toastTimer) clearTimeout(toastTimer);
+    set({ toast: { id: Date.now(), tone, text } });
+    toastTimer = setTimeout(() => set({ toast: null }), 3200);
+  },
+
+  clearToast: () => {
+    if (toastTimer) clearTimeout(toastTimer);
+    set({ toast: null });
+  },
+}));
