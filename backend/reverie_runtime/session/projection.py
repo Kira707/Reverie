@@ -1,0 +1,345 @@
+"""Deterministic, cache-aware message projection and structured prompt inspector view.
+
+``derive_messages()`` is the SINGLE place in the entire codebase permitted to construct
+LLM ``messages`` payloads from an immutable ``SessionEvent`` log.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from typing import Any
+
+from ..events import (
+    ASSISTANT_MESSAGE,
+    COMPACTION_SUMMARY,
+    CONFIG_SNAPSHOT,
+    CONTEXT_INJECTED,
+    TOOL_RESULT,
+    TURN_ROLLED_BACK,
+    USER_MESSAGE,
+    SessionEvent,
+)
+
+ORPHAN_TOOL_RESULT_PLACEHOLDER = "[未完成：调用已中断]"
+DEFAULT_PRUNED_TOOL_PLACEHOLDER = "[已折叠：早期工具输出已压缩]"
+
+try:
+    import tiktoken
+
+    _ENCODING = tiktoken.get_encoding("cl100k_base")
+except Exception:
+    _ENCODING = None
+
+
+def estimate_tokens(text: str) -> int:
+    """Fast deterministic token estimator for Inspector blocks and budget checks."""
+    if not text:
+        return 0
+    if _ENCODING is not None:
+        return len(_ENCODING.encode(text, disallowed_special=()))
+    return max(1, (len(text) + 3) // 4)
+
+
+def _filter_rolled_back(log: Sequence[SessionEvent]) -> list[SessionEvent]:
+    """Step 1: exclude every event covered by any [target_user_seq, rollback.seq] tombstone."""
+    ordered = sorted(log, key=lambda ev: ev.seq)
+    ranges: list[tuple[int, int]] = []
+    for ev in ordered:
+        if ev.type == TURN_ROLLED_BACK:
+            target_seq = ev.data.get("target_user_seq")
+            if isinstance(target_seq, int) and target_seq <= ev.seq:
+                ranges.append((target_seq, ev.seq))
+
+    if not ranges:
+        return ordered
+
+    def _is_reverted(seq: int) -> bool:
+        return any(lo <= seq <= hi for lo, hi in ranges)
+
+    return [ev for ev in ordered if not _is_reverted(ev.seq)]
+
+
+def _normalize_tool_calls(raw_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for idx, call in enumerate(raw_calls):
+        call_id = str(call.get("id") or f"call_{idx}")
+        fn = call.get("function")
+        if isinstance(fn, dict):
+            name = str(fn.get("name") or "")
+            args = fn.get("arguments", "{}")
+        else:
+            name = str(call.get("name") or "")
+            args = call.get("arguments", "{}")
+        if not isinstance(args, str):
+            args = json.dumps(args, ensure_ascii=False)
+        normalized.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": args},
+            }
+        )
+    return normalized
+
+
+def _format_user_content(data: dict[str, Any]) -> str:
+    content = str(data.get("content") or "")
+    attachments = data.get("attachments") or []
+    if not attachments:
+        return content
+    names = [str(item.get("name") or item.get("path") or item) for item in attachments]
+    att_block = "\n".join(f"- {n}" for n in names)
+    return f"{content}\n\n[附件]\n{att_block}" if content else f"[附件]\n{att_block}"
+
+
+def _resolve_pruned_map(raw_pruned: Any) -> dict[str, str]:
+    if isinstance(raw_pruned, dict):
+        return {str(k): str(v) for k, v in raw_pruned.items()}
+    if isinstance(raw_pruned, list):
+        return {str(call_id): DEFAULT_PRUNED_TOOL_PLACEHOLDER for call_id in raw_pruned}
+    return {}
+
+
+def _project(
+    log: Sequence[SessionEvent],
+    *,
+    tools_schema: list[dict[str, Any]] | None = None,
+    skills_catalogue: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Single-pass projection returning both LLM ``messages`` and Inspector ``blocks``."""
+    active = _filter_rolled_back(log)
+
+    # Step 2: locate latest compaction baseline.
+    covers_to_seq = -1
+    pruned_map: dict[str, str] = {}
+    summary_text = ""
+    summary_seq: int | None = None
+    for ev in active:
+        if ev.type == COMPACTION_SUMMARY:
+            raw_cover = ev.data.get("covers_to_seq", ev.data.get("covered_to_seq", -1))
+            if isinstance(raw_cover, int):
+                covers_to_seq = raw_cover
+            pruned_map = _resolve_pruned_map(ev.data.get("pruned_calls"))
+            summary_text = str(ev.data.get("summary") or "")
+            summary_seq = ev.seq
+
+    # Step 3: locate frozen static prefix from config/snapshot.
+    # Keeping the system prompt immutable preserves provider Prefix Cache hits.
+    latest_snapshot: SessionEvent | None = None
+    for ev in active:
+        if ev.type == CONFIG_SNAPSHOT:
+            latest_snapshot = ev
+
+    messages: list[dict[str, Any]] = []
+    blocks: list[dict[str, Any]] = []
+
+    if latest_snapshot is not None:
+        sys_prompt = str(latest_snapshot.data.get("system_prompt") or "")
+        if sys_prompt:
+            messages.append({"role": "system", "content": sys_prompt})
+            blocks.append(
+                {
+                    "id": f"system-{latest_snapshot.seq}",
+                    "category": "system_core",
+                    "label": "System Core (Static Prefix)",
+                    "role": "system",
+                    "content": sys_prompt,
+                    "seq_range": [latest_snapshot.seq, latest_snapshot.seq],
+                    "estimated_tokens": estimate_tokens(sys_prompt),
+                    "cached_prefix": True,
+                }
+            )
+
+    if tools_schema:
+        tools_text = json.dumps(tools_schema, ensure_ascii=False, sort_keys=True)
+        blocks.append(
+            {
+                "id": "tools-schema",
+                "category": "tools_schema",
+                "label": f"Tools Schema ({len(tools_schema)})",
+                "role": "system",
+                "content": tools_text,
+                "seq_range": None,
+                "estimated_tokens": estimate_tokens(tools_text),
+                "cached_prefix": True,
+            }
+        )
+
+    if skills_catalogue:
+        blocks.append(
+            {
+                "id": "skills-catalogue",
+                "category": "skills_catalogue",
+                "label": "Skills Catalogue (L1)",
+                "role": "system",
+                "content": skills_catalogue,
+                "seq_range": None,
+                "estimated_tokens": estimate_tokens(skills_catalogue),
+                "cached_prefix": True,
+            }
+        )
+
+    # Step 4: append compaction summary right after static prefix (never mutating system msg).
+    if summary_text and summary_seq is not None:
+        summary_msg = f"[历史上下文摘要 (覆盖至 seq={covers_to_seq})]\n{summary_text}"
+        messages.append({"role": "user", "content": summary_msg})
+        blocks.append(
+            {
+                "id": f"compaction-{summary_seq}",
+                "category": "compaction_summary",
+                "label": f"Compaction Summary (<= seq {covers_to_seq})",
+                "role": "user",
+                "content": summary_msg,
+                "seq_range": [0, covers_to_seq],
+                "estimated_tokens": estimate_tokens(summary_msg),
+                "cached_prefix": False,
+            }
+        )
+
+    # Index active tool/result events by tool_call_id for immediate pairing after assistant/message.
+    tool_results: dict[str, SessionEvent] = {}
+    for ev in active:
+        if ev.type == TOOL_RESULT:
+            call_id = ev.data.get("tool_call_id")
+            if call_id:
+                tool_results[str(call_id)] = ev
+
+    # Sequential fold of remaining active events strictly after covers_to_seq.
+    for ev in active:
+        if ev.seq <= covers_to_seq:
+            continue
+
+        if ev.type == USER_MESSAGE:
+            text = _format_user_content(ev.data)
+            messages.append({"role": "user", "content": text})
+            label = "Synthetic User Feedback" if ev.data.get("is_synthetic") else "User Message"
+            blocks.append(
+                {
+                    "id": f"user-{ev.seq}",
+                    "category": "conversation_turn",
+                    "label": label,
+                    "role": "user",
+                    "content": text,
+                    "seq_range": [ev.seq, ev.seq],
+                    "estimated_tokens": estimate_tokens(text),
+                    "cached_prefix": False,
+                }
+            )
+
+        elif ev.type == CONTEXT_INJECTED:
+            # Tail-adjacent injection: NEVER splice into head system message.
+            source = str(ev.data.get("source") or "context")
+            key = str(ev.data.get("key") or "")
+            body = str(ev.data.get("content") or "")
+            injected_text = f"[动态注入:{source}:{key}]\n{body}"
+            messages.append({"role": "user", "content": injected_text})
+            blocks.append(
+                {
+                    "id": f"inject-{ev.seq}",
+                    "category": "tail_injection",
+                    "label": f"Injected ({source}: {key})",
+                    "role": "user",
+                    "content": injected_text,
+                    "seq_range": [ev.seq, ev.seq],
+                    "estimated_tokens": estimate_tokens(injected_text),
+                    "cached_prefix": False,
+                }
+            )
+
+        elif ev.type == ASSISTANT_MESSAGE:
+            raw_content = ev.data.get("content")
+            content_str = "" if raw_content is None else str(raw_content)
+            raw_calls = ev.data.get("tool_calls") or []
+            norm_calls = _normalize_tool_calls(raw_calls)
+
+            assistant_msg: dict[str, Any] = {"role": "assistant"}
+            if norm_calls:
+                assistant_msg["content"] = content_str if content_str else None
+                assistant_msg["tool_calls"] = norm_calls
+            else:
+                assistant_msg["content"] = content_str
+            messages.append(assistant_msg)
+
+            block_text = content_str
+            if norm_calls:
+                calls_preview = json.dumps(norm_calls, ensure_ascii=False)
+                block_text = f"{content_str}\n{calls_preview}".strip()
+            blocks.append(
+                {
+                    "id": f"assistant-{ev.seq}",
+                    "category": "conversation_turn",
+                    "label": "Assistant Message",
+                    "role": "assistant",
+                    "content": block_text,
+                    "seq_range": [ev.seq, ev.seq],
+                    "estimated_tokens": estimate_tokens(block_text),
+                    "cached_prefix": False,
+                }
+            )
+
+            # Pair every tool_call immediately with its tool/result, pruned summary, or orphan guard.
+            for call in norm_calls:
+                call_id = call["id"]
+                tool_name = call["function"]["name"]
+                if call_id in pruned_map:
+                    tool_content = pruned_map[call_id]
+                    res_seq = ev.seq
+                elif call_id in tool_results:
+                    res_ev = tool_results[call_id]
+                    # Strictly project only model-visible ``content``; exclude UI-only ``ui_diff``.
+                    tool_content = str(res_ev.data.get("content") or "")
+                    res_seq = res_ev.seq
+                else:
+                    tool_content = ORPHAN_TOOL_RESULT_PLACEHOLDER
+                    res_seq = ev.seq
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": tool_content,
+                    }
+                )
+                blocks.append(
+                    {
+                        "id": f"tool-{call_id}",
+                        "category": "conversation_turn",
+                        "label": f"Tool Result ({tool_name})",
+                        "role": "tool",
+                        "content": tool_content,
+                        "seq_range": [res_seq, res_seq],
+                        "estimated_tokens": estimate_tokens(tool_content),
+                        "cached_prefix": False,
+                    }
+                )
+
+    return messages, blocks
+
+
+def derive_messages(log: Sequence[SessionEvent]) -> list[dict[str, Any]]:
+    """Pure function projecting an append-only event log into OpenAI-compatible ``messages``."""
+    messages, _ = _project(log)
+    return messages
+
+
+def build_structured_prompt_view(
+    log: Sequence[SessionEvent],
+    *,
+    tools_schema: list[dict[str, Any]] | None = None,
+    skills_catalogue: str | None = None,
+) -> dict[str, Any]:
+    """Return both raw ``derive_messages()`` payload and Inspector segmented prompt blocks."""
+    messages, blocks = _project(
+        log,
+        tools_schema=tools_schema,
+        skills_catalogue=skills_catalogue,
+    )
+    total_tokens = sum(int(b["estimated_tokens"]) for b in blocks)
+    prefix_tokens = sum(int(b["estimated_tokens"]) for b in blocks if b["cached_prefix"])
+    return {
+        "messages": messages,
+        "blocks": blocks,
+        "total_estimated_tokens": total_tokens,
+        "cached_prefix_tokens": prefix_tokens,
+    }

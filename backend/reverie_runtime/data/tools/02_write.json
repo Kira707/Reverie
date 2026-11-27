@@ -1,0 +1,21 @@
+{
+  "name": "write",
+  "description": "Create or overwrite a UTF-8 text file inside the project workspace. For large files, prefer writing an initial skeleton and refining with edit.",
+  "permission": "write",
+  "stops_turn": false,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "Relative path within the project workspace."
+      },
+      "content": {
+        "type": "string",
+        "description": "Complete UTF-8 text content to write."
+      }
+    },
+    "required": ["path", "content"],
+    "additionalProperties": false
+  }
+}

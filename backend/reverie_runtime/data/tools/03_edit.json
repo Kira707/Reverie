@@ -1,0 +1,29 @@
+{
+  "name": "edit",
+  "description": "Replace an exact text segment in an existing workspace file. Fails deterministically if old_text is missing or matches multiple locations when replace_all is false.",
+  "permission": "write",
+  "stops_turn": false,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "Relative path within the project workspace."
+      },
+      "old_text": {
+        "type": "string",
+        "description": "Exact existing substring to replace."
+      },
+      "new_text": {
+        "type": "string",
+        "description": "Replacement text."
+      },
+      "replace_all": {
+        "type": "boolean",
+        "description": "Replace all occurrences instead of requiring a unique match (default: false)."
+      }
+    },
+    "required": ["path", "old_text", "new_text"],
+    "additionalProperties": false
+  }
+}

@@ -1,0 +1,85 @@
+"""RuntimeContext dependency injector and LIVE / DETERMINISTIC runtime modes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from .protocols import EventStore, KnowledgeRetriever, ModelAdapter, Sandbox, ToolExecutor
+
+if TYPE_CHECKING:
+    from .loop.hooks import HookBus
+    from .loop.interrupt import InterruptController
+
+
+class RuntimeMode(str, Enum):
+    LIVE = "live"
+    DETERMINISTIC = "deterministic"
+
+
+@dataclass(frozen=True, slots=True)
+class EnvStamp:
+    """Reproducibility fingerprint for offline eval and deterministic replay."""
+
+    mode: str
+    model_id: str
+    system_prompt_sha256: str
+    tools_sha256: str
+    corpus_sha256: str
+
+    def combined_hash(self) -> str:
+        raw = json.dumps(
+            {
+                "mode": self.mode,
+                "model_id": self.model_id,
+                "system_prompt_sha256": self.system_prompt_sha256,
+                "tools_sha256": self.tools_sha256,
+                "corpus_sha256": self.corpus_sha256,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(slots=True)
+class RuntimeContext:
+    """Single DI container driving run_turn() / resume_turn() without global state."""
+
+    session_id: str
+    project_id: str
+    workspace_root: Path
+    store: EventStore
+    model: ModelAdapter
+    tools: ToolExecutor
+    system_prompt: str
+    execution_mode: str = "standard"  # standard | plan | goal
+    runtime_mode: RuntimeMode = RuntimeMode.LIVE
+    max_steps: int = 20
+    model_overrides: dict[str, Any] = field(default_factory=dict)
+    sandbox: Sandbox | None = None
+    retriever: KnowledgeRetriever | None = None
+    interrupt: InterruptController | None = None
+    hooks: HookBus | None = None
+    corpus_fingerprint: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.workspace_root = Path(self.workspace_root).resolve()
+
+    def effective_system_prompt(self) -> str:
+        """Keep static prefix byte-identical across turns; deterministic mode strips dynamic hints."""
+        return self.system_prompt
+
+    def compute_env_stamp(self) -> EnvStamp:
+        prompt_hash = hashlib.sha256(self.effective_system_prompt().encode("utf-8")).hexdigest()
+        return EnvStamp(
+            mode=self.runtime_mode.value,
+            model_id=self.model.model_id,
+            system_prompt_sha256=prompt_hash,
+            tools_sha256=self.tools.tools_hash(),
+            corpus_sha256=self.corpus_fingerprint,
+        )

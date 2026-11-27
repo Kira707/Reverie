@@ -1,0 +1,27 @@
+{
+  "name": "read",
+  "description": "Read a UTF-8 text file inside the project workspace with 1-based line numbers. Use start_line and end_line to paginate large files or inspect parsed documents under .parsed/.",
+  "permission": "read",
+  "stops_turn": false,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "Relative path within the project workspace."
+      },
+      "start_line": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Optional 1-based starting line number (default: 1)."
+      },
+      "end_line": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Optional 1-based inclusive ending line number (default: start_line + 249)."
+      }
+    },
+    "required": ["path"],
+    "additionalProperties": false
+  }
+}

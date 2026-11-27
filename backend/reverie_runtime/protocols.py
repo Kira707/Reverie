@@ -1,0 +1,110 @@
+"""Pluggable protocol seams isolating reverie_runtime from Web, ORM, and infra."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from .events import SessionEvent
+from .llm.types import LLMDelta, LLMResult
+
+
+@dataclass(frozen=True, slots=True)
+class ExecResult:
+    exit_code: int
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+    duration_ms: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievedChunk:
+    chunk_id: str
+    doc_name: str
+    page_no: int | None
+    content: str
+    score: float
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ToolOutput:
+    """Structured tool return separating model-visible content from UI-only metadata."""
+
+    content: str
+    is_error: bool = False
+    artifacts: list[dict[str, Any]] = field(default_factory=list)
+    stops_turn: bool = False
+    ui_diff: str | None = None
+
+
+@dataclass(slots=True)
+class ToolContext:
+    """Execution context handed to individual tool handlers."""
+
+    session_id: str
+    project_id: str
+    workspace_root: Path
+    call_id: str
+    sandbox: Sandbox | None = None
+    retriever: KnowledgeRetriever | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class EventStore(Protocol):
+    async def append(self, session_id: str, type: str, data: dict[str, Any]) -> SessionEvent: ...
+
+    async def append_many(
+        self, session_id: str, entries: list[tuple[str, dict[str, Any]]]
+    ) -> list[SessionEvent]: ...
+
+    async def read(self, session_id: str, after_seq: int = -1) -> list[SessionEvent]: ...
+
+
+@runtime_checkable
+class ModelAdapter(Protocol):
+    model_id: str
+    context_window: int
+
+    def stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        overrides: dict[str, Any] | None = None,
+    ) -> AsyncIterator[LLMDelta]: ...
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 2048,
+        overrides: dict[str, Any] | None = None,
+    ) -> LLMResult: ...
+
+
+@runtime_checkable
+class Sandbox(Protocol):
+    async def exec(self, argv: list[str], cwd: str, timeout_s: int) -> ExecResult: ...
+
+
+@runtime_checkable
+class KnowledgeRetriever(Protocol):
+    async def search(
+        self, project_id: str, query: str, top_k: int
+    ) -> list[RetrievedChunk]: ...
+
+
+@runtime_checkable
+class ToolExecutor(Protocol):
+    def schemas(self) -> list[dict[str, Any]]: ...
+
+    def tools_hash(self) -> str: ...
+
+    def get_permission(self, name: str) -> str: ...
+
+    async def execute(
+        self, name: str, raw_arguments: str, tool_ctx: ToolContext
+    ) -> ToolOutput: ...

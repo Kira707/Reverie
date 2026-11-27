@@ -1,0 +1,331 @@
+"""Workspace filesystem and autonomous retrieval tools (read, write, edit, glob, grep).
+
+Every path passes through ``contained_path()``. ``write`` and ``edit`` attach a standard
+unified diff in ``ToolOutput.ui_diff`` exclusively for UI rendering without polluting
+the model-visible ``content`` payload.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import fnmatch
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Any
+
+from ...protocols import ToolContext, ToolOutput
+from ...sandbox.workspace import WorkspaceManager, contained_path
+
+_DEFAULT_READ_WINDOW = 250
+_MAX_GLOB_RESULTS = 200
+_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv"})
+
+
+def _unified_diff(rel_path: str, before: str, after: str) -> str:
+    lines = difflib.unified_diff(
+        before.splitlines(keepends=True),
+        after.splitlines(keepends=True),
+        fromfile=f"a/{rel_path}",
+        tofile=f"b/{rel_path}",
+    )
+    return "".join(lines)
+
+
+async def tool_read(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    target = contained_path(ctx.workspace_root, args["path"])
+    if not target.exists():
+        raise FileNotFoundError(f"File not found: {args['path']}")
+    if target.is_dir():
+        raise IsADirectoryError(f"Path is a directory, not a file: {args['path']}")
+
+    text = await asyncio.to_thread(target.read_text, encoding="utf-8")
+    lines = text.splitlines()
+    total = len(lines)
+    start = max(1, int(args.get("start_line") or 1))
+    end = int(args.get("end_line") or min(total, start + _DEFAULT_READ_WINDOW - 1))
+    if end < start:
+        raise ValueError(f"end_line ({end}) must be >= start_line ({start})")
+    end = min(total, end)
+
+    rel = target.relative_to(ctx.workspace_root.resolve()).as_posix()
+    if total == 0:
+        return ToolOutput(content=f"[{rel}] (empty file, 0 lines)")
+
+    if start > total:
+        return ToolOutput(
+            content=f"[{rel}] start_line={start} exceeds total lines ({total}).",
+            is_error=True,
+        )
+
+    numbered = [f"{idx:>5} | {lines[idx - 1]}" for idx in range(start, end + 1)]
+    header = f"[{rel} | lines {start}-{end} of {total}]"
+    footer = ""
+    if end < total:
+        footer = f"\n... ({total - end} more lines; call read with start_line={end + 1} to continue)"
+    return ToolOutput(content=f"{header}\n" + "\n".join(numbered) + footer)
+
+
+async def tool_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    target = contained_path(ctx.workspace_root, args["path"])
+    content = str(args["content"])
+    encoded = content.encode("utf-8")
+
+    ws = WorkspaceManager(ctx.workspace_root)
+    previous = ""
+    existed = target.exists()
+    if existed:
+        if target.is_dir():
+            raise IsADirectoryError(f"Cannot overwrite directory: {args['path']}")
+        previous = await asyncio.to_thread(target.read_text, encoding="utf-8")
+        delta_bytes = max(0, len(encoded) - len(previous.encode("utf-8")))
+    else:
+        delta_bytes = len(encoded)
+    await asyncio.to_thread(ws.check_quota, delta_bytes)
+
+    def _write_sync() -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    await asyncio.to_thread(_write_sync)
+    rel = target.relative_to(ctx.workspace_root.resolve()).as_posix()
+    diff_str = _unified_diff(rel, previous, content)
+    line_count = len(content.splitlines())
+    verb = "Updated" if existed else "Created"
+    return ToolOutput(
+        content=f"{verb} {rel} ({line_count} lines, {len(encoded)} bytes).",
+        ui_diff=diff_str,
+    )
+
+
+async def tool_edit(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    target = contained_path(ctx.workspace_root, args["path"])
+    if not target.exists():
+        raise FileNotFoundError(f"File not found: {args['path']}")
+    if target.is_dir():
+        raise IsADirectoryError(f"Cannot edit directory: {args['path']}")
+
+    old_text = str(args["old_text"])
+    new_text = str(args["new_text"])
+    replace_all = bool(args.get("replace_all", False))
+    if not old_text:
+        raise ValueError("old_text must not be empty")
+
+    before = await asyncio.to_thread(target.read_text, encoding="utf-8")
+    occurrences = before.count(old_text)
+    if occurrences == 0:
+        return ToolOutput(
+            content=f"Edit failed: old_text not found in {args['path']}. Read the file first to verify exact text.",
+            is_error=True,
+        )
+    if occurrences > 1 and not replace_all:
+        return ToolOutput(
+            content=(
+                f"Edit failed: old_text matched {occurrences} times in {args['path']}. "
+                "Provide more surrounding context or set replace_all=true."
+            ),
+            is_error=True,
+        )
+
+    after = before.replace(old_text, new_text) if replace_all else before.replace(old_text, new_text, 1)
+    delta_bytes = max(0, len(after.encode("utf-8")) - len(before.encode("utf-8")))
+    await asyncio.to_thread(WorkspaceManager(ctx.workspace_root).check_quota, delta_bytes)
+    await asyncio.to_thread(target.write_text, after, encoding="utf-8")
+
+    rel = target.relative_to(ctx.workspace_root.resolve()).as_posix()
+    diff_str = _unified_diff(rel, before, after)
+    replaced = occurrences if replace_all else 1
+    return ToolOutput(
+        content=f"Edited {rel}: replaced {replaced} occurrence(s).",
+        ui_diff=diff_str,
+    )
+
+
+def _glob_sync(root: Path, base: Path, pattern: str) -> tuple[list[str], bool]:
+    matches: list[str] = []
+    if not base.exists():
+        return matches, False
+
+    for candidate in base.glob(pattern):
+        if candidate.is_dir():
+            continue
+        try:
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(root):
+                continue
+            rel_parts = resolved.relative_to(root).parts
+            if any(part in _SKIP_DIRS for part in rel_parts):
+                continue
+            matches.append(resolved.relative_to(root).as_posix())
+        except OSError:
+            continue
+
+    matches.sort()
+    truncated = len(matches) > _MAX_GLOB_RESULTS
+    return matches[:_MAX_GLOB_RESULTS], truncated
+
+
+async def tool_glob(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    base_dir = str(args.get("base_dir") or ".")
+    base = contained_path(ctx.workspace_root, base_dir)
+    if not base.exists():
+        raise FileNotFoundError(f"Directory not found: {base_dir}")
+    pattern = str(args["pattern"])
+
+    matches, truncated = await asyncio.to_thread(
+        _glob_sync, ctx.workspace_root.resolve(), base, pattern
+    )
+    if not matches:
+        return ToolOutput(content=f"No files matched pattern '{pattern}' under '{base_dir}'.")
+    body = "\n".join(matches)
+    if truncated:
+        body += f"\n... (truncated to first {_MAX_GLOB_RESULTS} files)"
+    return ToolOutput(content=body)
+
+
+def _python_grep_sync(
+    root: Path,
+    search_target: Path,
+    pattern: str,
+    file_glob: str | None,
+    context_lines: int,
+    max_matches: int,
+) -> tuple[list[str], bool]:
+    regex = re.compile(pattern)
+    results: list[str] = []
+    match_count = 0
+    truncated = False
+
+    def _scan_file(fp: Path) -> None:
+        nonlocal match_count, truncated
+        if truncated:
+            return
+        try:
+            resolved = fp.resolve()
+            if not resolved.is_relative_to(root):
+                return
+            rel = resolved.relative_to(root).as_posix()
+        except OSError:
+            return
+        if file_glob and not (fnmatch.fnmatch(fp.name, file_glob) or fnmatch.fnmatch(rel, file_glob)):
+            return
+        try:
+            text = resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return
+
+        lines = text.splitlines()
+        for idx, line in enumerate(lines):
+            if regex.search(line):
+                match_count += 1
+                if match_count > max_matches:
+                    truncated = True
+                    return
+                lo = max(0, idx - context_lines)
+                hi = min(len(lines) - 1, idx + context_lines)
+                for cur in range(lo, hi + 1):
+                    sep = ":" if cur == idx else "-"
+                    results.append(f"{rel}{sep}{cur + 1}{sep}{lines[cur]}")
+                if context_lines > 0:
+                    results.append("--")
+
+    if search_target.is_file():
+        _scan_file(search_target)
+        return results, truncated
+
+    file_list: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(search_target, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for name in sorted(filenames):
+            file_list.append(Path(dirpath) / name)
+
+    for fp in file_list:
+        _scan_file(fp)
+        if truncated:
+            break
+    return results, truncated
+
+
+async def tool_grep(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    root = ctx.workspace_root.resolve()
+    search_rel = str(args.get("path") or ".")
+    target = contained_path(root, search_rel)
+    if not target.exists():
+        raise FileNotFoundError(f"Path not found: {search_rel}")
+
+    pattern = str(args["pattern"])
+    file_glob = args.get("glob")
+    context_lines = max(0, min(5, int(args.get("context_lines") or 0)))
+    max_matches = max(1, min(200, int(args.get("max_matches") or 80)))
+
+    # Validate regex upfront for deterministic error messages.
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"Invalid regular expression: {exc}") from exc
+
+    rg_bin = shutil.which("rg")
+    if rg_bin:
+        rel_target = target.relative_to(root).as_posix() or "."
+        argv = [
+            rg_bin,
+            "--line-number",
+            "--no-heading",
+            "--color=never",
+            "--path-separator=/",
+            "--hidden",
+            "--glob=!.git/**",
+            "--glob=!node_modules/**",
+            "--glob=!__pycache__/**",
+            "--glob=!.venv/**",
+        ]
+        if context_lines > 0:
+            argv.append(f"-C{context_lines}")
+        if file_glob:
+            argv.extend(["--glob", str(file_glob)])
+        argv.extend(["--", pattern, rel_target])
+
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await proc.communicate()
+        if proc.returncode in (0, 1):
+            raw_lines = [
+                line[2:] if line.startswith("./") else line
+                for line in stdout_b.decode("utf-8", errors="replace").splitlines()
+            ]
+            truncated = len(raw_lines) > max_matches
+            lines = raw_lines[:max_matches]
+            if not lines:
+                return ToolOutput(content=f"No matches for pattern '{pattern}'.")
+            out = "\n".join(lines)
+            if truncated:
+                out += f"\n... (truncated to {max_matches} lines)"
+            return ToolOutput(content=out)
+        err = stderr_b.decode("utf-8", errors="replace").strip()
+        if err:
+            return ToolOutput(content=f"grep failed: {err}", is_error=True)
+
+    lines, truncated = await asyncio.to_thread(
+        _python_grep_sync, root, target, pattern, file_glob, context_lines, max_matches
+    )
+    if not lines:
+        return ToolOutput(content=f"No matches for pattern '{pattern}'.")
+    out = "\n".join(lines)
+    if truncated:
+        out += f"\n... (truncated to {max_matches} matches)"
+    return ToolOutput(content=out)
+
+
+HANDLERS = {
+    "read": tool_read,
+    "write": tool_write,
+    "edit": tool_edit,
+    "glob": tool_glob,
+    "grep": tool_grep,
+}

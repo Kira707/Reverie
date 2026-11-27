@@ -1,0 +1,161 @@
+"""Five-point HookBus for modes, approvals, dynamic injections, and L3 output offloading."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from enum import Enum
+from typing import TYPE_CHECKING, Any, Literal
+
+from ..llm.types import LLMResult, LLMToolCall
+from ..protocols import ToolOutput
+from ..sandbox.workspace import contained_path
+
+if TYPE_CHECKING:
+    from ..context import RuntimeContext
+
+
+class HookPoint(str, Enum):
+    PRE_TURN = "pre_turn"
+    PRE_STEP = "pre_step"
+    PRE_EXECUTE = "pre_execute"
+    POST_TOOL = "post_tool"
+    STOP_GUARD = "stop_guard"
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionDecision:
+    action: Literal["allow", "ask", "deny"] = "allow"
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class StopDecision:
+    allow_stop: bool = True
+    synthetic_user_prompt: str | None = None
+
+
+PreTurnHook = Callable[["RuntimeContext", str], Awaitable[list[dict[str, Any]]]]
+PreStepHook = Callable[["RuntimeContext", int], Awaitable[None]]
+PreExecuteHook = Callable[["RuntimeContext", LLMToolCall, str], Awaitable[ExecutionDecision]]
+PostToolHook = Callable[["RuntimeContext", LLMToolCall, ToolOutput], Awaitable[ToolOutput]]
+StopGuardHook = Callable[["RuntimeContext", int, LLMResult], Awaitable[StopDecision]]
+
+
+class HookBus:
+    """Minimal ordered async hook dispatcher with zero unnecessary abstraction."""
+
+    def __init__(self) -> None:
+        self._pre_turn: list[PreTurnHook] = []
+        self._pre_step: list[PreStepHook] = []
+        self._pre_execute: list[PreExecuteHook] = []
+        self._post_tool: list[PostToolHook] = []
+        self._stop_guard: list[StopGuardHook] = []
+
+    def on_pre_turn(self, fn: PreTurnHook) -> None:
+        self._pre_turn.append(fn)
+
+    def on_pre_step(self, fn: PreStepHook) -> None:
+        self._pre_step.append(fn)
+
+    def on_pre_execute(self, fn: PreExecuteHook) -> None:
+        self._pre_execute.append(fn)
+
+    def on_post_tool(self, fn: PostToolHook) -> None:
+        self._post_tool.append(fn)
+
+    def on_stop_guard(self, fn: StopGuardHook) -> None:
+        self._stop_guard.append(fn)
+
+    async def emit_pre_turn(self, ctx: RuntimeContext, user_text: str) -> list[dict[str, Any]]:
+        injections: list[dict[str, Any]] = []
+        for fn in self._pre_turn:
+            items = await fn(ctx, user_text)
+            if items:
+                injections.extend(items)
+        return injections
+
+    async def emit_pre_step(self, ctx: RuntimeContext, step: int) -> None:
+        for fn in self._pre_step:
+            await fn(ctx, step)
+
+    async def emit_pre_execute(
+        self, ctx: RuntimeContext, call: LLMToolCall, permission: str
+    ) -> ExecutionDecision:
+        decision = ExecutionDecision(action="allow")
+        for fn in self._pre_execute:
+            res = await fn(ctx, call, permission)
+            if res.action == "deny":
+                return res
+            if res.action == "ask":
+                decision = res
+        return decision
+
+    async def emit_post_tool(
+        self, ctx: RuntimeContext, call: LLMToolCall, output: ToolOutput
+    ) -> ToolOutput:
+        current = output
+        for fn in self._post_tool:
+            current = await fn(ctx, call, current)
+        return current
+
+    async def emit_stop_guard(
+        self, ctx: RuntimeContext, step: int, result: LLMResult
+    ) -> StopDecision:
+        for fn in self._stop_guard:
+            decision = await fn(ctx, step, result)
+            if not decision.allow_stop:
+                return decision
+        return StopDecision(allow_stop=True)
+
+
+def make_l3_artifact_offload_hook(
+    *, max_bytes: int = 8192, preview_bytes: int = 1024
+) -> PostToolHook:
+    """L3 compaction hook: spill single tool outputs >8KB into ``.artifacts/tool_{call_id}.txt``."""
+
+    async def _offload(ctx: RuntimeContext, call: LLMToolCall, output: ToolOutput) -> ToolOutput:
+        encoded = output.content.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return output
+
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", call.id)[:64] or "call"
+        rel_path = f".artifacts/tool_{safe_id}.txt"
+        target = contained_path(ctx.workspace_root, rel_path)
+
+        def _write() -> None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(encoded)
+
+        await asyncio.to_thread(_write)
+        preview = encoded[:preview_bytes].decode("utf-8", errors="ignore")
+        new_content = (
+            f"{preview}\n\n"
+            f"[Output truncated: {len(encoded)} bytes exceeded {max_bytes}B inline limit. "
+            f"Full output saved to '{rel_path}'; use `read` or `grep` on that file if needed.]"
+        )
+        artifacts = list(output.artifacts)
+        artifacts.append(
+            {
+                "kind": "tool_output",
+                "path": rel_path,
+                "size_bytes": len(encoded),
+            }
+        )
+        return ToolOutput(
+            content=new_content,
+            is_error=output.is_error,
+            artifacts=artifacts,
+            stops_turn=output.stops_turn,
+            ui_diff=output.ui_diff,
+        )
+
+    return _offload
+
+
+def make_default_hook_bus() -> HookBus:
+    bus = HookBus()
+    bus.on_post_tool(make_l3_artifact_offload_hook())
+    return bus
