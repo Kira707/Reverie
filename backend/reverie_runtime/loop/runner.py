@@ -161,7 +161,7 @@ async def _execute_tool_calls(
             call_id=call.id,
             sandbox=ctx.sandbox,
             retriever=ctx.retriever,
-            metadata=ctx.metadata,
+            metadata={**ctx.metadata, "runtime_context": ctx},
         )
         raw_output = await ctx.tools.execute(call.name, call.arguments, tool_ctx)
         output: ToolOutput = await hooks.emit_post_tool(ctx, call, raw_output)

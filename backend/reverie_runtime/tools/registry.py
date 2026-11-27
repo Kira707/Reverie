@@ -225,6 +225,8 @@ def build_runtime_registry(
     include_sandbox: bool = True,
     include_workflow: bool = True,
     include_rag: bool = False,
+    include_web: bool = False,
+    include_subagent: bool = False,
 ) -> ToolRegistry:
     """Build deterministic multi-module builtin registry sorted by contract filename."""
     from .builtin.fs import HANDLERS as FS_HANDLERS
@@ -242,9 +244,23 @@ def build_runtime_registry(
         from .builtin.rag_search import HANDLERS as RAG_HANDLERS
 
         handlers.update(RAG_HANDLERS)
+    if include_web:
+        from .builtin.web import HANDLERS as WEB_HANDLERS
 
+        handlers.update(WEB_HANDLERS)
+    if include_subagent:
+        from .builtin.subagent import HANDLERS as SUBAGENT_HANDLERS
+
+        handlers.update(SUBAGENT_HANDLERS)
+
+    all_enabled = (
+        include_sandbox and include_workflow and include_rag and include_web and include_subagent
+    )
     registry = ToolRegistry()
     registry.load_contracts_and_bind(
-        _TOOLS_DATA_DIR, handlers, module="builtin", strict_all_contracts=False
+        _TOOLS_DATA_DIR,
+        handlers,
+        module="builtin",
+        strict_all_contracts=all_enabled,
     )
     return registry

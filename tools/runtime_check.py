@@ -507,6 +507,67 @@ async def check_kb_search_citations_contract() -> str:
     return "kb_search [ref:...] formatting & 11-field citations[] contract OK"
 
 
+async def check_ssrf_skills_subagent_and_mcp() -> str:
+    from backend.reverie_runtime.context_engine import scan_skills
+    from backend.reverie_runtime.tools import MCPBridge
+    from backend.reverie_runtime.tools.builtin.web import (
+        SSRFBlockedError,
+        SSRFSafeAsyncHTTPTransport,
+        fetch_url_safely,
+        validate_public_ip,
+    )
+
+    # 1. Anti-DNS-Rebinding SSRF guard
+    for bad_ip in ("127.0.0.1", "169.254.169.254", "10.0.0.1", "::ffff:127.0.0.1"):
+        try:
+            validate_public_ip(bad_ip)
+        except SSRFBlockedError:
+            continue
+        raise AssertionError(f"SSRF IP should be blocked: {bad_ip}")
+
+    async def _rebind_dns(_host: str, _port: int) -> list[str]:
+        return ["93.184.216.34", "169.254.169.254"]
+
+    tr = SSRFSafeAsyncHTTPTransport(
+        resolver=_rebind_dns,
+        inner_transport=httpx.MockTransport(lambda _r: httpx.Response(200, text="no")),
+    )
+    try:
+        await fetch_url_safely("https://rebind.test/x", transport=tr)
+    except SSRFBlockedError:
+        pass
+    else:
+        raise AssertionError("Expected SSRFBlockedError on rebinding DNS record")
+
+    # 2. Builtin skills & full 15-tool bidirectional contract integrity check
+    scan = scan_skills()
+    assert len(scan.skills) >= 2 and not scan.diagnostics
+    full_reg = build_runtime_registry(
+        include_sandbox=True,
+        include_workflow=True,
+        include_rag=True,
+        include_web=True,
+        include_subagent=True,
+    )
+    assert len(full_reg.schemas()) == 15
+
+    # 3. MCPBridge dynamic tool wrapping check
+    class _DummyMCP:
+        async def list_tools(self) -> Any:
+            t = type("T", (), {"name": "ping", "description": "Ping", "inputSchema": {"type": "object", "properties": {}}})()
+            return type("L", (), {"tools": [t]})()
+
+        async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+            return type("R", (), {"isError": False, "content": [{"text": f"pong:{name}"}]})()
+
+    bridge = MCPBridge()
+    added = await bridge.register_session_tools(server_name="demo", session=_DummyMCP(), registry=full_reg)
+    assert added == ["mcp_demo__ping"]
+    assert full_reg.get_spec("mcp_demo__ping").module == "mcp:demo"  # type: ignore[union-attr]
+    await bridge.aclose()
+    return "anti-SSRF IP pinning, 15 builtin contracts, >=2 skills & MCPBridge OK"
+
+
 async def main() -> int:
     checks: list[tuple[str, Any]] = [
         ("1. Runtime zero Web/ORM imports (AST)", check_zero_web_or_orm_imports),
@@ -520,6 +581,7 @@ async def main() -> int:
         ("9. Sandbox execve/timeout & HITL approval policies", check_sandbox_execve_timeout_and_approval_policies),
         ("10. Plan/Goal modes & cache-aware compaction", check_plan_goal_modes_and_compaction),
         ("11. Hybrid RAG kb_search citations contract", check_kb_search_citations_contract),
+        ("12. Anti-SSRF, Skills, 15 contracts & MCPBridge", check_ssrf_skills_subagent_and_mcp),
     ]
 
     passed = 0

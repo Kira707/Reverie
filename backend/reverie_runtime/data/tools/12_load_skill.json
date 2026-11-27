@@ -1,0 +1,17 @@
+{
+  "name": "load_skill",
+  "description": "Load the full instructions of an available SKILL.md package by name and sync its bundled scripts/references into the workspace '.skills/<name>/' directory.",
+  "permission": "read",
+  "stops_turn": false,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string",
+        "description": "Exact skill name from the L1 skills catalogue."
+      }
+    },
+    "required": ["name"],
+    "additionalProperties": false
+  }
+}

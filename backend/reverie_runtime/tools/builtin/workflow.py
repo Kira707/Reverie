@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from typing import Any
 
+from ...context_engine.skills import DEFAULT_SKILLS_DIR, scan_skills, sync_skill_assets
 from ...protocols import ToolContext, ToolOutput
 
 _VALID_TODO_STATUS = frozenset({"pending", "in_progress", "completed"})
@@ -74,8 +77,28 @@ async def tool_complete_goal(args: dict[str, Any], ctx: ToolContext) -> ToolOutp
     )
 
 
+async def tool_load_skill(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    name = str(args["name"]).strip()
+    skills_dir = Path(ctx.metadata.get("skills_dir") or DEFAULT_SKILLS_DIR)
+    scan = await asyncio.to_thread(scan_skills, skills_dir)
+    skill = next((s for s in scan.skills if s.name == name), None)
+    if skill is None:
+        avail = ", ".join(s.name for s in scan.skills) or "(none)"
+        return ToolOutput(
+            content=f"Skill '{name}' not found. Available skills: {avail}",
+            is_error=True,
+        )
+
+    synced = await asyncio.to_thread(sync_skill_assets, skill, ctx.workspace_root)
+    header = f"# Skill Loaded: {skill.name}\nSource: {skill.source_path}"
+    if synced:
+        header += "\nSynced workspace assets:\n" + "\n".join(f"- {p}" for p in synced)
+    return ToolOutput(content=f"{header}\n\n{skill.body}")
+
+
 HANDLERS = {
     "todo_write": tool_todo_write,
     "submit_plan": tool_submit_plan,
     "complete_goal": tool_complete_goal,
+    "load_skill": tool_load_skill,
 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .approval import ApprovalPolicy, CommandPolicy, StrictApprovalPolicy, load_command_policy
+from .mcp_bridge import MCPBridge, MCPServerConfig
 from .registry import (
     ToolArgumentError,
     ToolRegistry,
@@ -15,6 +16,8 @@ from .registry import (
 __all__ = [
     "ApprovalPolicy",
     "CommandPolicy",
+    "MCPBridge",
+    "MCPServerConfig",
     "StrictApprovalPolicy",
     "ToolArgumentError",
     "ToolRegistry",
