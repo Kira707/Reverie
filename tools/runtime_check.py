@@ -53,7 +53,12 @@ from backend.reverie_runtime.loop import (
     make_default_hook_bus,
     run_turn,
 )
-from backend.reverie_runtime.sandbox.workspace import PathContainmentError, contained_path
+from backend.reverie_runtime.sandbox import (
+    LocalRestrictedSandbox,
+    PathContainmentError,
+    contained_path,
+    validate_sandbox_argv,
+)
 from backend.reverie_runtime.session import (
     MemoryEventStore,
     build_structured_prompt_view,
@@ -61,6 +66,8 @@ from backend.reverie_runtime.session import (
 )
 from backend.reverie_runtime.session.projection import ORPHAN_TOOL_RESULT_PLACEHOLDER
 from backend.reverie_runtime.tools import (
+    ApprovalPolicy,
+    StrictApprovalPolicy,
     ToolArgumentError,
     build_default_registry,
     parse_arguments,
@@ -324,6 +331,35 @@ async def check_offline_react_loop_and_interrupt() -> str:
     return "multi-step loop, L3 artifact offload, ui_diff & cooperative interrupt OK"
 
 
+async def check_sandbox_execve_timeout_and_approval_policies() -> str:
+    for bad in (["sh", "-c", "id"], ["python", "a.py", "|", "cat"]):
+        try:
+            validate_sandbox_argv(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"Expected ValueError for forbidden argv: {bad}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        sbx = LocalRestrictedSandbox(tmp)
+        res = await sbx.exec([sys.executable, "-c", "import time; time.sleep(10)"], ".", 1)
+        assert res.timed_out is True and res.exit_code == -9
+
+    policy = ApprovalPolicy(auto_approve_writes=False, auto_approve_exec=False)
+    strict = StrictApprovalPolicy(policy)
+    dummy_ctx: Any = None
+    d_read = await policy(dummy_ctx, LLMToolCall("1", "read", "{}"), "read")
+    d_curl = await policy(
+        dummy_ctx, LLMToolCall("2", "run_command", '{"argv":["curl","http://x"]}'), "exec"
+    )
+    d_py_main = await policy(dummy_ctx, LLMToolCall("3", "run_python", '{"code":"1"}'), "exec")
+    d_py_sub = await strict(dummy_ctx, LLMToolCall("4", "run_python", '{"code":"1"}'), "exec")
+    assert d_read.action == "allow"
+    assert d_curl.action == "deny"
+    assert d_py_main.action == "ask"
+    assert d_py_sub.action == "deny"
+    return "execve shell guard, timeout tree kill, ApprovalPolicy & StrictApprovalPolicy OK"
+
+
 async def main() -> int:
     checks: list[tuple[str, Any]] = [
         ("1. Runtime zero Web/ORM imports (AST)", check_zero_web_or_orm_imports),
@@ -334,6 +370,7 @@ async def main() -> int:
         ("6. derive_messages() invariants", check_projection_invariants),
         ("7. Reasoning empty-output length guard", check_reasoning_length_guard),
         ("8. Offline ReAct loop, L3 offload & interrupt", check_offline_react_loop_and_interrupt),
+        ("9. Sandbox execve/timeout & HITL approval policies", check_sandbox_execve_timeout_and_approval_policies),
     ]
 
     passed = 0

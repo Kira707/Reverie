@@ -53,6 +53,17 @@ class Settings(BaseSettings):
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
     admin_bootstrap_invite: str = ""
 
+    # Sandbox configuration: 'auto' resolves to 'worker' in prod and 'local' in dev/test.
+    sandbox_mode: Literal["auto", "worker", "local"] = "auto"
+    sandbox_socket_path: str = "/run/reverie-sandbox/worker.sock"
+    sandbox_container_workspace_base: str = "/workspace"
+
+    @property
+    def effective_sandbox_mode(self) -> Literal["worker", "local"]:
+        if self.sandbox_mode == "auto":
+            return "worker" if self.env == "prod" else "local"
+        return self.sandbox_mode
+
     @model_validator(mode="after")
     def _validate_production_invariants(self) -> Settings:
         if self.env == "prod":
@@ -62,6 +73,10 @@ class Settings(BaseSettings):
                 raise ValueError("REVERIE_BYOK_MASTER_KEY must be configured in prod")
             if not self.cookie_secure:
                 raise ValueError("REVERIE_COOKIE_SECURE must be true in prod")
+            if self.sandbox_mode == "local":
+                raise ValueError(
+                    "REVERIE_SANDBOX_MODE='local' is forbidden in prod; use 'worker' (network_mode: none)"
+                )
         return self
 
 

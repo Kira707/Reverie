@@ -1,0 +1,23 @@
+{
+  "name": "run_python",
+  "description": "Execute Python code inside the isolated project sandbox. Save generated charts or tables (PNG, SVG, CSV, JSON, HTML) into the '.artifacts/' directory so they are automatically attached as previewable artifacts.",
+  "permission": "exec",
+  "stops_turn": false,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "code": {
+        "type": "string",
+        "description": "Python 3 source code to execute inside the project workspace."
+      },
+      "timeout_s": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 30,
+        "description": "Execution timeout in seconds (default: 20, max: 30)."
+      }
+    },
+    "required": ["code"],
+    "additionalProperties": false
+  }
+}

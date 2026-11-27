@@ -97,13 +97,26 @@ def _validate_basic_schema(spec: ToolSpec, args: dict[str, Any]) -> None:
     for key, val in args.items():
         if val is None or key not in props:
             continue
-        expected = props[key].get("type")
+        prop_schema = props[key]
+        expected = prop_schema.get("type")
         if expected == "string" and not isinstance(val, str):
             raise ToolArgumentError(f"Argument '{key}' must be a string")
         elif expected == "integer" and (isinstance(val, bool) or not isinstance(val, int)):
             raise ToolArgumentError(f"Argument '{key}' must be an integer")
+        elif expected == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))):
+            raise ToolArgumentError(f"Argument '{key}' must be a number")
         elif expected == "boolean" and not isinstance(val, bool):
             raise ToolArgumentError(f"Argument '{key}' must be a boolean")
+        elif expected == "object" and not isinstance(val, dict):
+            raise ToolArgumentError(f"Argument '{key}' must be an object")
+        elif expected == "array":
+            if not isinstance(val, list):
+                raise ToolArgumentError(f"Argument '{key}' must be an array")
+            item_type = (prop_schema.get("items") or {}).get("type")
+            if item_type == "string" and not all(isinstance(x, str) for x in val):
+                raise ToolArgumentError(f"Argument '{key}' elements must all be strings")
+            elif item_type == "object" and not all(isinstance(x, dict) for x in val):
+                raise ToolArgumentError(f"Argument '{key}' elements must all be objects")
 
 
 class ToolRegistry:
@@ -127,6 +140,7 @@ class ToolRegistry:
         handlers: dict[str, ToolHandler],
         *,
         module: str = "builtin",
+        strict_all_contracts: bool = True,
     ) -> None:
         """Load contracts in sorted filename order for byte-identical Prefix Cache stability."""
         json_files = sorted(contracts_dir.glob("*.json"), key=lambda p: p.name)
@@ -135,7 +149,9 @@ class ToolRegistry:
             raw = json.loads(path.read_text(encoding="utf-8"))
             name = str(raw["name"])
             if name not in handlers:
-                raise RuntimeError(f"Tool contract '{name}' ({path.name}) has no bound handler")
+                if strict_all_contracts:
+                    raise RuntimeError(f"Tool contract '{name}' ({path.name}) has no bound handler")
+                continue
             spec = ToolSpec(
                 name=name,
                 description=str(raw["description"]),
@@ -194,9 +210,28 @@ class ToolRegistry:
 
 
 def build_default_registry() -> ToolRegistry:
-    """Build the M1 builtin registry (read, write, edit, glob, grep)."""
+    """Build the M1 builtin filesystem registry (read, write, edit, glob, grep)."""
     from .builtin.fs import HANDLERS as FS_HANDLERS
 
     registry = ToolRegistry()
-    registry.load_contracts_and_bind(_TOOLS_DATA_DIR, FS_HANDLERS, module="builtin.fs")
+    registry.load_contracts_and_bind(
+        _TOOLS_DATA_DIR, FS_HANDLERS, module="builtin.fs", strict_all_contracts=False
+    )
+    return registry
+
+
+def build_runtime_registry(*, include_sandbox: bool = True) -> ToolRegistry:
+    """Build deterministic multi-module builtin registry sorted by contract filename."""
+    from .builtin.fs import HANDLERS as FS_HANDLERS
+
+    handlers: dict[str, ToolHandler] = dict(FS_HANDLERS)
+    if include_sandbox:
+        from .builtin.sandbox_exec import HANDLERS as SANDBOX_HANDLERS
+
+        handlers.update(SANDBOX_HANDLERS)
+
+    registry = ToolRegistry()
+    registry.load_contracts_and_bind(
+        _TOOLS_DATA_DIR, handlers, module="builtin", strict_all_contracts=False
+    )
     return registry
