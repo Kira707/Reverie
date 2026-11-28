@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   Bot,
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { formatCompactTokens, formatDurationMs } from '@/core/eventProjector';
 import { parseUnifiedDiff } from '@/core/parsers';
+import { useUiStore } from '@/stores/uiStore';
 import type { ToolCallItem, ToolPermissionBadge } from '@/types/ui';
 import { InlineDiffView } from './InlineDiffView';
 import { RagRefPill } from './RagRefPill';
@@ -67,10 +68,17 @@ export function ToolCallCard({
   onOpenSubagentSession,
   onOpenFilePreview,
 }: ToolCallCardProps) {
+  const toolCollapseEpoch = useUiStore((s) => s.toolCollapseEpoch);
   const hasDiff = Boolean(item.uiDiff);
   const [expanded, setExpanded] = useState(hasDiff);
   const badge = BADGE_STYLE[item.permissionBadge];
   const durationLabel = formatDurationMs(item.durationMs);
+
+  useEffect(() => {
+    if (toolCollapseEpoch > 0) {
+      setExpanded(false);
+    }
+  }, [toolCollapseEpoch]);
 
   const diffStats = useMemo(
     () => (item.uiDiff ? parseUnifiedDiff(item.uiDiff) : null),

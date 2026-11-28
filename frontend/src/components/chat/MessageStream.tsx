@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -13,24 +13,71 @@ import {
   Zap,
 } from 'lucide-react';
 import { isNearBottom } from '@/core/streamBatcher';
+import { sharedStreamFeather } from '@/core/streamFeather';
 import type { FileEntry, ProjectOut } from '@/types/api';
 import type { GoalProgressSnapshot, RagCitation } from '@/types/events';
 import type { CompactionDividerItem, RenderTurn, StreamItem } from '@/types/ui';
 import { GoalBanner } from './GoalBanner';
 import { HitlApprovalCard } from './HitlApprovalCard';
+import { NavigatorRail } from './NavigatorRail';
 import { PlanCard } from './PlanCard';
 import { ReasoningBlock } from './ReasoningBlock';
 import { SafeMarkdown } from './SafeMarkdown';
 import { ToolCallCard } from './ToolCallCard';
 import { UserBubble } from './UserBubble';
 
-const MAX_RENDERED_ITEMS = 60;
+const MAX_RENDERED_TURNS = 60;
+const MAX_RENDERED_CARDS = 120;
 
 const QUICK_PROMPTS = [
   '先列出工作区内的所有文件，然后精读论文并总结其核心架构与实验结论。',
   '检索工作区文档中提到的关键方法或指标，并给出带原文件出处的结构化摘要。',
   '请用中文简述当前工作区文件的目录结构与主要内容。',
 ];
+
+function StreamingFeatherMarkdown({
+  content,
+  isStreaming,
+  citationsByChunkId,
+  onJumpToCitation,
+}: {
+  content: string;
+  isStreaming: boolean;
+  citationsByChunkId: Record<string, RagCitation>;
+  onJumpToCitation?: (path: string, startLine?: number, endLine?: number) => void;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const prevLenRef = useRef(content.length);
+
+  useEffect(() => {
+    if (!isStreaming) {
+      prevLenRef.current = content.length;
+      return;
+    }
+    const delta = content.length - prevLenRef.current;
+    prevLenRef.current = content.length;
+    if (delta > 0) {
+      sharedStreamFeather.pushTrailingDelta(containerRef.current, delta);
+    }
+  }, [content, isStreaming]);
+
+  useEffect(() => {
+    if (!isStreaming) {
+      sharedStreamFeather.clear();
+    }
+  }, [isStreaming]);
+
+  return (
+    <div ref={containerRef} data-streaming-text={isStreaming ? 'true' : undefined}>
+      <SafeMarkdown
+        content={content}
+        isStreaming={isStreaming}
+        citationsByChunkId={citationsByChunkId}
+        onJumpToCitation={onJumpToCitation}
+      />
+    </div>
+  );
+}
 
 function CompactionDivider({ item }: { item: CompactionDividerItem }) {
   const [expanded, setExpanded] = useState(false);
@@ -87,20 +134,24 @@ function CompactionDivider({ item }: { item: CompactionDividerItem }) {
 
 interface TurnViewProps {
   turn: RenderTurn;
+  isPulsing: boolean;
   primaryPendingApprovalId: string | null;
   isStreaming: boolean;
+  readOnly?: boolean;
   citationsByChunkId: Record<string, RagCitation>;
-  onForkAtSeq: (seq: number) => void;
-  onSubmitApproval: (callId: string, approved: boolean, reason?: string) => void;
-  onPlanRequestModify: (callId: string, feedback: string) => void;
-  onOpenSubagentSession: (childSessionId: string) => void;
-  onOpenFilePreview: (path: string, startLine?: number, endLine?: number) => void;
+  onForkAtSeq?: (seq: number) => void;
+  onSubmitApproval?: (callId: string, approved: boolean, reason?: string) => void;
+  onPlanRequestModify?: (callId: string, feedback: string) => void;
+  onOpenSubagentSession?: (childSessionId: string) => void;
+  onOpenFilePreview?: (path: string, startLine?: number, endLine?: number) => void;
 }
 
-function TurnView({
+export function TurnView({
   turn,
+  isPulsing,
   primaryPendingApprovalId,
   isStreaming,
+  readOnly = false,
   citationsByChunkId,
   onForkAtSeq,
   onSubmitApproval,
@@ -121,7 +172,10 @@ function TurnView({
   };
 
   return (
-    <section className="space-y-3" data-turn-seq={turn.userSeq}>
+    <section
+      className={`space-y-3 transition-colors ${isPulsing ? 'rev-turn-pulse p-1.5 -m-1.5' : ''}`}
+      data-turn-seq={turn.userSeq}
+    >
       {turn.userSeq >= 0 && (
         <UserBubble
           content={turn.userContent}
@@ -156,7 +210,8 @@ function TurnView({
       <div className="space-y-2.5">
         {turn.steps.map((step) => {
           const hasText = step.content.trim().length > 0;
-          const canForkStep = step.assistantMessageSeq !== null && !turn.isRunning;
+          const canForkStep =
+            !readOnly && Boolean(onForkAtSeq) && step.assistantMessageSeq !== null && !turn.isRunning;
 
           return (
             <div key={step.id} className="space-y-1.5">
@@ -170,7 +225,7 @@ function TurnView({
               {step.toolCalls.length > 0 && (
                 <div className="space-y-1">
                   {step.toolCalls.map((tc) => {
-                    if (tc.name === 'submit_plan' && tc.planProposal) {
+                    if (tc.name === 'submit_plan' && tc.planProposal && !readOnly && onSubmitApproval && onPlanRequestModify) {
                       return (
                         <PlanCard
                           key={tc.id}
@@ -181,7 +236,7 @@ function TurnView({
                         />
                       );
                     }
-                    if (tc.status === 'awaiting_approval') {
+                    if (tc.status === 'awaiting_approval' && !readOnly && onSubmitApproval) {
                       return (
                         <HitlApprovalCard
                           key={tc.id}
@@ -208,8 +263,9 @@ function TurnView({
 
               {hasText && (
                 <div className="group/msg">
-                  <SafeMarkdown
+                  <StreamingFeatherMarkdown
                     content={step.content}
+                    isStreaming={step.contentStreaming}
                     citationsByChunkId={citationsByChunkId}
                     onJumpToCitation={onOpenFilePreview}
                   />
@@ -218,7 +274,7 @@ function TurnView({
                     <div className="mt-1.5 flex items-center gap-1.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
                       <button
                         type="button"
-                        onClick={() => onForkAtSeq(step.assistantMessageSeq!)}
+                        onClick={() => onForkAtSeq?.(step.assistantMessageSeq!)}
                         title={`从稳态回复 #${step.assistantMessageSeq} 派生新分支会话`}
                         className="flex items-center gap-1 rounded-[6px] px-2 py-1 text-[11px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
                         style={{
@@ -259,7 +315,7 @@ function TurnView({
           );
         })}
 
-        {/* Running Indicator when waiting for first chunk or next step */}
+        {/* Running Indicator */}
         {turn.isRunning && (
           <div className="flex items-center gap-2 py-1 text-[12px]" style={{ color: 'var(--fg-muted)' }}>
             <Loader2
@@ -318,6 +374,40 @@ function TurnView({
   );
 }
 
+/**
+ * Bounded DOM window selector: caps visible tail to at most 60 turns and 120 top-level cards.
+ */
+function sliceBoundedItems(items: StreamItem[], extraBudget: number): StreamItem[] {
+  const maxTurns = MAX_RENDERED_TURNS + extraBudget;
+  const maxCards = MAX_RENDERED_CARDS + extraBudget * 2;
+  let cardSum = 0;
+  let turnCount = 0;
+  let startIdx = items.length;
+
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]!;
+    const itemCards =
+      item.kind === 'compaction'
+        ? 1
+        : 1 +
+          item.turn.steps.reduce(
+            (acc, st) => acc + Math.max(1, st.toolCalls.length + (st.content ? 1 : 0)),
+            0,
+          );
+    if (
+      startIdx < items.length &&
+      (turnCount >= maxTurns || cardSum + itemCards > maxCards)
+    ) {
+      break;
+    }
+    cardSum += itemCards;
+    turnCount += 1;
+    startIdx = i;
+  }
+
+  return items.slice(startIdx);
+}
+
 interface MessageStreamProps {
   project: ProjectOut | null;
   projectFiles: FileEntry[];
@@ -367,12 +457,36 @@ export function MessageStream({
   const stickToBottomRef = useRef(true);
   const [showJumpButton, setShowJumpButton] = useState(false);
   const [windowStartOffset, setWindowStartOffset] = useState(0);
+  const [activeTurnSeq, setActiveTurnSeq] = useState<number | null>(null);
+  const [pulsingTurnSeq, setPulsingTurnSeq] = useState<number | null>(null);
+  const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const visibleItems =
-    streamItems.length > MAX_RENDERED_ITEMS + windowStartOffset
-      ? streamItems.slice(streamItems.length - (MAX_RENDERED_ITEMS + windowStartOffset))
-      : streamItems;
+  const visibleItems = useMemo(
+    () => sliceBoundedItems(streamItems, windowStartOffset),
+    [streamItems, windowStartOffset],
+  );
   const hiddenCount = streamItems.length - visibleItems.length;
+
+  const allTurns = useMemo(
+    () =>
+      streamItems
+        .filter((i): i is { kind: 'turn'; turn: RenderTurn } => i.kind === 'turn')
+        .map((i) => i.turn),
+    [streamItems],
+  );
+
+  useEffect(() => {
+    if (allTurns.length > 0 && activeTurnSeq === null) {
+      setActiveTurnSeq(allTurns[allTurns.length - 1]!.userSeq);
+    }
+  }, [allTurns, activeTurnSeq]);
+
+  useEffect(() => {
+    return () => {
+      if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current);
+      sharedStreamFeather.clear();
+    };
+  }, []);
 
   const handleScroll = useCallback(() => {
     const el = viewportRef.current;
@@ -400,6 +514,29 @@ export function MessageStream({
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
 
+  const handleJumpToTurn = useCallback((userSeq: number) => {
+    const el = viewportRef.current;
+    if (!el) return;
+    setActiveTurnSeq(userSeq);
+    const target = el.querySelector<HTMLElement>(`[data-turn-seq="${userSeq}"]`);
+    if (target) {
+      stickToBottomRef.current = false;
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      setPulsingTurnSeq(userSeq);
+      if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = setTimeout(() => setPulsingTurnSeq(null), 620);
+    } else {
+      // Turn is outside current bounded window -> expand window and jump on next frame
+      setWindowStartOffset((prev) => prev + 60);
+      window.requestAnimationFrame(() => {
+        const revealed = viewportRef.current?.querySelector<HTMLElement>(
+          `[data-turn-seq="${userSeq}"]`,
+        );
+        revealed?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
+  }, []);
+
   const regularFiles = projectFiles.filter((f) => !f.is_dir);
 
   return (
@@ -426,10 +563,18 @@ export function MessageStream({
         </div>
       )}
 
+      {/* Inner-left 16px Conversation Navigator Rail (§4.2 #2) */}
+      <NavigatorRail
+        turns={allTurns}
+        activeTurnSeq={activeTurnSeq}
+        onJumpToTurn={handleJumpToTurn}
+      />
+
       <div
         ref={viewportRef}
+        data-chat-scroll="true"
         onScroll={handleScroll}
-        className="rev-scroll flex-1 overflow-y-auto px-5 py-6"
+        className="rev-scroll flex-1 overflow-y-auto px-5 py-6 sm:pl-7"
       >
         <div className="mx-auto w-full max-w-[780px]">
           {loadingSession ? (
@@ -547,6 +692,7 @@ export function MessageStream({
                   <TurnView
                     key={item.turn.id}
                     turn={item.turn}
+                    isPulsing={pulsingTurnSeq === item.turn.userSeq}
                     primaryPendingApprovalId={primaryPendingApprovalId}
                     isStreaming={isStreaming}
                     citationsByChunkId={citationsByChunkId}

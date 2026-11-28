@@ -123,6 +123,22 @@
   animation: rev-pulse-dot 1.4s ease-in-out infinite;
 }
 
+@keyframes rev-turn-focus-pulse {
+  0% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--mode-accent) 45%, transparent);
+    background-color: color-mix(in srgb, var(--mode-accent-soft) 65%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    background-color: transparent;
+  }
+}
+
+.rev-turn-pulse {
+  border-radius: var(--r-md);
+  animation: rev-turn-focus-pulse 600ms var(--ease-out-clean) forwards;
+}
+
 /* Safe AST Markdown rendering typography */
 .rev-markdown {
   font-size: var(--text-body);

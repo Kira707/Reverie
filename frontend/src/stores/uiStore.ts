@@ -47,6 +47,7 @@ interface UiState {
   dismissedErrorAuraSeq: number;
   goalCompletedAuraActive: boolean;
   composerFocusNonce: number;
+  toolCollapseEpoch: number;
   toast: ToastNotice | null;
 
   setTheme: (theme: ThemeMode) => void;
@@ -70,6 +71,7 @@ interface UiState {
   dismissErrorAura: (seq: number) => void;
   triggerGoalCompletedAura: () => void;
   requestComposerFocus: () => void;
+  collapseAllTools: () => void;
   showToast: (text: string, tone?: 'info' | 'success' | 'error') => void;
   clearToast: () => void;
 }
@@ -94,6 +96,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   dismissedErrorAuraSeq: -1,
   goalCompletedAuraActive: false,
   composerFocusNonce: 0,
+  toolCollapseEpoch: 0,
   toast: null,
 
   setTheme: (theme) => {
@@ -179,6 +182,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
 
   requestComposerFocus: () => set((s) => ({ composerFocusNonce: s.composerFocusNonce + 1 })),
+
+  collapseAllTools: () => set((s) => ({ toolCollapseEpoch: s.toolCollapseEpoch + 1 })),
 
   showToast: (text, tone = 'info') => {
     if (toastTimer) clearTimeout(toastTimer);

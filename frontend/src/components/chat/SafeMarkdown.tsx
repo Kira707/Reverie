@@ -3,6 +3,7 @@ import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { parseRagRefTokens } from '@/core/parsers';
 import type { RagCitation } from '@/types/events';
+import { CollapsibleCodeBlock } from './CollapsibleCodeBlock';
 import { RagRefPill } from './RagRefPill';
 
 function sanitizeHref(href: string | undefined): string | undefined {
@@ -60,20 +61,39 @@ function hydrateRagRefs(
   });
 }
 
+function extractCodePayload(children: ReactNode): { code: string; language: string } | null {
+  const arr = Children.toArray(children);
+  const first = arr[0];
+  if (isValidElement<{ className?: string; children?: ReactNode }>(first)) {
+    const cls = first.props.className ?? '';
+    const langMatch = /language-([\w+-]+)/.exec(cls);
+    const language = langMatch?.[1] ?? 'text';
+    const rawText = Children.toArray(first.props.children)
+      .map((c) => (typeof c === 'string' || typeof c === 'number' ? String(c) : ''))
+      .join('');
+    return { code: rawText, language };
+  }
+  return null;
+}
+
 interface SafeMarkdownProps {
   content: string;
   className?: string;
+  isStreaming?: boolean;
   citationsByChunkId?: Record<string, RagCitation>;
   onJumpToCitation?: (path: string, startLine?: number, endLine?: number) => void;
 }
 
 /**
  * Safe AST Markdown renderer: strictly skips raw HTML, filters dangerous URL schemes,
- * renders inline [ref:...] citations as interactive RagRefPills, and never touches dangerouslySetInnerHTML.
+ * renders inline [ref:...] citations as interactive RagRefPills, wraps fenced code blocks
+ * in CollapsibleCodeBlock (sticky header + scrollTop-compensated collapse when >= 48 lines),
+ * and never touches dangerouslySetInnerHTML.
  */
 export function SafeMarkdown({
   content,
   className = '',
+  isStreaming = false,
   citationsByChunkId = {},
   onJumpToCitation,
 }: SafeMarkdownProps) {
@@ -107,8 +127,21 @@ export function SafeMarkdown({
           <table>{children}</table>
         </div>
       ),
+      pre: ({ children }) => {
+        const payload = extractCodePayload(children);
+        if (!payload) {
+          return <pre>{children}</pre>;
+        }
+        return (
+          <CollapsibleCodeBlock
+            code={payload.code}
+            language={payload.language}
+            isStreaming={isStreaming}
+          />
+        );
+      },
     }),
-    [citationsByChunkId, onJumpToCitation],
+    [citationsByChunkId, onJumpToCitation, isStreaming],
   );
 
   return (
