@@ -4,11 +4,14 @@ import {
   ChevronDown,
   Cpu,
   GitBranch,
+  Menu,
   Moon,
   PanelLeft,
   PanelRight,
+  Square,
   Sun,
 } from 'lucide-react';
+import { useIsMobile } from '@/components/layout/ThreePaneShell';
 import { ModelParamsPopover } from '@/components/settings/ModelParamsPopover';
 import { inferModelProfile, resolveModelParamWarnings } from '@/core/eventProjector';
 import { useAuthStore } from '@/stores/authStore';
@@ -19,6 +22,7 @@ import type { ExecutionMode, SessionDetailOut } from '@/types/api';
 interface SlimHeaderProps {
   session: SessionDetailOut | null;
   activeModel: string;
+  waterlinePct?: number;
   parentSessionTitle?: string | null;
   onSelectParentSession: (parentId: string) => void;
 }
@@ -34,9 +38,11 @@ const MODE_META: Record<ExecutionMode, { label: string; colorVar: string }> = {
 export function SlimHeader({
   session,
   activeModel,
+  waterlinePct = 0,
   parentSessionTitle,
   onSelectParentSession,
 }: SlimHeaderProps) {
+  const isMobile = useIsMobile();
   const {
     theme,
     toggleTheme,
@@ -46,10 +52,17 @@ export function SlimHeader({
     toggleLeft,
     rightOpen,
     toggleRight,
+    openInspectorTab,
     inspectorPulse,
   } = useUiStore();
   const { apiKeys } = useAuthStore();
-  const { selectedApiKeyId, modelOverrides, reasoningEffort, isStreaming } = useSessionStore();
+  const {
+    selectedApiKeyId,
+    modelOverrides,
+    reasoningEffort,
+    isStreaming,
+    interruptActiveTurn,
+  } = useSessionStore();
 
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const modelMenuRef = useRef<HTMLDivElement>(null);
@@ -77,6 +90,110 @@ export function SlimHeader({
   );
 
   const activeModeIndex = Math.max(0, MODE_ORDER.indexOf(mode));
+  const activeModeMeta = MODE_META[mode];
+
+  // Compact 48px Mobile Header (< 768px): Hamburger + Mode Badge + Mini Waterline % + Interrupt + Sheet Toggle
+  if (isMobile) {
+    const cycleMode = () => {
+      if (isStreaming) return;
+      const next = MODE_ORDER[(activeModeIndex + 1) % MODE_ORDER.length]!;
+      setMode(next);
+    };
+
+    return (
+      <header
+        data-testid="mobile-slim-header"
+        className="relative z-20 flex h-[48px] shrink-0 items-center justify-between gap-2 px-2.5"
+        style={{
+          backgroundColor: 'var(--bg-tonal-2)',
+          borderBottom: '1px solid var(--border-subtle)',
+        }}
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="mobile-menu-btn"
+            onClick={toggleLeft}
+            aria-label="打开项目与会话抽屉"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] hover:bg-[var(--hover-wash)]"
+            style={{ color: 'var(--fg-primary)' }}
+          >
+            <Menu size={17} />
+          </button>
+
+          <button
+            type="button"
+            onClick={cycleMode}
+            disabled={isStreaming}
+            className="flex h-6 shrink-0 items-center gap-1.5 rounded-full px-2 text-[11px] font-medium"
+            style={{
+              backgroundColor: 'var(--bg-tonal-3)',
+              border: '1px solid var(--border-card)',
+              color: 'var(--fg-primary)',
+            }}
+          >
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{ backgroundColor: activeModeMeta.colorVar }}
+            />
+            <span>{activeModeMeta.label}</span>
+          </button>
+
+          <span className="truncate text-[12.5px] font-medium" style={{ color: 'var(--fg-secondary)' }}>
+            {session?.title ?? 'Reverie'}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="mobile-waterline-btn"
+            onClick={() => openInspectorTab('prompt')}
+            className="tabular-nums rounded-full px-2 py-0.5 font-mono text-[11px]"
+            style={{
+              backgroundColor: 'var(--bg-tonal-0)',
+              border: '1px solid var(--border-card)',
+              color:
+                waterlinePct > 85
+                  ? 'var(--accent-coral-solid)'
+                  : waterlinePct >= 70
+                    ? 'var(--accent-amber-solid)'
+                    : 'var(--accent-cobalt-solid)',
+            }}
+          >
+            {waterlinePct}%
+          </button>
+
+          {isStreaming && (
+            <button
+              type="button"
+              onClick={() => void interruptActiveTurn()}
+              aria-label="停止生成"
+              className="flex h-7 w-7 items-center justify-center rounded-[6px] text-white"
+              style={{ backgroundColor: 'var(--accent-coral-solid)' }}
+            >
+              <Square size={11} fill="currentColor" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="mobile-inspector-btn"
+            onClick={toggleRight}
+            aria-label="打开底部检查器抽屉"
+            className="flex h-7 w-7 items-center justify-center rounded-[6px]"
+            style={{
+              backgroundColor: rightOpen ? 'var(--mode-accent-soft)' : 'transparent',
+              border: `1px solid ${rightOpen ? 'var(--mode-accent-border)' : 'var(--border-subtle)'}`,
+              color: rightOpen ? 'var(--mode-accent)' : 'var(--fg-secondary)',
+            }}
+          >
+            <PanelRight size={14} />
+          </button>
+        </div>
+      </header>
+    );
+  }
 
   return (
     <header
@@ -157,7 +274,6 @@ export function SlimHeader({
         role="group"
         aria-label="执行模式"
       >
-        {/* Sliding Spring Thumb */}
         <span
           aria-hidden="true"
           className="pointer-events-none absolute left-[3px] top-[3px] h-[22px] w-[76px] rounded-[6px] transition-transform"

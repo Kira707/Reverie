@@ -273,6 +273,7 @@ export function WorkbenchPage() {
             <SlimHeader
               session={activeSessionDetail}
               activeModel={projected.activeModel}
+              waterlinePct={Math.round(projected.waterline.usageRatio * 100)}
               parentSessionTitle={parentSessionTitle}
               onSelectParentSession={handleSelectSession}
             />

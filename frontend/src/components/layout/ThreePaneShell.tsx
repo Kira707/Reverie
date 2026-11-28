@@ -1,7 +1,27 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { useUiStore } from '@/stores/uiStore';
+import { MobileBottomSheet } from './MobileBottomSheet';
 import { ResizableSash } from './ResizableSash';
+
+const MOBILE_MEDIA_QUERY = '(max-width: 767px)';
+
+export function useIsMobile(): boolean {
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia(MOBILE_MEDIA_QUERY).matches : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia(MOBILE_MEDIA_QUERY);
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    setIsMobile(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  return isMobile;
+}
 
 interface ThreePaneShellProps {
   leftPane: ReactNode;
@@ -10,6 +30,7 @@ interface ThreePaneShellProps {
 }
 
 export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShellProps) {
+  const isMobile = useIsMobile();
   const {
     leftWidth,
     leftOpen,
@@ -17,41 +38,80 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
     rightOpen,
     setLeftWidth,
     resetLeftWidth,
+    toggleLeft,
     setRightWidth,
     resetRightWidth,
+    setRightOpen,
     toast,
     clearToast,
   } = useUiStore();
 
+  // Auto-collapse side panes when entering < 768px mobile layout so chat stays full-screen
+  useEffect(() => {
+    if (isMobile) {
+      if (useUiStore.getState().leftOpen) {
+        useUiStore.getState().toggleLeft();
+      }
+      if (useUiStore.getState().rightOpen) {
+        useUiStore.getState().setRightOpen(false);
+      }
+    }
+  }, [isMobile]);
+
   return (
     <div
+      data-layout-mode={isMobile ? 'mobile' : 'desktop'}
       className="relative flex h-full w-full overflow-hidden"
       style={{ backgroundColor: 'var(--bg-tonal-2)', color: 'var(--fg-primary)' }}
     >
-      {/* Left Rail: Project & Lineage Session Tree */}
-      <aside
-        className="h-full shrink-0 overflow-hidden transition-[width,opacity]"
-        style={{
-          width: leftOpen ? `${leftWidth}px` : '0px',
-          opacity: leftOpen ? 1 : 0,
-          backgroundColor: 'var(--bg-tonal-1)',
-          transitionDuration: 'var(--dur-panel)',
-          transitionTimingFunction: 'var(--ease-spring-panel)',
-        }}
-        aria-hidden={!leftOpen}
-      >
-        <div className="flex h-full flex-col" style={{ width: `${leftWidth}px` }}>
-          {leftPane}
-        </div>
-      </aside>
+      {/* Desktop Left Rail vs Mobile Overlay Drawer */}
+      {!isMobile ? (
+        <>
+          <aside
+            className="h-full shrink-0 overflow-hidden transition-[width,opacity]"
+            style={{
+              width: leftOpen ? `${leftWidth}px` : '0px',
+              opacity: leftOpen ? 1 : 0,
+              backgroundColor: 'var(--bg-tonal-1)',
+              transitionDuration: 'var(--dur-panel)',
+              transitionTimingFunction: 'var(--ease-spring-panel)',
+            }}
+            aria-hidden={!leftOpen}
+          >
+            <div className="flex h-full flex-col" style={{ width: `${leftWidth}px` }}>
+              {leftPane}
+            </div>
+          </aside>
 
-      {leftOpen && (
-        <ResizableSash
-          side="left"
-          currentWidth={leftWidth}
-          onResize={setLeftWidth}
-          onReset={resetLeftWidth}
-        />
+          {leftOpen && (
+            <ResizableSash
+              side="left"
+              currentWidth={leftWidth}
+              onResize={setLeftWidth}
+              onReset={resetLeftWidth}
+            />
+          )}
+        </>
+      ) : (
+        leftOpen && (
+          <div
+            data-testid="mobile-left-drawer"
+            className="fixed inset-0 z-40 flex bg-black/55"
+            onClick={toggleLeft}
+          >
+            <aside
+              className="flex h-full w-[280px] max-w-[84vw] flex-col overflow-hidden"
+              style={{
+                backgroundColor: 'var(--bg-tonal-1)',
+                borderRight: '1px solid var(--border-strong)',
+                boxShadow: 'var(--shadow-popover)',
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {leftPane}
+            </aside>
+          </div>
+        )
       )}
 
       {/* Center Stage: Conversation & Autonomous Execution Canvas */}
@@ -62,31 +122,39 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
         {centerPane}
       </main>
 
-      {rightOpen && (
-        <ResizableSash
-          side="right"
-          currentWidth={rightWidth}
-          onResize={setRightWidth}
-          onReset={resetRightWidth}
-        />
-      )}
+      {/* Desktop Right Inspector vs Mobile Bottom Sheet (55vh / 90vh) */}
+      {!isMobile ? (
+        <>
+          {rightOpen && (
+            <ResizableSash
+              side="right"
+              currentWidth={rightWidth}
+              onResize={setRightWidth}
+              onReset={resetRightWidth}
+            />
+          )}
 
-      {/* Right Inspector Drawer */}
-      <aside
-        className="h-full shrink-0 overflow-hidden transition-[width,opacity]"
-        style={{
-          width: rightOpen ? `${rightWidth}px` : '0px',
-          opacity: rightOpen ? 1 : 0,
-          backgroundColor: 'var(--bg-tonal-1)',
-          transitionDuration: 'var(--dur-panel)',
-          transitionTimingFunction: 'var(--ease-spring-panel)',
-        }}
-        aria-hidden={!rightOpen}
-      >
-        <div className="flex h-full flex-col" style={{ width: `${rightWidth}px` }}>
+          <aside
+            className="h-full shrink-0 overflow-hidden transition-[width,opacity]"
+            style={{
+              width: rightOpen ? `${rightWidth}px` : '0px',
+              opacity: rightOpen ? 1 : 0,
+              backgroundColor: 'var(--bg-tonal-1)',
+              transitionDuration: 'var(--dur-panel)',
+              transitionTimingFunction: 'var(--ease-spring-panel)',
+            }}
+            aria-hidden={!rightOpen}
+          >
+            <div className="flex h-full flex-col" style={{ width: `${rightWidth}px` }}>
+              {rightPane}
+            </div>
+          </aside>
+        </>
+      ) : (
+        <MobileBottomSheet open={rightOpen} onClose={() => setRightOpen(false)}>
           {rightPane}
-        </div>
-      </aside>
+        </MobileBottomSheet>
+      )}
 
       {/* Lightweight Toast Overlay */}
       {toast && (
