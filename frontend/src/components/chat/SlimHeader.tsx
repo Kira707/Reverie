@@ -1,194 +1,181 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  ChevronDown,
-  Cpu,
-  GitBranch,
+  Copy,
   Menu,
-  Moon,
-  PanelLeft,
-  PanelRight,
+  MoreVertical,
+  PanelLeftOpen,
+  PanelRightOpen,
+  Pencil,
+  Pin,
+  PinOff,
   Square,
-  Sun,
+  Trash2,
 } from 'lucide-react';
 import { useIsMobile } from '@/components/layout/ThreePaneShell';
-import { ModelParamsPopover } from '@/components/settings/ModelParamsPopover';
-import { inferModelProfile, resolveModelParamWarnings } from '@/core/eventProjector';
-import { useAuthStore } from '@/stores/authStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useUiStore } from '@/stores/uiStore';
-import type { ExecutionMode, SessionDetailOut } from '@/types/api';
+import type { ProjectOut, SessionDetailOut } from '@/types/api';
 
 interface SlimHeaderProps {
+  project: ProjectOut | null;
   session: SessionDetailOut | null;
-  activeModel: string;
   waterlinePct?: number;
   parentSessionTitle?: string | null;
-  onSelectParentSession: (parentId: string) => void;
+  onSelectParentSession?: (parentId: string) => void;
 }
 
-const MODE_ORDER: readonly ExecutionMode[] = ['standard', 'plan', 'goal'];
-
-const MODE_META: Record<ExecutionMode, { label: string; colorVar: string }> = {
-  standard: { label: 'Standard', colorVar: 'var(--accent-cobalt-solid)' },
-  plan: { label: 'Plan', colorVar: 'var(--accent-iris-solid)' },
-  goal: { label: 'Goal', colorVar: 'var(--accent-amber-solid)' },
-};
-
+/**
+ * Borderless Minimalist Center Header aligned with Reference Image 2:
+ * - No bottom divider line.
+ * - Left: expand-left icon (only when left sidebar collapsed) + Breadcrumb "项目名 / 会话名".
+ * - Right: ⋮ session menu (Rename / Pin / Duplicate / Delete) + expand-right icon (only when right sidebar collapsed).
+ */
 export function SlimHeader({
+  project,
   session,
-  activeModel,
   waterlinePct = 0,
   parentSessionTitle,
   onSelectParentSession,
 }: SlimHeaderProps) {
   const isMobile = useIsMobile();
+  const { leftOpen, toggleLeft, rightOpen, toggleRight, showToast } = useUiStore();
   const {
-    theme,
-    toggleTheme,
-    mode,
-    setMode,
-    leftOpen,
-    toggleLeft,
-    rightOpen,
-    toggleRight,
-    openInspectorTab,
-    inspectorPulse,
-  } = useUiStore();
-  const { apiKeys } = useAuthStore();
-  const {
-    selectedApiKeyId,
-    modelOverrides,
-    reasoningEffort,
     isStreaming,
     interruptActiveTurn,
+    updateSessionMeta,
+    duplicateSession,
+    deleteSession,
   } = useSessionStore();
 
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
-  const modelMenuRef = useRef<HTMLDivElement>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!modelMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
-        setModelMenuOpen(false);
+    const onDocClick = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
       }
     };
-    document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
-  }, [modelMenuOpen]);
+    window.addEventListener('mousedown', onDocClick);
+    return () => window.removeEventListener('mousedown', onDocClick);
+  }, []);
 
-  const activeByok =
-    apiKeys.find((k) => k.id === selectedApiKeyId) ?? apiKeys.find((k) => k.is_active) ?? null;
-  const displayModel = activeModel || activeByok?.default_model || 'platform-default';
+  const commitRename = async () => {
+    const trimmed = titleDraft.trim();
+    setRenaming(false);
+    if (!session || !trimmed || trimmed === session.title) return;
+    try {
+      await updateSessionMeta(session.id, { title: trimmed });
+      showToast('已更新会话标题', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '重命名失败', 'error');
+    }
+  };
 
-  const profile = inferModelProfile(displayModel);
-  const paramWarnings = resolveModelParamWarnings(
-    displayModel,
-    modelOverrides,
-    profile.supportsReasoning ? reasoningEffort : undefined,
-  );
+  const handleTogglePin = async () => {
+    if (!session) return;
+    setMenuOpen(false);
+    try {
+      const updated = await updateSessionMeta(session.id, { is_pinned: !session.is_pinned });
+      showToast(updated.is_pinned ? '已置顶当前会话' : '已取消置顶', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '操作失败', 'error');
+    }
+  };
 
-  const activeModeIndex = Math.max(0, MODE_ORDER.indexOf(mode));
-  const activeModeMeta = MODE_META[mode];
+  const handleDuplicate = async () => {
+    if (!session) return;
+    setMenuOpen(false);
+    try {
+      await duplicateSession(session.id);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '复制会话失败', 'error');
+    }
+  };
 
-  // Compact 48px Mobile Header (< 768px): Hamburger + Mode Badge + Mini Waterline % + Interrupt + Sheet Toggle
+  const handleDelete = async () => {
+    if (!session) return;
+    setMenuOpen(false);
+    const ok = window.confirm(`确定删除会话「${session.title}」吗？`);
+    if (!ok) return;
+    try {
+      await deleteSession(session.id);
+      showToast('已删除会话', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '删除失败', 'error');
+    }
+  };
+
+  const clampedPct = Math.max(0, Math.min(100, Math.round(waterlinePct)));
+
   if (isMobile) {
-    const cycleMode = () => {
-      if (isStreaming) return;
-      const next = MODE_ORDER[(activeModeIndex + 1) % MODE_ORDER.length]!;
-      setMode(next);
-    };
-
     return (
       <header
         data-testid="mobile-slim-header"
-        className="relative z-20 flex h-[48px] shrink-0 items-center justify-between gap-2 px-2.5"
-        style={{
-          backgroundColor: 'var(--bg-tonal-2)',
-          borderBottom: '1px solid var(--border-subtle)',
-        }}
+        className="flex h-[48px] shrink-0 items-center justify-between gap-2 px-3"
       >
         <div className="flex min-w-0 items-center gap-1.5">
           <button
             type="button"
             data-testid="mobile-menu-btn"
             onClick={toggleLeft}
-            aria-label="打开项目与会话抽屉"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] hover:bg-[var(--hover-wash)]"
-            style={{ color: 'var(--fg-primary)' }}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--hover-wash)]"
+            style={{ color: 'var(--fg-secondary)' }}
+            aria-label="打开导航菜单"
           >
             <Menu size={17} />
           </button>
 
-          <button
-            type="button"
-            onClick={cycleMode}
-            disabled={isStreaming}
-            className="flex h-6 shrink-0 items-center gap-1.5 rounded-full px-2 text-[11px] font-medium"
-            style={{
-              backgroundColor: 'var(--bg-tonal-3)',
-              border: '1px solid var(--border-card)',
-              color: 'var(--fg-primary)',
-            }}
-          >
-            <span
-              className="h-1.5 w-1.5 rounded-full"
-              style={{ backgroundColor: activeModeMeta.colorVar }}
-            />
-            <span>{activeModeMeta.label}</span>
-          </button>
-
-          <span className="truncate text-[12.5px] font-medium" style={{ color: 'var(--fg-secondary)' }}>
-            {session?.title ?? 'Reverie'}
-          </span>
+          {session ? (
+            <div className="flex min-w-0 items-center gap-1.5 text-[13.5px]">
+              <span className="max-w-[96px] truncate font-semibold" style={{ color: 'var(--fg-primary)' }}>
+                {project?.name ?? 'Reverie'}
+              </span>
+              <span style={{ color: 'var(--fg-placeholder)' }}>/</span>
+              <span className="truncate" style={{ color: 'var(--fg-muted)' }}>
+                {session.title}
+              </span>
+            </div>
+          ) : (
+            <span className="text-[13.5px] font-medium" style={{ color: 'var(--fg-secondary)' }}>
+              {project?.name ?? 'Reverie'}
+            </span>
+          )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            data-testid="mobile-waterline-btn"
-            onClick={() => openInspectorTab('prompt')}
-            className="tabular-nums rounded-full px-2 py-0.5 font-mono text-[11px]"
-            style={{
-              backgroundColor: 'var(--bg-tonal-0)',
-              border: '1px solid var(--border-card)',
-              color:
-                waterlinePct > 85
-                  ? 'var(--accent-coral-solid)'
-                  : waterlinePct >= 70
-                    ? 'var(--accent-amber-solid)'
-                    : 'var(--accent-cobalt-solid)',
-            }}
-          >
-            {waterlinePct}%
-          </button>
-
+        <div className="flex shrink-0 items-center gap-1">
           {isStreaming && (
             <button
               type="button"
+              data-testid="mobile-interrupt-btn"
               onClick={() => void interruptActiveTurn()}
-              aria-label="停止生成"
-              className="flex h-7 w-7 items-center justify-center rounded-[6px] text-white"
+              className="flex h-7 items-center gap-1 rounded-[8px] px-2 text-[11.5px] font-medium text-white"
               style={{ backgroundColor: 'var(--accent-coral-solid)' }}
             >
-              <Square size={11} fill="currentColor" />
+              <Square size={10} fill="currentColor" />
+              <span>停止</span>
             </button>
           )}
-
+          {clampedPct > 0 && (
+            <span
+              className="tabular-nums px-1.5 text-[11.5px]"
+              style={{ color: 'var(--fg-muted)' }}
+            >
+              {clampedPct}%
+            </span>
+          )}
           <button
             type="button"
             data-testid="mobile-inspector-btn"
             onClick={toggleRight}
-            aria-label="打开底部检查器抽屉"
-            className="flex h-7 w-7 items-center justify-center rounded-[6px]"
-            style={{
-              backgroundColor: rightOpen ? 'var(--mode-accent-soft)' : 'transparent',
-              border: `1px solid ${rightOpen ? 'var(--mode-accent-border)' : 'var(--border-subtle)'}`,
-              color: rightOpen ? 'var(--mode-accent)' : 'var(--fg-secondary)',
-            }}
+            className="flex h-8 w-8 items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--hover-wash)]"
+            style={{ color: rightOpen ? 'var(--accent-cobalt-solid)' : 'var(--fg-secondary)' }}
+            aria-label="打开侧边面板"
           >
-            <PanelRight size={14} />
+            <PanelRightOpen size={17} strokeWidth={1.7} />
           </button>
         </div>
       </header>
@@ -197,194 +184,162 @@ export function SlimHeader({
 
   return (
     <header
-      className="relative z-20 flex h-[48px] shrink-0 items-center justify-between gap-3 px-3"
-      style={{
-        backgroundColor: 'var(--bg-tonal-2)',
-        borderBottom: '1px solid var(--border-subtle)',
-      }}
+      data-testid="center-slim-header"
+      className="flex h-[52px] shrink-0 items-center justify-between gap-3 px-5"
     >
-      {/* Left: Sidebar Toggle + Session Title / Subagent Breadcrumb */}
-      <div className="flex min-w-0 flex-1 items-center gap-2">
-        <button
-          type="button"
-          onClick={toggleLeft}
-          title={leftOpen ? '收起左栏' : '展开左栏'}
-          aria-label={leftOpen ? '收起左栏' : '展开左栏'}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
-          style={{ color: leftOpen ? 'var(--fg-secondary)' : 'var(--fg-muted)' }}
-        >
-          <PanelLeft size={15} />
-        </button>
+      {/* Left: Seamless Expand-Left icon when collapsed + Project / Session Breadcrumb */}
+      <div className="flex min-w-0 items-center gap-2">
+        {!leftOpen && (
+          <button
+            type="button"
+            data-testid="header-expand-left-btn"
+            onClick={toggleLeft}
+            title="展开左侧栏"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--hover-wash)]"
+            style={{ color: 'var(--fg-secondary)' }}
+            aria-label="展开左侧栏"
+          >
+            <PanelLeftOpen size={17} strokeWidth={1.7} />
+          </button>
+        )}
 
-        {session?.parent_id && (
+        {session?.parent_id && onSelectParentSession && (
           <button
             type="button"
             onClick={() => onSelectParentSession(session.parent_id!)}
-            className="flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
-            style={{
-              backgroundColor: 'var(--accent-iris-soft)',
-              border: '1px solid var(--accent-iris-border)',
-              color: 'var(--accent-iris-solid)',
-            }}
+            className="flex h-7 shrink-0 items-center gap-1 rounded-[8px] px-2 text-[12px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
+            style={{ color: 'var(--accent-iris-solid)' }}
           >
-            <ArrowLeft size={11} />
-            <span>返回父会话</span>
+            <ArrowLeft size={13} />
+            <span className="max-w-[120px] truncate">
+              {parentSessionTitle || '返回父会话'}
+            </span>
           </button>
         )}
 
-        <div className="flex min-w-0 items-center gap-1.5">
-          {session?.parent_id && parentSessionTitle && (
-            <>
-              <span className="max-w-[120px] truncate text-[12px]" style={{ color: 'var(--fg-muted)' }}>
-                {parentSessionTitle}
-              </span>
-              <span className="text-[12px]" style={{ color: 'var(--fg-placeholder)' }}>
-                /
-              </span>
-            </>
-          )}
-          <h1 className="truncate text-[13.5px] font-semibold" style={{ color: 'var(--fg-primary)' }}>
-            {session?.title ?? '未选择会话'}
-          </h1>
-        </div>
-
-        {session?.forked_at_seq !== null && session?.forked_at_seq !== undefined && (
-          <span
-            className="tabular-nums inline-flex shrink-0 items-center gap-1 rounded-[4px] px-1.5 py-0.5 font-mono text-[10.5px]"
-            style={{
-              backgroundColor: 'var(--bg-tonal-0)',
-              border: '1px solid var(--border-card)',
-              color: 'var(--fg-muted)',
-            }}
-          >
-            <GitBranch size={10} />
-            Fork #{session.forked_at_seq}
-          </span>
-        )}
-      </div>
-
-      {/* Center: Execution Mode 3-State Segmented Switcher with Spring Thumb */}
-      <div
-        className="relative hidden h-[30px] shrink-0 grid-cols-3 items-center rounded-[8px] p-[3px] lg:grid"
-        style={{
-          backgroundColor: 'var(--bg-tonal-1)',
-          border: '1px solid var(--border-subtle)',
-          width: '234px',
-        }}
-        role="group"
-        aria-label="执行模式"
-      >
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute left-[3px] top-[3px] h-[22px] w-[76px] rounded-[6px] transition-transform"
-          style={{
-            backgroundColor: 'var(--bg-tonal-4)',
-            boxShadow: 'var(--bevel-specular)',
-            transform: `translateX(${activeModeIndex * 76}px)`,
-            transitionDuration: 'var(--dur-normal)',
-            transitionTimingFunction: 'var(--ease-spring-snappy)',
-          }}
-        />
-        {MODE_ORDER.map((m) => {
-          const active = mode === m;
-          const meta = MODE_META[m];
-          return (
-            <button
-              key={m}
-              type="button"
-              disabled={isStreaming}
-              onClick={() => setMode(m)}
-              className="relative z-10 flex h-[22px] items-center justify-center gap-1.5 rounded-[6px] text-[11.5px] font-medium transition-colors disabled:opacity-60"
-              style={{
-                color: active ? 'var(--fg-primary)' : 'var(--fg-muted)',
-              }}
+        {session && (
+          <div className="flex min-w-0 items-center gap-2 text-[14px]">
+            <span
+              className="max-w-[180px] shrink-0 truncate font-semibold"
+              style={{ color: 'var(--fg-primary)' }}
             >
-              <span
-                className="h-1.5 w-1.5 rounded-full"
+              {project?.name ?? '默认文件夹'}
+            </span>
+            <span style={{ color: 'var(--fg-placeholder)' }}>/</span>
+            {renaming ? (
+              <input
+                type="text"
+                autoFocus
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={() => void commitRename()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void commitRename();
+                  if (e.key === 'Escape') setRenaming(false);
+                }}
+                className="w-[240px] rounded-[7px] px-2 py-0.5 text-[14px] outline-none"
                 style={{
-                  backgroundColor: meta.colorVar,
-                  opacity: active ? 1 : 0.45,
+                  backgroundColor: 'var(--bg-surface)',
+                  boxShadow: '0 0 0 1.5px var(--accent-cobalt-solid)',
                 }}
               />
-              <span>{meta.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Right: Model & Params Capsule + Theme Toggle + Inspector Toggle */}
-      <div className="flex shrink-0 items-center gap-1.5">
-        <div ref={modelMenuRef} className="relative flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setModelMenuOpen((v) => !v)}
-            className="flex h-[28px] max-w-[140px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] transition-colors hover:bg-[var(--bg-tonal-4)] xl:max-w-[190px]"
-            style={{
-              backgroundColor: 'var(--bg-tonal-3)',
-              border: '1px solid var(--border-card)',
-              boxShadow: 'var(--bevel-specular)',
-              color: 'var(--fg-secondary)',
-            }}
-            title="模型路由与采样参数设置"
-          >
-            <Cpu size={12} className="shrink-0" style={{ color: 'var(--mode-accent)' }} />
-            <span className="truncate font-mono">{displayModel}</span>
-            {modelOverrides.temperature !== undefined && (
-              <span className="tabular-nums hidden font-mono text-[10px] sm:inline" style={{ color: 'var(--fg-muted)' }}>
-                T={modelOverrides.temperature.toFixed(1)}
+            ) : (
+              <span
+                className="truncate"
+                style={{ color: 'var(--fg-muted)' }}
+                title={session.title}
+              >
+                {session.title}
               </span>
             )}
-            <ChevronDown size={11} className="shrink-0" style={{ color: 'var(--fg-muted)' }} />
+          </div>
+        )}
+      </div>
+
+      {/* Right: Overflow ⋮ Session Menu + Seamless Expand-Right Icon (moves into RightSidebar when open) */}
+      <div className="flex shrink-0 items-center gap-1">
+        {session && (
+          <div ref={menuRef} className="relative">
+            <button
+              type="button"
+              data-testid="header-session-menu-btn"
+              onClick={() => setMenuOpen((v) => !v)}
+              title="会话操作"
+              className="flex h-8 w-8 items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--hover-wash)]"
+              style={{ color: 'var(--fg-secondary)' }}
+              aria-label="会话更多菜单"
+            >
+              <MoreVertical size={17} strokeWidth={1.7} />
+            </button>
+
+            {menuOpen && (
+              <div
+                data-testid="header-session-menu"
+                className="optical-popover absolute right-0 top-9 z-40 w-40 rounded-[12px] p-1 text-[13px]"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setTitleDraft(session.title);
+                    setRenaming(true);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--hover-wash)]"
+                >
+                  <Pencil size={14} style={{ color: 'var(--fg-secondary)' }} />
+                  <span>重命名</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleTogglePin()}
+                  className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--hover-wash)]"
+                >
+                  {session.is_pinned ? (
+                    <PinOff size={14} style={{ color: 'var(--fg-secondary)' }} />
+                  ) : (
+                    <Pin size={14} style={{ color: 'var(--fg-secondary)' }} />
+                  )}
+                  <span>{session.is_pinned ? '取消置顶' : '置顶'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDuplicate()}
+                  className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--hover-wash)]"
+                >
+                  <Copy size={14} style={{ color: 'var(--fg-secondary)' }} />
+                  <span>复制</span>
+                </button>
+                <div
+                  className="my-1 border-t"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleDelete()}
+                  className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--hover-wash)]"
+                  style={{ color: 'var(--accent-coral-solid)' }}
+                >
+                  <Trash2 size={14} />
+                  <span>删除</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {!rightOpen && (
+          <button
+            type="button"
+            data-testid="header-expand-right-btn"
+            onClick={toggleRight}
+            title="展开右侧栏"
+            className="flex h-8 w-8 items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--hover-wash)]"
+            style={{ color: 'var(--fg-secondary)' }}
+            aria-label="展开右侧栏"
+          >
+            <PanelRightOpen size={17} strokeWidth={1.7} />
           </button>
-
-          {paramWarnings.length > 0 && (
-            <span
-              title={paramWarnings.map((w) => w.detail).join('\n')}
-              className="h-2 w-2 shrink-0 rounded-full"
-              style={{ backgroundColor: 'var(--accent-amber-solid)' }}
-            />
-          )}
-
-          {modelMenuOpen && (
-            <ModelParamsPopover
-              displayModel={displayModel}
-              onClose={() => setModelMenuOpen(false)}
-            />
-          )}
-        </div>
-
-        <button
-          type="button"
-          onClick={toggleTheme}
-          title={theme === 'dark' ? '切换白昼冷晶主题' : '切换深空黑曜主题'}
-          aria-label="切换深浅主题"
-          className="flex h-7 w-7 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
-          style={{ color: 'var(--fg-secondary)' }}
-        >
-          {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
-        </button>
-
-        <button
-          type="button"
-          onClick={toggleRight}
-          title={rightOpen ? '收起白盒 Inspector' : '展开白盒 Inspector'}
-          aria-label="切换右侧 Inspector"
-          className="relative flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium transition-colors"
-          style={{
-            backgroundColor: rightOpen ? 'var(--mode-accent-soft)' : 'transparent',
-            border: `1px solid ${rightOpen ? 'var(--mode-accent-border)' : 'var(--border-subtle)'}`,
-            color: rightOpen ? 'var(--mode-accent)' : 'var(--fg-secondary)',
-          }}
-        >
-          <PanelRight size={14} />
-          <span className="hidden sm:inline">Inspector</span>
-          {inspectorPulse && (
-            <span
-              className="animate-rev-pulse absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full"
-              style={{ backgroundColor: 'var(--accent-emerald-solid)' }}
-            />
-          )}
-        </button>
+        )}
       </div>
     </header>
   );

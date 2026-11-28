@@ -253,8 +253,8 @@ export function WorkbenchPage() {
             <EdgeAuraOverlay state={edgeAuraState} />
 
             <SlimHeader
+              project={activeProject}
               session={activeSessionDetail}
-              activeModel={projected.activeModel}
               waterlinePct={Math.round(projected.waterline.usageRatio * 100)}
               parentSessionTitle={parentSessionTitle}
               onSelectParentSession={handleSelectSessionById}
@@ -262,7 +262,7 @@ export function WorkbenchPage() {
 
             <MessageStream
               project={activeProject}
-              projectFiles={projectFiles}
+              hasActiveSession={Boolean(activeSessionId)}
               streamItems={projected.streamItems}
               citationsByChunkId={mergedCitations}
               goalProgress={effectiveGoalProgress}
@@ -275,7 +275,7 @@ export function WorkbenchPage() {
               loadingOlderEvents={loadingOlderEvents}
               streamError={streamError}
               onLoadOlderEvents={() => void loadOlderEvents()}
-              onQuickPrompt={(prompt) => void sendMessage(prompt)}
+              onQuickPrompt={(prompt) => void sendMessage(prompt, { projectId: activeProject?.id })}
               onForkAtSeq={(seq) => void forkAtSeq(seq)}
               onSubmitApproval={(callId, approved, reason) =>
                 void submitApproval(callId, approved, reason)
@@ -288,11 +288,6 @@ export function WorkbenchPage() {
             <Composer
               projectId={activeProject?.id ?? null}
               waterline={projected.waterline}
-              canRollback={false}
-              activeModel={projected.activeModel}
-              fallbackEstimatedTokens={promptView?.total_estimated_tokens ?? 0}
-              fallbackCachedPrefixTokens={promptView?.cached_prefix_tokens ?? 0}
-              fallbackContextWindow={promptView?.context_window ?? 128_000}
             />
           </div>
         }

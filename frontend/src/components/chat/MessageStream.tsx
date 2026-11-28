@@ -3,19 +3,20 @@ import {
   AlertCircle,
   ArrowDown,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
-  FileText,
-  GitBranch,
+  History,
   Loader2,
-  Scissors,
+  PauseCircle,
   Sparkles,
-  SquareSlash,
-  Zap,
+  ThumbsDown,
+  ThumbsUp,
 } from 'lucide-react';
-import { isNearBottom } from '@/core/streamBatcher';
+import { formatRelativeTime } from '@/core/formatTime';
 import { sharedStreamFeather } from '@/core/streamFeather';
-import type { FileEntry, ProjectOut } from '@/types/api';
-import type { GoalProgressSnapshot, RagCitation } from '@/types/events';
+import type { GoalProgressOut, ProjectOut } from '@/types/api';
+import type { RagCitation } from '@/types/events';
 import type { CompactionDividerItem, RenderTurn, StreamItem } from '@/types/ui';
 import { GoalBanner } from './GoalBanner';
 import { HitlApprovalCard } from './HitlApprovalCard';
@@ -25,15 +26,77 @@ import { ReasoningBlock } from './ReasoningBlock';
 import { SafeMarkdown } from './SafeMarkdown';
 import { ToolCallCard } from './ToolCallCard';
 import { UserBubble } from './UserBubble';
+import { WelcomeView } from './WelcomeView';
 
+const STICKY_BOTTOM_THRESHOLD_PX = 80;
 const MAX_RENDERED_TURNS = 60;
 const MAX_RENDERED_CARDS = 120;
 
-const QUICK_PROMPTS = [
-  '先列出工作区内的所有文件，然后精读论文并总结其核心架构与实验结论。',
-  '检索工作区文档中提到的关键方法或指标，并给出带原文件出处的结构化摘要。',
-  '请用中文简述当前工作区文件的目录结构与主要内容。',
-];
+const MODE_LABEL: Record<string, string> = {
+  standard: '标准模式',
+  plan: '计划模式',
+  goal: '目标模式',
+};
+
+interface MessageStreamProps {
+  project: ProjectOut | null;
+  hasActiveSession: boolean;
+  streamItems: StreamItem[];
+  citationsByChunkId: Record<string, RagCitation>;
+  goalProgress: GoalProgressOut | null;
+  showGoalBanner: boolean;
+  primaryPendingApprovalId: string | null;
+  isStreaming: boolean;
+  reconnectingAttempt: number;
+  loadingSession: boolean;
+  eventsHasMore: boolean;
+  loadingOlderEvents: boolean;
+  streamError: string | null;
+  onLoadOlderEvents: () => void;
+  onQuickPrompt: (prompt: string) => void;
+  onForkAtSeq: (atSeq: number) => void;
+  onSubmitApproval: (callId: string, approved: boolean, reason?: string) => void;
+  onPlanRequestModify: (callId: string, feedback: string) => void;
+  onOpenSubagentSession: (childSessionId: string) => void;
+  onOpenFilePreview: (path: string, startLine?: number, endLine?: number) => void;
+}
+
+function CompactionDivider({ item }: { item: CompactionDividerItem }) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div data-testid="compaction-divider" className="my-5">
+      <div className="flex items-center gap-3">
+        <div className="h-px flex-1" style={{ backgroundColor: 'var(--border-subtle)' }} />
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] transition-colors hover:bg-[var(--hover-wash)]"
+          style={{ color: 'var(--fg-muted)' }}
+        >
+          {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          <span>历史上下文已自动压缩</span>
+          {item.prunedCount > 0 && (
+            <span className="tabular-nums">· 精简 {item.prunedCount} 项中间输出</span>
+          )}
+        </button>
+        <div className="h-px flex-1" style={{ backgroundColor: 'var(--border-subtle)' }} />
+      </div>
+
+      {expanded && item.summary && (
+        <div
+          className="mt-2.5 rounded-[12px] px-4 py-3 text-[12.5px] leading-[1.65]"
+          style={{
+            backgroundColor: 'var(--bg-subtle)',
+            color: 'var(--fg-secondary)',
+          }}
+        >
+          <SafeMarkdown content={item.summary} />
+        </div>
+      )}
+    </div>
+  );
+}
 
 function StreamingFeatherMarkdown({
   content,
@@ -46,18 +109,16 @@ function StreamingFeatherMarkdown({
   citationsByChunkId: Record<string, RagCitation>;
   onJumpToCitation?: (path: string, startLine?: number, endLine?: number) => void;
 }) {
-  const containerRef = useRef<HTMLDivElement>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const prevLenRef = useRef(content.length);
 
   useEffect(() => {
-    if (!isStreaming) {
-      prevLenRef.current = content.length;
-      return;
-    }
-    const delta = content.length - prevLenRef.current;
+    const el = containerRef.current;
+    if (!el) return;
+    const prevLen = prevLenRef.current;
     prevLenRef.current = content.length;
-    if (delta > 0) {
-      sharedStreamFeather.pushTrailingDelta(containerRef.current, delta);
+    if (isStreaming && content.length > prevLen) {
+      sharedStreamFeather.pushTrailingDelta(el, content.length - prevLen);
     }
   }, [content, isStreaming]);
 
@@ -65,13 +126,15 @@ function StreamingFeatherMarkdown({
     if (!isStreaming) {
       sharedStreamFeather.clear();
     }
+    return () => {
+      sharedStreamFeather.clear();
+    };
   }, [isStreaming]);
 
   return (
-    <div ref={containerRef} data-streaming-text={isStreaming ? 'true' : undefined}>
+    <div ref={containerRef}>
       <SafeMarkdown
         content={content}
-        isStreaming={isStreaming}
         citationsByChunkId={citationsByChunkId}
         onJumpToCitation={onJumpToCitation}
       />
@@ -79,67 +142,16 @@ function StreamingFeatherMarkdown({
   );
 }
 
-function CompactionDivider({ item }: { item: CompactionDividerItem }) {
-  const [expanded, setExpanded] = useState(false);
-
-  return (
-    <div className="my-5" data-testid="compaction-divider">
-      <div className="flex items-center gap-3">
-        <div
-          className="h-px flex-1"
-          style={{
-            background: 'linear-gradient(90deg, transparent, var(--border-strong))',
-          }}
-        />
-        <button
-          type="button"
-          onClick={() => setExpanded((v) => !v)}
-          className="flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] transition-colors hover:bg-[var(--bg-tonal-4)]"
-          style={{
-            backgroundColor: 'var(--bg-tonal-3)',
-            border: '1px solid var(--accent-amber-border)',
-            color: 'var(--accent-amber-solid)',
-          }}
-        >
-          <Scissors size={12} />
-          <span className="tabular-nums">
-            上下文已压缩（覆盖 #0 ~ #{item.coversToSeq}
-            {item.prunedCount > 0 ? `，折叠 ${item.prunedCount} 项工具观测` : ''}）·{' '}
-            {expanded ? '收起摘要' : '点击查看摘要'}
-          </span>
-        </button>
-        <div
-          className="h-px flex-1"
-          style={{
-            background: 'linear-gradient(90deg, var(--border-strong), transparent)',
-          }}
-        />
-      </div>
-
-      {expanded && (
-        <div
-          className="mt-2.5 rounded-[10px] p-3 text-[12.5px] leading-[1.6] whitespace-pre-wrap"
-          style={{
-            backgroundColor: 'var(--bg-tonal-0)',
-            border: '1px solid var(--accent-amber-border)',
-            color: 'var(--fg-secondary)',
-          }}
-        >
-          {item.summary}
-        </div>
-      )}
-    </div>
-  );
-}
-
-interface TurnViewProps {
+export interface TurnViewProps {
   turn: RenderTurn;
-  isPulsing: boolean;
-  primaryPendingApprovalId: string | null;
-  isStreaming: boolean;
-  readOnly?: boolean;
+  isLastUserMessage?: boolean;
   citationsByChunkId: Record<string, RagCitation>;
-  onForkAtSeq?: (seq: number) => void;
+  primaryPendingApprovalId?: string | null;
+  isStreaming?: boolean;
+  readOnly?: boolean;
+  highlighted?: boolean;
+  isPulsing?: boolean;
+  onForkAtSeq?: (atSeq: number) => void;
   onSubmitApproval?: (callId: string, approved: boolean, reason?: string) => void;
   onPlanRequestModify?: (callId: string, feedback: string) => void;
   onOpenSubagentSession?: (childSessionId: string) => void;
@@ -148,73 +160,87 @@ interface TurnViewProps {
 
 export function TurnView({
   turn,
-  isPulsing,
-  primaryPendingApprovalId,
-  isStreaming,
-  readOnly = false,
+  isLastUserMessage = false,
   citationsByChunkId,
-  onForkAtSeq,
+  primaryPendingApprovalId = null,
+  isStreaming = false,
+  readOnly = false,
+  highlighted = false,
+  isPulsing = false,
   onSubmitApproval,
   onPlanRequestModify,
   onOpenSubagentSession,
   onOpenFilePreview,
 }: TurnViewProps) {
-  const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [feedbackByStep, setFeedbackByStep] = useState<Record<string, 'up' | 'down' | null>>({});
 
-  const handleCopy = async (text: string, seq: number) => {
+  const handleCopy = async (text: string, key: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      setCopiedSeq(seq);
-      setTimeout(() => setCopiedSeq((cur) => (cur === seq ? null : cur)), 1400);
+      setCopiedId(key);
+      setTimeout(() => setCopiedId(null), 1500);
     } catch {
-      // Clipboard API unavailable
+      // Ignore clipboard failures
     }
   };
 
   return (
-    <section
-      className={`space-y-3 transition-colors ${isPulsing ? 'rev-turn-pulse p-1.5 -m-1.5' : ''}`}
+    <article
       data-turn-seq={turn.userSeq}
+      className={`space-y-4 transition-colors ${highlighted || isPulsing ? 'rev-turn-pulse' : ''}`}
     >
-      {turn.userSeq >= 0 && (
+      {/* User Message Bubble (Right-aligned, pure white + soft shadow) */}
+      {(turn.userContent.trim().length > 0 || turn.userAttachments.length > 0) && (
         <UserBubble
           content={turn.userContent}
           attachments={turn.userAttachments}
-          seq={turn.userSeq}
+          timeMs={turn.userTimeMs}
+          isLastUserMessage={isLastUserMessage && !readOnly}
           isSynthetic={turn.isSynthetic}
         />
       )}
 
-      {/* Tail Context Injections */}
-      {turn.injections.map((inj) => (
+      {/* Passive / Active Mode Change Subtle Notices */}
+      {turn.modeChanges.map((mc) => (
         <div
-          key={`inj-${inj.seq}`}
-          className="flex items-center gap-2 rounded-[8px] px-3 py-1.5 text-[11.5px]"
-          style={{
-            backgroundColor: 'var(--accent-emerald-soft)',
-            border: '1px solid var(--accent-emerald-border)',
-            color: 'var(--accent-emerald-solid)',
-          }}
+          key={`mode-${mc.seq}`}
+          data-testid="mode-changed-notice"
+          className="flex items-center gap-2 py-0.5 text-[12px]"
+          style={{ color: 'var(--fg-muted)' }}
         >
-          <Zap size={12} className="shrink-0" />
-          <span className="font-mono">
-            context/injected ({inj.source}: {inj.key})
-          </span>
-          <span className="ml-auto text-[11px]" style={{ color: 'var(--fg-muted)' }}>
-            尾部追加 · 未污染头部缓存
+          <Sparkles size={12} style={{ color: 'var(--accent-iris-solid)' }} />
+          <span>
+            {mc.trigger === 'agent' ? '助手自动切换至' : '已切换至'}{' '}
+            <strong className="font-medium" style={{ color: 'var(--fg-secondary)' }}>
+              {MODE_LABEL[mc.toMode] ?? mc.toMode}
+            </strong>
+            {mc.reason ? ` · ${mc.reason}` : ''}
           </span>
         </div>
       ))}
 
-      {/* Assistant Steps */}
-      <div className="space-y-2.5">
-        {turn.steps.map((step) => {
+      {/* Subtle Context Injection Notices (borderless) */}
+      {turn.injections.map((inj) => (
+        <div
+          key={inj.seq}
+          className="flex items-center gap-1.5 py-0.5 text-[12px]"
+          style={{ color: 'var(--fg-muted)' }}
+        >
+          <span>已加载上下文：{inj.key || inj.source}</span>
+        </div>
+      ))}
+
+      {/* Assistant Steps — borderless direct canvas typography (Reference Image 2) */}
+      <div className="space-y-3">
+        {turn.steps.map((step, stepIdx) => {
           const hasText = step.content.trim().length > 0;
-          const canForkStep =
-            !readOnly && Boolean(onForkAtSeq) && step.assistantMessageSeq !== null && !turn.isRunning;
+          const isFinalTextStep =
+            hasText && !step.contentStreaming && !turn.isRunning && stepIdx === turn.steps.length - 1;
+          const fb = feedbackByStep[step.id] ?? null;
 
           return (
-            <div key={step.id} className="space-y-1.5">
+            <div key={step.id} className="space-y-2">
               <ReasoningBlock
                 reasoning={step.reasoning}
                 isStreaming={step.reasoningStreaming}
@@ -225,7 +251,13 @@ export function TurnView({
               {step.toolCalls.length > 0 && (
                 <div className="space-y-1">
                   {step.toolCalls.map((tc) => {
-                    if (tc.name === 'submit_plan' && tc.planProposal && !readOnly && onSubmitApproval && onPlanRequestModify) {
+                    if (
+                      tc.name === 'submit_plan' &&
+                      tc.planProposal &&
+                      !readOnly &&
+                      onSubmitApproval &&
+                      onPlanRequestModify
+                    ) {
                       return (
                         <PlanCard
                           key={tc.id}
@@ -262,7 +294,7 @@ export function TurnView({
               )}
 
               {hasText && (
-                <div className="group/msg">
+                <div>
                   <StreamingFeatherMarkdown
                     content={step.content}
                     isStreaming={step.contentStreaming}
@@ -270,43 +302,69 @@ export function TurnView({
                     onJumpToCitation={onOpenFilePreview}
                   />
 
-                  {canForkStep && (
-                    <div className="mt-1.5 flex items-center gap-1.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
+                  {/* Minimal AI Action Bar: Copy, Thumbs Up, Thumbs Down & Relative Time (Reference Image 2) */}
+                  {isFinalTextStep && !readOnly && (
+                    <div
+                      data-testid="ai-action-bar"
+                      className="mt-2.5 flex items-center gap-1 text-[12px]"
+                      style={{ color: 'var(--fg-muted)' }}
+                    >
                       <button
                         type="button"
-                        onClick={() => onForkAtSeq?.(step.assistantMessageSeq!)}
-                        title={`从稳态回复 #${step.assistantMessageSeq} 派生新分支会话`}
-                        className="flex items-center gap-1 rounded-[6px] px-2 py-1 text-[11px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
-                        style={{
-                          border: '1px solid var(--border-subtle)',
-                          color: 'var(--fg-muted)',
-                        }}
+                        onClick={() => void handleCopy(step.content, step.id)}
+                        title="复制回复"
+                        className="flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--hover-wash)]"
+                        style={{ color: 'var(--fg-muted)' }}
+                        aria-label="复制回复"
                       >
-                        <GitBranch size={11} />
-                        <span className="tabular-nums">Fork #{step.assistantMessageSeq}</span>
+                        {copiedId === step.id ? (
+                          <Check size={14} style={{ color: 'var(--accent-emerald-solid)' }} />
+                        ) : (
+                          <Copy size={14} strokeWidth={1.7} />
+                        )}
                       </button>
 
                       <button
                         type="button"
-                        onClick={() => void handleCopy(step.content, step.assistantMessageSeq!)}
-                        className="flex items-center gap-1 rounded-[6px] px-2 py-1 text-[11px] transition-colors hover:bg-[var(--hover-wash)]"
+                        onClick={() =>
+                          setFeedbackByStep((prev) => ({
+                            ...prev,
+                            [step.id]: prev[step.id] === 'up' ? null : 'up',
+                          }))
+                        }
+                        title="赞同"
+                        className="flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--hover-wash)]"
                         style={{
-                          border: '1px solid var(--border-subtle)',
-                          color: 'var(--fg-muted)',
+                          color:
+                            fb === 'up' ? 'var(--accent-cobalt-solid)' : 'var(--fg-muted)',
                         }}
+                        aria-label="点赞"
                       >
-                        {copiedSeq === step.assistantMessageSeq ? (
-                          <>
-                            <Check size={11} style={{ color: 'var(--accent-emerald-solid)' }} />
-                            <span>已复制</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy size={11} />
-                            <span>复制</span>
-                          </>
-                        )}
+                        <ThumbsUp size={14} strokeWidth={1.7} />
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFeedbackByStep((prev) => ({
+                            ...prev,
+                            [step.id]: prev[step.id] === 'down' ? null : 'down',
+                          }))
+                        }
+                        title="改进建议"
+                        className="flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--hover-wash)]"
+                        style={{
+                          color:
+                            fb === 'down' ? 'var(--accent-coral-solid)' : 'var(--fg-muted)',
+                        }}
+                        aria-label="点踩"
+                      >
+                        <ThumbsDown size={14} strokeWidth={1.7} />
+                      </button>
+
+                      <span className="tabular-nums ml-1.5 text-[12px]" style={{ color: 'var(--fg-muted)' }}>
+                        {formatRelativeTime(turn.userTimeMs, true)}
+                      </span>
                     </div>
                   )}
                 </div>
@@ -317,123 +375,55 @@ export function TurnView({
 
         {/* Running Indicator */}
         {turn.isRunning && (
-          <div className="flex items-center gap-2 py-1 text-[12px]" style={{ color: 'var(--fg-muted)' }}>
-            <Loader2
-              size={13}
-              className="animate-rev-spin"
-              style={{ color: 'var(--mode-accent)' }}
-            />
-            <span>Reverie 正在推演与执行…</span>
+          <div className="flex items-center gap-2 py-1 text-[13px]" style={{ color: 'var(--fg-muted)' }}>
+            <Loader2 size={14} className="animate-rev-spin" style={{ color: 'var(--accent-cobalt-solid)' }} />
+            <span>正在生成回复…</span>
           </div>
         )}
 
         {/* Interrupt Notices */}
         {turn.interrupts.map((intr) => (
           <div
-            key={`intr-${intr.seq}`}
-            className="flex items-center gap-2 rounded-[8px] px-3 py-2 text-[12px]"
+            key={intr.seq}
+            className="flex items-center gap-2 rounded-[10px] px-3 py-2 text-[12.5px]"
             style={{
-              backgroundColor: 'var(--bg-tonal-3)',
-              border: '1px solid var(--border-card)',
-              color: 'var(--fg-secondary)',
+              backgroundColor: 'var(--accent-amber-soft)',
+              color: 'var(--accent-amber-solid)',
             }}
           >
-            <SquareSlash size={13} style={{ color: 'var(--fg-muted)' }} />
-            <span>已中断执行：{intr.message}</span>
-            <span className="tabular-nums ml-auto font-mono text-[11px]" style={{ color: 'var(--fg-placeholder)' }}>
-              #{intr.seq}
-            </span>
+            <PauseCircle size={14} />
+            <span>{intr.message}</span>
           </div>
         ))}
 
         {/* Error Notices */}
         {turn.errors.map((err) => (
           <div
-            key={`err-${err.seq}`}
-            className="flex items-start gap-2 rounded-[8px] px-3 py-2 text-[12.5px]"
+            key={err.seq}
+            className="flex items-start gap-2 rounded-[12px] px-3.5 py-2.5 text-[13px]"
             style={{
               backgroundColor: 'var(--accent-coral-soft)',
-              border: '1px solid var(--accent-coral-border)',
               color: 'var(--accent-coral-solid)',
             }}
           >
-            <AlertCircle size={14} className="mt-0.5 shrink-0" />
-            <div className="min-w-0 flex-1">
+            <AlertCircle size={15} className="mt-0.5 shrink-0" />
+            <div className="min-w-0">
               <div className="font-medium">
-                运行异常 ({err.stage}
-                {err.statusCode ? ` · HTTP ${err.statusCode}` : ''})
+                执行异常{err.statusCode ? ` (${err.statusCode})` : ''}
               </div>
-              <div className="mt-0.5 break-words text-[12px]" style={{ color: 'var(--fg-primary)' }}>
+              <div className="mt-0.5 break-words text-[12.5px]" style={{ color: 'var(--fg-primary)' }}>
                 {err.message}
               </div>
             </div>
           </div>
         ))}
       </div>
-    </section>
+    </article>
   );
 }
 
-/**
- * Bounded DOM window selector: caps visible tail to at most 60 turns and 120 top-level cards.
- */
-function sliceBoundedItems(items: StreamItem[], extraBudget: number): StreamItem[] {
-  const maxTurns = MAX_RENDERED_TURNS + extraBudget;
-  const maxCards = MAX_RENDERED_CARDS + extraBudget * 2;
-  let cardSum = 0;
-  let turnCount = 0;
-  let startIdx = items.length;
-
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const item = items[i]!;
-    const itemCards =
-      item.kind === 'compaction'
-        ? 1
-        : 1 +
-          item.turn.steps.reduce(
-            (acc, st) => acc + Math.max(1, st.toolCalls.length + (st.content ? 1 : 0)),
-            0,
-          );
-    if (
-      startIdx < items.length &&
-      (turnCount >= maxTurns || cardSum + itemCards > maxCards)
-    ) {
-      break;
-    }
-    cardSum += itemCards;
-    turnCount += 1;
-    startIdx = i;
-  }
-
-  return items.slice(startIdx);
-}
-
-interface MessageStreamProps {
-  project: ProjectOut | null;
-  projectFiles: FileEntry[];
-  streamItems: StreamItem[];
-  citationsByChunkId: Record<string, RagCitation>;
-  goalProgress: GoalProgressSnapshot | null;
-  showGoalBanner: boolean;
-  primaryPendingApprovalId: string | null;
-  isStreaming: boolean;
-  reconnectingAttempt: number;
-  loadingSession: boolean;
-  eventsHasMore: boolean;
-  loadingOlderEvents: boolean;
-  streamError: string | null;
-  onLoadOlderEvents: () => void;
-  onQuickPrompt: (prompt: string) => void;
-  onForkAtSeq: (seq: number) => void;
-  onSubmitApproval: (callId: string, approved: boolean, reason?: string) => void;
-  onPlanRequestModify: (callId: string, feedback: string) => void;
-  onOpenSubagentSession: (childSessionId: string) => void;
-  onOpenFilePreview: (path: string, startLine?: number, endLine?: number) => void;
-}
-
 export function MessageStream({
-  project,
-  projectFiles,
+  hasActiveSession,
   streamItems,
   citationsByChunkId,
   goalProgress,
@@ -453,7 +443,7 @@ export function MessageStream({
   onOpenSubagentSession,
   onOpenFilePreview,
 }: MessageStreamProps) {
-  const viewportRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const [showJumpButton, setShowJumpButton] = useState(false);
   const [windowStartOffset, setWindowStartOffset] = useState(0);
@@ -461,13 +451,7 @@ export function MessageStream({
   const [pulsingTurnSeq, setPulsingTurnSeq] = useState<number | null>(null);
   const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const visibleItems = useMemo(
-    () => sliceBoundedItems(streamItems, windowStartOffset),
-    [streamItems, windowStartOffset],
-  );
-  const hiddenCount = streamItems.length - visibleItems.length;
-
-  const allTurns = useMemo(
+  const allTurns = useMemo<RenderTurn[]>(
     () =>
       streamItems
         .filter((i): i is { kind: 'turn'; turn: RenderTurn } => i.kind === 'turn')
@@ -475,36 +459,99 @@ export function MessageStream({
     [streamItems],
   );
 
-  useEffect(() => {
-    if (allTurns.length > 0 && activeTurnSeq === null) {
-      setActiveTurnSeq(allTurns[allTurns.length - 1]!.userSeq);
+  const lastNonSyntheticUserSeq = useMemo(() => {
+    for (let i = allTurns.length - 1; i >= 0; i -= 1) {
+      const t = allTurns[i];
+      if (t && !t.isSynthetic && t.userContent.trim().length > 0) {
+        return t.userSeq;
+      }
     }
-  }, [allTurns, activeTurnSeq]);
+    return null;
+  }, [allTurns]);
+
+  const { visibleItems, hiddenItemCount } = useMemo(() => {
+    const budgetTurns = MAX_RENDERED_TURNS + windowStartOffset;
+    const budgetCards = MAX_RENDERED_CARDS + windowStartOffset * 2;
+    let turnCount = 0;
+    let cardCount = 0;
+    let startIdx = streamItems.length;
+
+    for (let i = streamItems.length - 1; i >= 0; i -= 1) {
+      const item = streamItems[i]!;
+      const itemCards =
+        item.kind === 'turn'
+          ? 1 + item.turn.steps.reduce((acc, s) => acc + 1 + s.toolCalls.length, 0)
+          : 1;
+      if (
+        startIdx < streamItems.length &&
+        (turnCount + (item.kind === 'turn' ? 1 : 0) > budgetTurns ||
+          cardCount + itemCards > budgetCards)
+      ) {
+        break;
+      }
+      if (item.kind === 'turn') turnCount += 1;
+      cardCount += itemCards;
+      startIdx = i;
+    }
+
+    return {
+      visibleItems: streamItems.slice(startIdx),
+      hiddenItemCount: startIdx,
+    };
+  }, [streamItems, windowStartOffset]);
+
+  useEffect(() => {
+    setWindowStartOffset(0);
+  }, [streamItems.length === 0]);
 
   useEffect(() => {
     return () => {
       if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current);
-      sharedStreamFeather.clear();
     };
   }, []);
 
   const handleScroll = useCallback(() => {
     const el = viewportRef.current;
     if (!el) return;
-    const nearBottom = isNearBottom({
-      scrollHeight: el.scrollHeight,
-      scrollTop: el.scrollTop,
-      clientHeight: el.clientHeight,
-    });
-    stickToBottomRef.current = nearBottom;
-    setShowJumpButton(!nearBottom);
-  }, []);
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const sticky = distFromBottom < STICKY_BOTTOM_THRESHOLD_PX;
+    stickToBottomRef.current = sticky;
+    setShowJumpButton(!sticky && streamItems.length > 0);
+  }, [streamItems.length]);
 
   useEffect(() => {
     const el = viewportRef.current;
     if (!el || !stickToBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
-  }, [streamItems, isStreaming]);
+    const raf = window.requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [visibleItems, isStreaming]);
+
+  useEffect(() => {
+    const root = viewportRef.current;
+    if (!root || allTurns.length === 0 || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const raw = (entry.target as HTMLElement).dataset.turnSeq;
+            if (raw !== undefined) {
+              const parsed = Number.parseInt(raw, 10);
+              if (!Number.isNaN(parsed)) {
+                setActiveTurnSeq(parsed);
+              }
+            }
+          }
+        }
+      },
+      { root, rootMargin: '-15% 0px -65% 0px', threshold: 0.05 },
+    );
+
+    const nodes = root.querySelectorAll<HTMLElement>('[data-turn-seq]');
+    nodes.forEach((node) => observer.observe(node));
+    return () => observer.disconnect();
+  }, [visibleItems, allTurns.length]);
 
   const jumpToBottom = () => {
     const el = viewportRef.current;
@@ -526,7 +573,6 @@ export function MessageStream({
       if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current);
       pulseTimerRef.current = setTimeout(() => setPulsingTurnSeq(null), 620);
     } else {
-      // Turn is outside current bounded window -> expand window and jump on next frame
       setWindowStartOffset((prev) => prev + 60);
       window.requestAnimationFrame(() => {
         const revealed = viewportRef.current?.querySelector<HTMLElement>(
@@ -537,11 +583,11 @@ export function MessageStream({
     }
   }, []);
 
-  const regularFiles = projectFiles.filter((f) => !f.is_dir);
+  const showWelcome = !loadingSession && visibleItems.length === 0;
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Sticky Goal Monitor Banner (§4.3 #6) */}
+      {/* Sticky Goal Monitor Banner */}
       {showGoalBanner && goalProgress && (
         <GoalBanner progress={goalProgress} isRunning={isStreaming} />
       )}
@@ -552,186 +598,142 @@ export function MessageStream({
           className="flex items-center justify-center gap-2 py-1.5 text-[12px]"
           style={{
             backgroundColor: 'var(--accent-amber-soft)',
-            borderBottom: '1px solid var(--accent-amber-border)',
             color: 'var(--accent-amber-solid)',
           }}
         >
           <Loader2 size={12} className="animate-rev-spin" />
           <span className="tabular-nums">
-            SSE 断线重连中（第 {reconnectingAttempt} 次，通过 after_seq 无损补齐事件）…
+            连接重连中（第 {reconnectingAttempt} 次）…
           </span>
         </div>
       )}
 
-      {/* Inner-left 16px Conversation Navigator Rail (§4.2 #2) */}
-      <NavigatorRail
-        turns={allTurns}
-        activeTurnSeq={activeTurnSeq}
-        onJumpToTurn={handleJumpToTurn}
-      />
+      {/* Inner-left 16px Conversation Navigator Rail (only when turns exist) */}
+      {allTurns.length > 0 && (
+        <NavigatorRail
+          turns={allTurns}
+          activeTurnSeq={activeTurnSeq}
+          onJumpToTurn={handleJumpToTurn}
+        />
+      )}
 
-      <div
-        ref={viewportRef}
-        data-chat-scroll="true"
-        onScroll={handleScroll}
-        className="rev-scroll flex-1 overflow-y-auto px-5 py-6 sm:pl-7"
-      >
-        <div className="mx-auto w-full max-w-[780px]">
-          {loadingSession ? (
-            <div className="flex items-center justify-center gap-2 py-16 text-[13px]" style={{ color: 'var(--fg-muted)' }}>
-              <Loader2 size={15} className="animate-rev-spin" />
-              <span>正在从事件日志重建会话视图…</span>
-            </div>
-          ) : visibleItems.length === 0 ? (
-            <div className="py-10">
-              <div className="optical-card rounded-[14px] p-6">
-                <div className="flex items-center gap-2.5">
-                  <div
-                    className="flex h-8 w-8 items-center justify-center rounded-[8px]"
-                    style={{
-                      backgroundColor: 'var(--mode-accent-soft)',
-                      border: '1px solid var(--mode-accent-border)',
-                      color: 'var(--mode-accent)',
-                    }}
-                  >
-                    <Sparkles size={16} />
-                  </div>
-                  <div>
-                    <h2 className="text-[15px] font-semibold">
-                      {project?.name ?? 'Reverie 光学工作台'}
-                    </h2>
-                    <p className="text-[12px]" style={{ color: 'var(--fg-muted)' }}>
-                      {project?.description ||
-                        '事件溯源白盒 Agent 工作区 · 支持只读自主检索、Plan/Goal 自治、HITL 审批与产物预览'}
-                    </p>
-                  </div>
-                </div>
-
-                {regularFiles.length > 0 && (
-                  <div className="mt-4">
-                    <div className="mb-1.5 text-[11.5px] font-medium" style={{ color: 'var(--fg-muted)' }}>
-                      工作区已就绪文档（{regularFiles.length}）
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {regularFiles.slice(0, 8).map((f) => (
-                        <span
-                          key={f.path}
-                          className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 font-mono text-[11.5px]"
-                          style={{
-                            backgroundColor: 'var(--bg-tonal-0)',
-                            border: '1px solid var(--border-subtle)',
-                            color: 'var(--fg-secondary)',
-                          }}
-                        >
-                          <FileText size={11} style={{ color: 'var(--accent-cobalt-solid)' }} />
-                          <span>{f.path}</span>
-                        </span>
-                      ))}
-                    </div>
+      {showWelcome ? (
+        <div
+          ref={viewportRef}
+          data-chat-scroll="true"
+          className="rev-scroll flex flex-1 flex-col overflow-y-auto"
+        >
+          <WelcomeView onSelectPrompt={onQuickPrompt} />
+        </div>
+      ) : (
+        <div
+          ref={viewportRef}
+          data-chat-scroll="true"
+          onScroll={handleScroll}
+          className="rev-scroll flex-1 overflow-y-auto px-5 pb-6 pt-4 sm:pl-7"
+        >
+          <div className="mx-auto w-full max-w-[760px]">
+            {loadingSession ? (
+              <div
+                className="flex items-center justify-center gap-2 py-20 text-[13.5px]"
+                style={{ color: 'var(--fg-muted)' }}
+              >
+                <Loader2 size={16} className="animate-rev-spin" />
+                <span>正在加载对话…</span>
+              </div>
+            ) : (
+              <div className="space-y-7">
+                {eventsHasMore && hasActiveSession && (
+                  <div className="flex justify-center">
+                    <button
+                      type="button"
+                      disabled={loadingOlderEvents}
+                      onClick={onLoadOlderEvents}
+                      className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] transition-colors hover:bg-[var(--hover-wash)] disabled:opacity-50"
+                      style={{
+                        backgroundColor: 'var(--bg-subtle)',
+                        color: 'var(--fg-secondary)',
+                      }}
+                    >
+                      {loadingOlderEvents ? (
+                        <Loader2 size={12} className="animate-rev-spin" />
+                      ) : (
+                        <History size={12} />
+                      )}
+                      <span>{loadingOlderEvents ? '加载更早消息…' : '加载更早历史消息'}</span>
+                    </button>
                   </div>
                 )}
 
-                <div className="mt-5">
-                  <div className="mb-2 text-[11.5px] font-medium" style={{ color: 'var(--fg-muted)' }}>
-                    快捷预置任务
+                {hiddenItemCount > 0 && (
+                  <div className="flex justify-center">
+                    <button
+                      type="button"
+                      data-testid="expand-older-turns-btn"
+                      onClick={() => setWindowStartOffset((v) => v + 60)}
+                      className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] transition-colors hover:bg-[var(--hover-wash)]"
+                      style={{
+                        backgroundColor: 'var(--bg-subtle)',
+                        color: 'var(--fg-secondary)',
+                      }}
+                    >
+                      <History size={12} />
+                      <span className="tabular-nums">
+                        还有 {hiddenItemCount} 段更早对话（点击展开）
+                      </span>
+                    </button>
                   </div>
-                  <div className="grid gap-2">
-                    {QUICK_PROMPTS.map((prompt) => (
-                      <button
-                        key={prompt}
-                        type="button"
-                        onClick={() => onQuickPrompt(prompt)}
-                        className="rounded-[8px] px-3 py-2 text-left text-[12.5px] transition-colors hover:bg-[var(--bg-tonal-4)]"
-                        style={{
-                          backgroundColor: 'var(--bg-tonal-2)',
-                          border: '1px solid var(--border-subtle)',
-                          color: 'var(--fg-secondary)',
-                        }}
-                      >
-                        {prompt}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-6">
-              {(hiddenCount > 0 || eventsHasMore) && (
-                <div className="flex justify-center">
-                  <button
-                    type="button"
-                    disabled={loadingOlderEvents}
-                    onClick={() => {
-                      if (hiddenCount > 0) {
-                        setWindowStartOffset((prev) => prev + 40);
-                      } else {
-                        onLoadOlderEvents();
-                      }
-                    }}
-                    className="rounded-full px-3 py-1 text-[11.5px] transition-colors hover:bg-[var(--bg-tonal-4)] disabled:opacity-50"
+                )}
+
+                {visibleItems.map((item) =>
+                  item.kind === 'compaction' ? (
+                    <CompactionDivider key={item.compaction.id} item={item.compaction} />
+                  ) : (
+                    <TurnView
+                      key={item.turn.id}
+                      turn={item.turn}
+                      isLastUserMessage={item.turn.userSeq === lastNonSyntheticUserSeq}
+                      citationsByChunkId={citationsByChunkId}
+                      primaryPendingApprovalId={primaryPendingApprovalId}
+                      isStreaming={isStreaming}
+                      highlighted={pulsingTurnSeq === item.turn.userSeq}
+                      onForkAtSeq={onForkAtSeq}
+                      onSubmitApproval={onSubmitApproval}
+                      onPlanRequestModify={onPlanRequestModify}
+                      onOpenSubagentSession={onOpenSubagentSession}
+                      onOpenFilePreview={onOpenFilePreview}
+                    />
+                  ),
+                )}
+
+                {streamError && (
+                  <div
+                    className="flex items-start gap-2 rounded-[12px] px-3.5 py-2.5 text-[13px]"
                     style={{
-                      backgroundColor: 'var(--bg-tonal-3)',
-                      border: '1px solid var(--border-card)',
-                      color: 'var(--fg-secondary)',
+                      backgroundColor: 'var(--accent-coral-soft)',
+                      color: 'var(--accent-coral-solid)',
                     }}
                   >
-                    {loadingOlderEvents
-                      ? '加载更早事件…'
-                      : hiddenCount > 0
-                        ? `展开更早的 ${hiddenCount} 条对话记录`
-                        : '加载更早历史分页'}
-                  </button>
-                </div>
-              )}
-
-              {visibleItems.map((item) =>
-                item.kind === 'compaction' ? (
-                  <CompactionDivider key={item.compaction.id} item={item.compaction} />
-                ) : (
-                  <TurnView
-                    key={item.turn.id}
-                    turn={item.turn}
-                    isPulsing={pulsingTurnSeq === item.turn.userSeq}
-                    primaryPendingApprovalId={primaryPendingApprovalId}
-                    isStreaming={isStreaming}
-                    citationsByChunkId={citationsByChunkId}
-                    onForkAtSeq={onForkAtSeq}
-                    onSubmitApproval={onSubmitApproval}
-                    onPlanRequestModify={onPlanRequestModify}
-                    onOpenSubagentSession={onOpenSubagentSession}
-                    onOpenFilePreview={onOpenFilePreview}
-                  />
-                ),
-              )}
-
-              {streamError && (
-                <div
-                  className="rounded-[8px] px-3 py-2 text-[12px]"
-                  style={{
-                    backgroundColor: 'var(--accent-coral-soft)',
-                    border: '1px solid var(--accent-coral-border)',
-                    color: 'var(--accent-coral-solid)',
-                  }}
-                >
-                  流连接错误：{streamError}
-                </div>
-              )}
-            </div>
-          )}
+                    <AlertCircle size={15} className="mt-0.5 shrink-0" />
+                    <span>{streamError}</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Floating Stick-to-Bottom Pill when user scrolls up */}
+      {/* Floating Scroll-to-Bottom Pill */}
       {showJumpButton && (
         <button
           type="button"
           onClick={jumpToBottom}
-          className="optical-popover absolute bottom-3 right-5 z-20 flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-medium transition-transform hover:scale-[1.02]"
+          className="optical-popover absolute bottom-4 right-6 z-20 flex h-8 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-transform hover:scale-[1.03]"
           style={{ color: 'var(--fg-primary)' }}
         >
-          <ArrowDown size={13} style={{ color: 'var(--mode-accent)' }} />
-          <span>{isStreaming ? '回到底部（运行中）' : '回到底部'}</span>
+          <ArrowDown size={13} style={{ color: 'var(--accent-cobalt-solid)' }} />
+          <span>回到最新</span>
         </button>
       )}
     </div>

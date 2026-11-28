@@ -1,94 +1,153 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Paperclip, RotateCcw, Square, Target, X } from 'lucide-react';
-import { inferModelProfile } from '@/core/eventProjector';
+import {
+  ArrowUp,
+  ListChecks,
+  Paperclip,
+  Plus,
+  Square,
+  Target,
+  X,
+} from 'lucide-react';
 import { useProjectStore } from '@/stores/projectStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useUiStore } from '@/stores/uiStore';
-import type { ContextWaterline, ReasoningEffort } from '@/types/ui';
-import { ContextWindowBar } from './ContextWindowBar';
+import type { ExecutionMode } from '@/types/api';
+import type { ContextWaterline } from '@/types/ui';
+import { ModelSelectorPopover } from './ModelSelectorPopover';
+import { StatusRingPopover } from './StatusRingPopover';
 
 interface ComposerProps {
   projectId: string | null;
   waterline: ContextWaterline;
-  canRollback: boolean;
-  activeModel: string;
-  fallbackEstimatedTokens: number;
-  fallbackCachedPrefixTokens: number;
-  fallbackContextWindow: number;
 }
 
-const EFFORT_OPTIONS: Array<{ value: ReasoningEffort; label: string }> = [
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Med' },
-  { value: 'high', label: 'High' },
+const SLASH_COMMANDS: Array<{
+  command: '/plan' | '/goal';
+  mode: ExecutionMode;
+  label: string;
+  desc: string;
+  icon: typeof ListChecks;
+}> = [
+  {
+    command: '/plan',
+    mode: 'plan',
+    label: '计划模式',
+    desc: '先只读调研并制定清晰方案，待你确认后执行',
+    icon: ListChecks,
+  },
+  {
+    command: '/goal',
+    mode: 'goal',
+    label: '目标模式',
+    desc: '设定目标与步数上限，自主推进直至达成目标',
+    icon: Target,
+  },
 ];
 
-export function Composer({
-  projectId,
-  waterline,
-  canRollback,
-  activeModel,
-  fallbackEstimatedTokens,
-  fallbackCachedPrefixTokens,
-  fallbackContextWindow,
-}: ComposerProps) {
+/**
+ * Floating Pure-White (Light) / Soft-Dark (Dark) Composer with ambient blue-violet-pink aura
+ * strictly aligned with Reference Image 2:
+ * - Bottom-left: circular "+" menu (upload, Goal mode, Plan mode) + Model Selector Pill
+ * - Slash command autocomplete (/plan, /goal) + dismissible active mode chip (Standard hidden)
+ * - Bottom-right: Circular Status Ring (○ X%) + pure-icon Send/Stop button
+ */
+export function Composer({ projectId, waterline }: ComposerProps) {
+  const { mode, setMode, composerFocusNonce, showToast } = useUiStore();
+  const { uploadFile } = useProjectStore();
   const {
     composerDraft,
-    setComposerDraft,
     pendingAttachments,
+    isStreaming,
+    goalContract,
+    setComposerDraft,
     addPendingAttachment,
     removePendingAttachment,
-    reasoningEffort,
-    setReasoningEffort,
-    goalContract,
     setGoalContract,
-    isStreaming,
-    compacting,
     sendMessage,
     interruptActiveTurn,
-    rollbackLastTurn,
-    compactSession,
   } = useSessionStore();
-  const { uploadFile } = useProjectStore();
-  const { mode, composerFocusNonce, openInspectorTab, showToast } = useUiStore();
 
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [goalSettingsOpen, setGoalSettingsOpen] = useState(false);
 
-  const supportsReasoning = inferModelProfile(activeModel).supportsReasoning;
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const plusRef = useRef<HTMLDivElement | null>(null);
 
-  // Auto-resize textarea height cleanly without thrashing
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+    el.style.height = `${Math.min(200, Math.max(48, el.scrollHeight))}px`;
   }, [composerDraft]);
 
-  // Focus textarea when requested by PlanCard "要求修改方案"
   useEffect(() => {
     if (composerFocusNonce > 0) {
       textareaRef.current?.focus();
     }
   }, [composerFocusNonce]);
 
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (plusRef.current && !plusRef.current.contains(e.target as Node)) {
+        setPlusMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDocClick);
+    return () => window.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  // Slash command detection when input begins with /
+  const slashQuery = composerDraft.startsWith('/') && !composerDraft.includes(' ')
+    ? composerDraft.toLowerCase()
+    : null;
+  const matchedSlash = slashQuery
+    ? SLASH_COMMANDS.filter((c) => c.command.startsWith(slashQuery))
+    : [];
+
+  const applySlashCommand = (targetMode: ExecutionMode) => {
+    setMode(targetMode);
+    setComposerDraft('');
+    textareaRef.current?.focus();
+  };
+
   const handleSend = () => {
-    if (!composerDraft.trim() || isStreaming) return;
-    void sendMessage(composerDraft);
+    if (isStreaming) return;
+    const trimmed = composerDraft.trim();
+    if (!trimmed) return;
+    if (trimmed === '/plan') {
+      applySlashCommand('plan');
+      return;
+    }
+    if (trimmed === '/goal') {
+      applySlashCommand('goal');
+      return;
+    }
+    void sendMessage(trimmed, { projectId });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      if (matchedSlash.length === 1 && slashQuery && slashQuery !== '/') {
+        e.preventDefault();
+        applySlashCommand(matchedSlash[0]!.mode);
+        return;
+      }
       e.preventDefault();
       handleSend();
+    } else if (e.key === 'Escape') {
+      setPlusMenuOpen(false);
     }
   };
 
   const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !projectId) return;
+    if (!file || !projectId) {
+      if (!projectId) showToast('请先进入或选择一个项目', 'info');
+      return;
+    }
     setUploading(true);
     try {
       const uploaded = await uploadFile(projectId, file);
@@ -97,7 +156,7 @@ export function Composer({
         path: uploaded.path,
         size_bytes: uploaded.size_bytes,
       });
-      showToast(`已上传至工作区：${uploaded.path}`, 'success');
+      showToast(`已附加文件：${file.name}`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '文件上传失败', 'error');
     } finally {
@@ -105,254 +164,346 @@ export function Composer({
     }
   };
 
-  const criteriaString = goalContract.acceptance_criteria.join('; ');
+  const hasText = composerDraft.trim().length > 0;
 
   return (
-    <div className="shrink-0 px-4 pb-4 pt-2">
-      {/* Goal Mode Contract Bar above Composer (§4.2 #1) */}
-      {mode === 'goal' && (
-        <div
-          data-testid="goal-contract-bar"
-          className="mx-auto mb-2 flex w-full max-w-[780px] flex-wrap items-center gap-2 rounded-[10px] px-3 py-1.5 text-[11.5px]"
-          style={{
-            backgroundColor: 'var(--accent-amber-soft)',
-            border: '1px solid var(--accent-amber-border)',
-          }}
-        >
-          <span className="flex shrink-0 items-center gap-1 font-semibold" style={{ color: 'var(--accent-amber-solid)' }}>
-            <Target size={12} />
-            <span>目标契约</span>
-          </span>
-
-          <label className="flex items-center gap-1" style={{ color: 'var(--fg-secondary)' }}>
-            <span>步数上限</span>
-            <input
-              type="number"
-              min={1}
-              max={100}
-              value={goalContract.max_steps}
-              onChange={(e) =>
-                setGoalContract({ max_steps: Math.max(1, Number.parseInt(e.target.value, 10) || 25) })
-              }
-              className="tabular-nums h-6 w-14 rounded-[5px] px-1.5 text-right font-mono text-[11.5px] outline-none"
-              style={{
-                backgroundColor: 'var(--bg-tonal-0)',
-                border: '1px solid var(--border-card)',
-                color: 'var(--fg-primary)',
-              }}
-            />
-          </label>
-
-          <label className="flex items-center gap-1" style={{ color: 'var(--fg-secondary)' }}>
-            <span>费用上限($)</span>
-            <input
-              type="number"
-              min={0.05}
-              max={50}
-              step={0.1}
-              value={goalContract.max_cost_usd}
-              onChange={(e) =>
-                setGoalContract({
-                  max_cost_usd: Math.max(0.05, Number.parseFloat(e.target.value) || 1.0),
-                })
-              }
-              className="tabular-nums h-6 w-16 rounded-[5px] px-1.5 text-right font-mono text-[11.5px] outline-none"
-              style={{
-                backgroundColor: 'var(--bg-tonal-0)',
-                border: '1px solid var(--border-card)',
-                color: 'var(--fg-primary)',
-              }}
-            />
-          </label>
-
-          <input
-            type="text"
-            value={criteriaString}
-            onChange={(e) =>
-              setGoalContract({
-                acceptance_criteria: e.target.value
-                  .split(/[;；]/)
-                  .map((s) => s.trim())
-                  .filter(Boolean),
-              })
-            }
-            placeholder="验收条件简述（分号分隔，可选）…"
-            className="h-6 min-w-[180px] flex-1 rounded-[5px] px-2 text-[11.5px] outline-none"
-            style={{
-              backgroundColor: 'var(--bg-tonal-0)',
-              border: '1px solid var(--border-card)',
-              color: 'var(--fg-primary)',
-            }}
-          />
-        </div>
-      )}
-
-      <div className="optical-card composer-focus-ring mx-auto w-full max-w-[780px] rounded-[14px] transition-shadow">
-        {/* Top Flush Dual-Layer Horizontal Context Window Bar */}
-        <ContextWindowBar
-          waterline={waterline}
-          fallbackEstimatedTokens={fallbackEstimatedTokens}
-          fallbackCachedPrefixTokens={fallbackCachedPrefixTokens}
-          fallbackContextWindow={fallbackContextWindow}
-          isStreaming={isStreaming}
-          compacting={compacting}
-          onOpenPromptBlocks={() => openInspectorTab('prompt')}
-          onCompactSession={async (hint) => {
-            await compactSession(hint);
-          }}
-        />
-
-        {/* Pending Attachment Chips */}
-        {pendingAttachments.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 px-3.5 pt-2.5">
-            {pendingAttachments.map((att) => {
-              const key = att.path ?? att.name ?? 'file';
+    <div className="rev-composer-aura shrink-0 px-4 pb-5 pt-2">
+      <div className="relative mx-auto w-full max-w-[760px]">
+        {/* Slash Command Autocomplete Popover */}
+        {matchedSlash.length > 0 && (
+          <div
+            data-testid="slash-command-popover"
+            className="optical-popover absolute bottom-full left-0 z-40 mb-2 w-[300px] rounded-[14px] p-1.5"
+          >
+            {matchedSlash.map((item) => {
+              const Icon = item.icon;
               return (
-                <span
-                  key={key}
-                  className="inline-flex h-[24px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px]"
-                  style={{
-                    backgroundColor: 'var(--bg-tonal-0)',
-                    border: '1px solid var(--border-card)',
-                    color: 'var(--fg-secondary)',
-                  }}
+                <button
+                  key={item.command}
+                  type="button"
+                  onClick={() => applySlashCommand(item.mode)}
+                  className="flex w-full items-start gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--hover-wash)]"
                 >
-                  <Paperclip size={11} style={{ color: 'var(--fg-muted)' }} />
-                  <span className="max-w-[200px] truncate font-mono">{att.name ?? att.path}</span>
-                  <button
-                    type="button"
-                    onClick={() => removePendingAttachment(key)}
-                    className="rounded-full p-0.5 hover:bg-[var(--hover-wash)]"
-                    style={{ color: 'var(--fg-muted)' }}
-                    aria-label="移除附件"
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
+                  <Icon
+                    size={15}
+                    className="mt-0.5 shrink-0"
+                    style={{
+                      color:
+                        item.mode === 'goal'
+                          ? 'var(--accent-amber-solid)'
+                          : 'var(--accent-iris-solid)',
+                    }}
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[13px] font-medium">
+                      <span className="font-mono">{item.command}</span>
+                      <span style={{ color: 'var(--fg-secondary)' }}>{item.label}</span>
+                    </div>
+                    <div className="text-[11.5px]" style={{ color: 'var(--fg-muted)' }}>
+                      {item.desc}
+                    </div>
+                  </div>
+                </button>
               );
             })}
           </div>
         )}
 
-        {/* Multiline Input */}
-        <div className="px-3.5 pt-2.5 pb-1">
-          <textarea
-            ref={textareaRef}
-            rows={2}
-            value={composerDraft}
-            onChange={(e) => setComposerDraft(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder={
-              mode === 'plan'
-                ? 'Plan 模式：输入需求，Agent 将先只读调研并提交可执行方案待你批准…'
-                : mode === 'goal'
-                  ? 'Goal 自治模式：描述目标与交付产物，Agent 将在三道熔断保护下自主推进…'
-                  : '输入指令、检索工作区论文或提问…（Enter 发送，Shift+Enter 换行）'
-            }
-            className="rev-scroll max-h-[200px] w-full resize-none bg-transparent text-[14px] leading-[1.6] outline-none placeholder:text-[var(--fg-placeholder)]"
-            style={{ color: 'var(--fg-primary)' }}
-          />
-        </div>
-
-        {/* Bottom Control Bar (36px) */}
-        <div className="flex h-[36px] items-center justify-between gap-2 px-3 pb-1.5">
-          <div className="flex items-center gap-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              onChange={(e) => void handleFileSelected(e)}
-              className="hidden"
-            />
+        {/* Optional lightweight Goal parameters row when Goal mode is active & expanded */}
+        {mode === 'goal' && goalSettingsOpen && (
+          <div
+            data-testid="goal-contract-bar"
+            className="optical-popover mb-2 flex flex-wrap items-center gap-3 rounded-[14px] px-3.5 py-2 text-[12px]"
+          >
+            <span
+              className="flex items-center gap-1 font-medium"
+              style={{ color: 'var(--accent-amber-solid)' }}
+            >
+              <Target size={13} />
+              <span>目标参数</span>
+            </span>
+            <label className="flex items-center gap-1.5" style={{ color: 'var(--fg-secondary)' }}>
+              <span>最大步数</span>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={goalContract.max_steps}
+                onChange={(e) =>
+                  setGoalContract({
+                    max_steps: Math.max(1, Number.parseInt(e.target.value, 10) || 20),
+                  })
+                }
+                className="tabular-nums h-6 w-14 rounded-[6px] px-1.5 text-right text-[12px] outline-none"
+                style={{ backgroundColor: 'var(--bg-subtle)' }}
+              />
+            </label>
+            <label className="flex items-center gap-1.5" style={{ color: 'var(--fg-secondary)' }}>
+              <span>预算上限($)</span>
+              <input
+                type="number"
+                min={0.05}
+                max={50}
+                step={0.1}
+                value={goalContract.max_cost_usd}
+                onChange={(e) =>
+                  setGoalContract({
+                    max_cost_usd: Math.max(0.05, Number.parseFloat(e.target.value) || 1.0),
+                  })
+                }
+                className="tabular-nums h-6 w-16 rounded-[6px] px-1.5 text-right text-[12px] outline-none"
+                style={{ backgroundColor: 'var(--bg-subtle)' }}
+              />
+            </label>
             <button
               type="button"
-              disabled={!projectId || uploading}
-              onClick={() => fileInputRef.current?.click()}
-              title="上传文件到项目工作区并附带到当前提问"
-              className="flex h-7 items-center gap-1 rounded-[6px] px-2 text-[12px] transition-colors hover:bg-[var(--hover-wash)] disabled:opacity-45"
-              style={{ color: 'var(--fg-secondary)' }}
+              onClick={() => setGoalSettingsOpen(false)}
+              className="ml-auto rounded p-0.5 hover:bg-[var(--hover-wash)]"
+              style={{ color: 'var(--fg-muted)' }}
+              aria-label="收起目标参数"
             >
-              <Paperclip size={13} />
-              <span>{uploading ? '上传中…' : '附件'}</span>
+              <X size={13} />
             </button>
+          </div>
+        )}
 
-            {supportsReasoning && (
-              <div
-                className="flex items-center rounded-full p-0.5 text-[11px]"
-                style={{
-                  backgroundColor: 'var(--bg-tonal-1)',
-                  border: '1px solid var(--border-subtle)',
-                }}
-              >
-                <span className="px-2" style={{ color: 'var(--fg-muted)' }}>
-                  推理
+        {/* Main Floating Composer Card */}
+        <div className="rev-composer-card rounded-[20px]">
+          {/* Active Mode Micro-Chip (Standard is hidden by default) + Attachments */}
+          {(mode !== 'standard' || pendingAttachments.length > 0) && (
+            <div className="flex flex-wrap items-center gap-1.5 px-4 pt-3">
+              {mode === 'plan' && (
+                <span
+                  data-testid="active-mode-chip"
+                  className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-medium"
+                  style={{
+                    backgroundColor: 'var(--accent-iris-soft)',
+                    color: 'var(--accent-iris-solid)',
+                  }}
+                >
+                  <ListChecks size={13} />
+                  <span>计划模式</span>
+                  <button
+                    type="button"
+                    onClick={() => setMode('standard')}
+                    className="rounded-full p-0.5 hover:bg-black/10"
+                    aria-label="退出计划模式"
+                  >
+                    <X size={11} />
+                  </button>
                 </span>
-                {EFFORT_OPTIONS.map((opt) => {
-                  const active = reasoningEffort === opt.value;
-                  return (
+              )}
+
+              {mode === 'goal' && (
+                <span
+                  data-testid="active-mode-chip"
+                  className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-medium"
+                  style={{
+                    backgroundColor: 'var(--accent-amber-soft)',
+                    color: 'var(--accent-amber-solid)',
+                  }}
+                >
+                  <Target size={13} />
+                  <button
+                    type="button"
+                    onClick={() => setGoalSettingsOpen((v) => !v)}
+                    className="hover:underline"
+                    title="点击调整步数与预算上限"
+                  >
+                    目标模式 · {goalContract.max_steps} 步
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('standard');
+                      setGoalSettingsOpen(false);
+                    }}
+                    className="rounded-full p-0.5 hover:bg-black/10"
+                    aria-label="退出目标模式"
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              )}
+
+              {pendingAttachments.map((att, idx) => {
+                const key = att.path ?? att.name ?? String(idx);
+                return (
+                  <span
+                    key={key}
+                    className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px]"
+                    style={{
+                      backgroundColor: 'var(--bg-subtle)',
+                      color: 'var(--fg-secondary)',
+                    }}
+                  >
+                    <Paperclip size={11} style={{ color: 'var(--fg-muted)' }} />
+                    <span className="max-w-[180px] truncate">{att.name ?? att.path}</span>
                     <button
-                      key={opt.value}
                       type="button"
-                      onClick={() => setReasoningEffort(opt.value)}
-                      className="rounded-full px-2 py-0.5 font-medium transition-colors"
-                      style={{
-                        backgroundColor: active ? 'var(--bg-tonal-4)' : 'transparent',
-                        color: active ? 'var(--accent-iris-solid)' : 'var(--fg-muted)',
-                      }}
+                      onClick={() => removePendingAttachment(key)}
+                      className="rounded-full p-0.5 hover:bg-[var(--hover-wash)]"
+                      style={{ color: 'var(--fg-muted)' }}
+                      aria-label="移除附件"
                     >
-                      {opt.label}
+                      <X size={11} />
                     </button>
-                  );
-                })}
-              </div>
-            )}
+                  </span>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Textarea */}
+          <div className="px-4 pb-1 pt-3.5">
+            <textarea
+              ref={textareaRef}
+              rows={2}
+              value={composerDraft}
+              onChange={(e) => setComposerDraft(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="描述任务或提出问题...（Enter 发送，Shift + Enter 换行）"
+              className="rev-scroll max-h-[200px] w-full resize-none bg-transparent text-[14.5px] leading-[1.6] outline-none placeholder:text-[var(--fg-placeholder)]"
+              style={{ color: 'var(--fg-primary)' }}
+            />
           </div>
 
-          <div className="flex items-center gap-2">
-            {!isStreaming && canRollback && (
-              <button
-                type="button"
-                onClick={() => void rollbackLastTurn()}
-                title="写入 turn/rolled_back 墓碑并把上轮提问回填输入框"
-                className="flex h-7 items-center gap-1 rounded-[6px] px-2.5 text-[12px] transition-colors hover:bg-[var(--hover-wash)]"
-                style={{
-                  border: '1px solid var(--border-card)',
-                  color: 'var(--fg-secondary)',
-                }}
-              >
-                <RotateCcw size={12} />
-                <span>撤回上轮</span>
-              </button>
-            )}
+          {/* Bottom Control Row */}
+          <div className="flex items-center justify-between gap-2 px-3.5 pb-3 pt-1">
+            {/* Left: Circular "+" Button + Model Selector Pill */}
+            <div className="flex items-center gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                onChange={(e) => void handleFileSelected(e)}
+                className="hidden"
+              />
 
-            {isStreaming ? (
-              <button
-                type="button"
-                onClick={() => void interruptActiveTurn()}
-                title="协作式中断当前回合"
-                className="flex h-7 items-center gap-1.5 rounded-[7px] px-3 text-[12px] font-medium text-white transition-opacity hover:opacity-90"
-                style={{
-                  backgroundColor: 'var(--accent-coral-solid)',
-                  boxShadow: 'var(--bevel-specular)',
-                }}
-              >
-                <Square size={11} fill="currentColor" />
-                <span>停止</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={!composerDraft.trim()}
-                onClick={handleSend}
-                className="flex h-7 items-center gap-1 rounded-[7px] px-3 text-[12px] font-medium text-white transition-opacity disabled:opacity-40"
-                style={{
-                  backgroundColor: 'var(--mode-accent)',
-                  boxShadow: 'var(--bevel-specular)',
-                }}
-              >
-                <ArrowUp size={13} />
-                <span>发送</span>
-              </button>
-            )}
+              <div ref={plusRef} className="relative">
+                <button
+                  type="button"
+                  data-testid="composer-plus-btn"
+                  onClick={() => setPlusMenuOpen((v) => !v)}
+                  title="附件与模式"
+                  className="flex h-[32px] w-[32px] items-center justify-center rounded-full transition-colors"
+                  style={{
+                    backgroundColor: plusMenuOpen ? 'var(--pill-bg-hover)' : 'transparent',
+                    border: '1px solid var(--border-card)',
+                    color: 'var(--fg-secondary)',
+                  }}
+                  aria-label="更多输入操作"
+                >
+                  <Plus size={15} strokeWidth={1.8} />
+                </button>
+
+                {plusMenuOpen && (
+                  <div
+                    data-testid="composer-plus-menu"
+                    className="optical-popover absolute bottom-10 left-0 z-40 w-[184px] rounded-[14px] p-1.5 text-[13px]"
+                  >
+                    <button
+                      type="button"
+                      disabled={uploading}
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        fileInputRef.current?.click();
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--hover-wash)] disabled:opacity-50"
+                    >
+                      <Paperclip size={15} strokeWidth={1.75} style={{ color: 'var(--fg-secondary)' }} />
+                      <span>{uploading ? '上传中…' : '上传附件'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="menu-goal-mode-btn"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        setMode(mode === 'goal' ? 'standard' : 'goal');
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--hover-wash)]"
+                    >
+                      <Target
+                        size={15}
+                        strokeWidth={1.75}
+                        style={{
+                          color:
+                            mode === 'goal'
+                              ? 'var(--accent-amber-solid)'
+                              : 'var(--fg-secondary)',
+                        }}
+                      />
+                      <span>目标模式</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="menu-plan-mode-btn"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        setMode(mode === 'plan' ? 'standard' : 'plan');
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--hover-wash)]"
+                    >
+                      <ListChecks
+                        size={15}
+                        strokeWidth={1.75}
+                        style={{
+                          color:
+                            mode === 'plan'
+                              ? 'var(--accent-iris-solid)'
+                              : 'var(--fg-secondary)',
+                        }}
+                      />
+                      <span>计划模式</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <ModelSelectorPopover />
+            </div>
+
+            {/* Right: Circular Status Ring (○ X%) + Pure-Icon Send / Stop Button */}
+            <div className="flex items-center gap-2">
+              <StatusRingPopover waterline={waterline} />
+
+              {isStreaming ? (
+                <button
+                  type="button"
+                  data-testid="composer-stop-btn"
+                  onClick={() => void interruptActiveTurn()}
+                  title="停止生成"
+                  aria-label="停止生成"
+                  className="flex h-[36px] w-[36px] items-center justify-center rounded-[11px] text-white transition-transform hover:scale-[1.02]"
+                  style={{ backgroundColor: 'var(--fg-primary)' }}
+                >
+                  <Square
+                    size={13}
+                    fill="currentColor"
+                    style={{ color: 'var(--bg-canvas)' }}
+                  />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="composer-send-btn"
+                  disabled={!hasText}
+                  onClick={handleSend}
+                  title="发送"
+                  aria-label="发送"
+                  className="flex h-[36px] w-[36px] items-center justify-center rounded-[11px] transition-all"
+                  style={{
+                    backgroundColor: hasText
+                      ? 'var(--accent-cobalt-solid)'
+                      : 'var(--send-disabled-bg)',
+                    color: hasText ? '#FFFFFF' : 'var(--send-disabled-fg)',
+                  }}
+                >
+                  <ArrowUp size={17} strokeWidth={2.2} />
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>
