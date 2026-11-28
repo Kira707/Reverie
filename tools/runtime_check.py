@@ -568,6 +568,40 @@ async def check_ssrf_skills_subagent_and_mcp() -> str:
     return "anti-SSRF IP pinning, 15 builtin contracts, >=2 skills & MCPBridge OK"
 
 
+async def check_deterministic_eval_stamp_and_flash_pricing() -> str:
+    from backend.reverie_runtime.context import RuntimeMode
+    from eval.pricing import compute_eval_cost
+
+    cny, usd, rate = compute_eval_cost(
+        "deepseek-v4.1-flash",
+        prompt_tokens=1_500_000,
+        cached_tokens=1_000_000,
+        completion_tokens=250_000,
+    )
+    # 1M * 0.02 + 0.5M * 1.00 + 0.25M * 4.00 = 0.02 + 0.50 + 1.00 = 1.52 CNY
+    assert abs(cny - 1.52) < 1e-6 and abs(usd - (1.52 / 7.2)) < 1e-5
+    assert rate.cached_input_per_1m_cny == 0.02 and rate.input_per_1m_cny == 1.00 and rate.output_per_1m_cny == 4.00
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = RuntimeContext(
+            session_id="det-check",
+            project_id="eval",
+            workspace_root=Path(tmp),
+            store=MemoryEventStore(),
+            model=_ScriptedModel([]),
+            tools=build_default_registry(),
+            system_prompt="FROZEN_EVAL_PROMPT",
+            runtime_mode=RuntimeMode.DETERMINISTIC,
+            corpus_fingerprint="sha256-corpus",
+        )
+        s1 = ctx.compute_env_stamp().combined_hash()
+        s2 = ctx.compute_env_stamp().combined_hash()
+        assert s1 == s2 and len(s1) == 64
+        comp = await compact_session(ctx, force=False)
+        assert comp.compacted is False
+    return f"DETERMINISTIC EnvStamp={s1[:12]}... & deepseek-v4.1-flash off-peak rate (¥{cny:.2f}) OK"
+
+
 async def main() -> int:
     checks: list[tuple[str, Any]] = [
         ("1. Runtime zero Web/ORM imports (AST)", check_zero_web_or_orm_imports),
@@ -582,6 +616,7 @@ async def main() -> int:
         ("10. Plan/Goal modes & cache-aware compaction", check_plan_goal_modes_and_compaction),
         ("11. Hybrid RAG kb_search citations contract", check_kb_search_citations_contract),
         ("12. Anti-SSRF, Skills, 15 contracts & MCPBridge", check_ssrf_skills_subagent_and_mcp),
+        ("13. Deterministic Eval EnvStamp & Flash pricing", check_deterministic_eval_stamp_and_flash_pricing),
     ]
 
     passed = 0
