@@ -1,0 +1,234 @@
+import { useCallback, useEffect, useState } from 'react';
+import { ChevronDown, ChevronRight, Loader2, RotateCw } from 'lucide-react';
+import { getTurnTraceApi, listSessionTurnsApi } from '@/api/client';
+import { formatCompactTokens } from '@/core/eventProjector';
+import type { TurnSummaryOut, TurnTraceOut } from '@/types/api';
+
+interface TurnTraceTabProps {
+  sessionId: string | null;
+  initialTurnIndex?: number;
+}
+
+/**
+ * On-demand Single-Turn Request Trace Tab (Dynamic Right Tab 2):
+ * - Plain text summary at top: 本轮 Token 消耗 · 缓存命中率 · 本轮消费
+ * - Single ordered flat block list: pale blue tint = cache_hit, pale gray tint = miss.
+ * - Zero progress bars, zero obscure internal cache terminology.
+ */
+export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps) {
+  const [turns, setTurns] = useState<TurnSummaryOut[]>([]);
+  const [selectedTurn, setSelectedTurn] = useState<number | null>(initialTurnIndex ?? null);
+  const [trace, setTrace] = useState<TurnTraceOut | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [expandedBlockIds, setExpandedBlockIds] = useState<Record<string, boolean>>({});
+
+  const loadTurnTrace = useCallback(async (sid: string, idx: number) => {
+    setLoading(true);
+    try {
+      const data = await getTurnTraceApi(sid, idx);
+      setTrace(data);
+    } catch {
+      setTrace(null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const refresh = useCallback(async () => {
+    if (!sessionId) {
+      setTurns([]);
+      setTrace(null);
+      return;
+    }
+    setLoading(true);
+    try {
+      const list = await listSessionTurnsApi(sessionId);
+      setTurns(list);
+      if (list.length === 0) {
+        setSelectedTurn(null);
+        setTrace(null);
+        return;
+      }
+      const targetIdx =
+        initialTurnIndex !== undefined && list.some((t) => t.turn_index === initialTurnIndex)
+          ? initialTurnIndex
+          : list[list.length - 1]!.turn_index;
+      setSelectedTurn(targetIdx);
+      const data = await getTurnTraceApi(sessionId, targetIdx);
+      setTrace(data);
+    } catch {
+      setTrace(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [sessionId, initialTurnIndex]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  if (!sessionId) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6 text-[13px]" style={{ color: 'var(--fg-muted)' }}>
+        发送消息后可在此查看单轮请求明细
+      </div>
+    );
+  }
+
+  return (
+    <div data-testid="turn-trace-tab" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {/* Clean Plain-Text Summary Header */}
+      <div
+        className="shrink-0 space-y-2 px-4 py-3"
+        style={{ borderBottom: '1px solid var(--border-subtle)' }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          {turns.length > 0 ? (
+            <select
+              value={selectedTurn ?? ''}
+              onChange={(e) => {
+                const idx = Number.parseInt(e.target.value, 10);
+                setSelectedTurn(idx);
+                if (sessionId && !Number.isNaN(idx)) {
+                  void loadTurnTrace(sessionId, idx);
+                }
+              }}
+              className="h-8 max-w-[260px] truncate rounded-[8px] px-2.5 text-[12.5px] outline-none"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                color: 'var(--fg-primary)',
+              }}
+            >
+              {turns.map((t) => (
+                <option key={t.turn_index} value={t.turn_index}>
+                  第 {t.turn_index + 1} 轮 · {t.user_preview.slice(0, 24) || '对话'}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="text-[13px] font-medium" style={{ color: 'var(--fg-secondary)' }}>
+              请求明细
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void refresh()}
+            title="刷新请求明细"
+            className="flex h-7 w-7 items-center justify-center rounded-[7px] hover:bg-[var(--hover-wash)]"
+            style={{ color: 'var(--fg-muted)' }}
+          >
+            <RotateCw size={13} className={loading ? 'animate-rev-spin' : ''} />
+          </button>
+        </div>
+
+        {trace && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px]" style={{ color: 'var(--fg-secondary)' }}>
+            <span>
+              本轮消耗{' '}
+              <strong className="tabular-nums font-medium" style={{ color: 'var(--fg-primary)' }}>
+                {formatCompactTokens(trace.total_tokens)} tokens
+              </strong>
+            </span>
+            <span>
+              缓存命中率{' '}
+              <strong
+                className="tabular-nums font-medium"
+                style={{ color: 'var(--accent-cobalt-solid)' }}
+              >
+                {Math.round(trace.cache_hit_rate * 100)}%
+              </strong>
+            </span>
+            <span>
+              本轮消费{' '}
+              <strong className="tabular-nums font-medium" style={{ color: 'var(--fg-primary)' }}>
+                ${trace.cost_usd.toFixed(5)}
+              </strong>
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Single Flat Ordered Request Trace List */}
+      <div className="rev-scroll min-h-0 flex-1 overflow-y-auto px-4 py-3">
+        {loading && !trace ? (
+          <div className="flex items-center justify-center gap-2 py-12 text-[13px]" style={{ color: 'var(--fg-muted)' }}>
+            <Loader2 size={14} className="animate-rev-spin" />
+            <span>加载本轮明细…</span>
+          </div>
+        ) : !trace || trace.blocks.length === 0 ? (
+          <div className="py-12 text-center text-[13px]" style={{ color: 'var(--fg-muted)' }}>
+            当前轮次暂无请求轨迹记录
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            {trace.blocks.map((block) => {
+              const isOpen = Boolean(expandedBlockIds[block.id]);
+              return (
+                <div
+                  key={block.id}
+                  data-cache-hit={block.cache_hit ? 'true' : 'false'}
+                  className="overflow-hidden rounded-[10px] transition-colors"
+                  style={{
+                    backgroundColor: block.cache_hit
+                      ? 'var(--accent-cobalt-soft)'
+                      : 'var(--bg-subtle)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExpandedBlockIds((prev) => ({ ...prev, [block.id]: !prev[block.id] }))
+                    }
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12.5px]"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span style={{ color: 'var(--fg-muted)' }}>
+                        {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      </span>
+                      <span
+                        className="truncate font-medium"
+                        style={{ color: 'var(--fg-primary)' }}
+                      >
+                        {block.title}
+                      </span>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2 text-[11.5px]">
+                      <span
+                        style={{
+                          color: block.cache_hit
+                            ? 'var(--accent-cobalt-solid)'
+                            : 'var(--fg-muted)',
+                        }}
+                      >
+                        {block.cache_hit ? '缓存命中' : '未命中'}
+                      </span>
+                      <span className="tabular-nums" style={{ color: 'var(--fg-muted)' }}>
+                        {formatCompactTokens(block.estimated_tokens)}
+                      </span>
+                    </div>
+                  </button>
+
+                  {isOpen && (
+                    <div className="px-3 pb-3 pt-1">
+                      <pre
+                        className="rev-scroll font-mono-code max-h-[260px] overflow-auto whitespace-pre-wrap break-words rounded-[8px] p-2.5 text-[11.5px]"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          color: 'var(--fg-secondary)',
+                        }}
+                      >
+                        {block.content}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

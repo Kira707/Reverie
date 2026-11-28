@@ -1,6 +1,5 @@
 import { useEffect, type ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
-import { EvalDashboardPage } from '@/pages/EvalDashboardPage';
 import { LoginPage } from '@/pages/LoginPage';
 import { WorkbenchPage } from '@/pages/WorkbenchPage';
 import { useAuthStore } from '@/stores/authStore';
@@ -15,10 +14,10 @@ function RequireAuth({ children }: { children: ReactNode }) {
   if (!initialized) {
     return (
       <div
-        className="flex h-full w-full items-center justify-center text-[13px]"
-        style={{ backgroundColor: 'var(--bg-tonal-2)', color: 'var(--fg-muted)' }}
+        className="flex h-full w-full items-center justify-center text-[13.5px]"
+        style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--fg-muted)' }}
       >
-        正在校验会话身份…
+        正在加载工作台…
       </div>
     );
   }
@@ -56,22 +55,6 @@ export function App() {
           element={
             <RequireAuth>
               <WorkbenchPage />
-            </RequireAuth>
-          }
-        />
-        <Route
-          path="/eval"
-          element={
-            <RequireAuth>
-              <EvalDashboardPage />
-            </RequireAuth>
-          }
-        />
-        <Route
-          path="/eval/:runId"
-          element={
-            <RequireAuth>
-              <EvalDashboardPage />
             </RequireAuth>
           }
         />

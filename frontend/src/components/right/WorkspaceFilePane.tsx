@@ -1,0 +1,844 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Copy,
+  Download,
+  Eye,
+  FilePlus2,
+  FolderPlus,
+  Loader2,
+  MoreVertical,
+  PanelRight,
+  Pencil,
+  RotateCw,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import {
+  getProjectFileDownloadUrl,
+  previewProjectFileApi,
+} from '@/api/client';
+import { SafeMarkdown } from '@/components/chat/SafeMarkdown';
+import { SYNTAX_TOKEN_COLOR, tokenizeCodeLine } from '@/core/syntaxHighlight';
+import { useProjectStore } from '@/stores/projectStore';
+import { useUiStore } from '@/stores/uiStore';
+import type { FilePreviewResponse, FileTreeNode } from '@/types/api';
+import { FileTypeIcon } from './FileTypeIcon';
+
+interface WorkspaceFilePaneProps {
+  projectId: string | null;
+  projectName: string;
+  activeFilePath: string | null;
+  highlightSpan: { start: number; end: number } | null;
+}
+
+function isImagePath(p: string): boolean {
+  return /\.(png|jpg|jpeg|gif|webp|svg)$/i.test(p);
+}
+
+function isMarkdownPath(p: string): boolean {
+  return /\.(md|markdown|mdx)$/i.test(p);
+}
+
+function isHtmlPath(p: string): boolean {
+  return /\.(html|htm)$/i.test(p);
+}
+
+function isCsvPath(p: string): boolean {
+  return /\.(csv|tsv)$/i.test(p);
+}
+
+function parseDelimitedRows(content: string, delimiter: string): string[][] {
+  return content
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((line) => line.trim().length > 0)
+    .slice(0, 200)
+    .map((line) => line.split(delimiter).map((c) => c.trim().replace(/^"|"$/g, '')));
+}
+
+/**
+ * Split-Pane Workspace File Viewer strictly aligned with Reference Image 3:
+ * - Secondary breadcrumb & single-file action bar (Project > dir > file | ⋮ / Refresh / Toggle Right Tree)
+ * - Left pane: pure white (light) / pure black (dark) code viewer with muted line numbers & syntax highlighting
+ * - Middle: hairline draggable splitter
+ * - Right pane: real nested workspace FileTreeNode[] with semantic color icons, drag-upload, create/rename/delete
+ */
+export function WorkspaceFilePane({
+  projectId,
+  projectName,
+  activeFilePath,
+  highlightSpan,
+}: WorkspaceFilePaneProps) {
+  const {
+    fileTreeByProject,
+    fetchFiles,
+    uploadFile,
+    createFileOrDir,
+    renameFileOrDir,
+    deleteFile,
+  } = useProjectStore();
+  const {
+    rightFileTreeOpen,
+    toggleRightFileTree,
+    openFileTab,
+    showToast,
+  } = useUiStore();
+
+  const fileTree = useMemo(
+    () => (projectId ? (fileTreeByProject[projectId] ?? []) : []),
+    [projectId, fileTreeByProject],
+  );
+
+  const [treeWidth, setTreeWidth] = useState(235);
+  const [draggingSplit, setDraggingSplit] = useState(false);
+
+  const [preview, setPreview] = useState<FilePreviewResponse | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [mdMode, setMdMode] = useState<'rendered' | 'source'>('source');
+
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [copiedFile, setCopiedFile] = useState(false);
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [dragOverTree, setDragOverTree] = useState(false);
+
+  const [creatingKind, setCreatingKind] = useState<'file' | 'dir' | null>(null);
+  const [createDraft, setCreateDraft] = useState('');
+
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+
+  const moreRef = useRef<HTMLDivElement | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const codeContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDocClick);
+    return () => window.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  const loadPreview = useCallback(
+    async (pid: string, path: string) => {
+      if (isImagePath(path)) {
+        setPreview({
+          path,
+          content: '',
+          size_bytes: 0,
+          truncated: false,
+          parsed_path: null,
+        });
+        setPreviewError(null);
+        setLoadingPreview(false);
+        return;
+      }
+      setLoadingPreview(true);
+      setPreviewError(null);
+      try {
+        const res = await previewProjectFileApi(pid, path);
+        setPreview(res);
+      } catch (err) {
+        setPreview(null);
+        setPreviewError(err instanceof Error ? err.message : '读取文件失败');
+      } finally {
+        setLoadingPreview(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!projectId || !activeFilePath) {
+      setPreview(null);
+      setPreviewError(null);
+      return;
+    }
+    setMdMode(isMarkdownPath(activeFilePath) ? 'rendered' : 'source');
+    void loadPreview(projectId, activeFilePath);
+  }, [projectId, activeFilePath, loadPreview]);
+
+  // Scroll to highlighted line span when jumping from citation
+  useEffect(() => {
+    if (!highlightSpan || !codeContainerRef.current) return;
+    const raf = window.requestAnimationFrame(() => {
+      const target = codeContainerRef.current?.querySelector<HTMLElement>(
+        `[data-code-line="${highlightSpan.start}"]`,
+      );
+      target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [highlightSpan, preview?.path]);
+
+  // Expand parent directories of activeFilePath automatically
+  useEffect(() => {
+    if (!activeFilePath) return;
+    const parts = activeFilePath.split('/').filter(Boolean);
+    if (parts.length <= 1) return;
+    setExpandedDirs((prev) => {
+      const next = { ...prev };
+      let acc = '';
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        acc = acc ? `${acc}/${parts[i]}` : parts[i]!;
+        next[acc] = true;
+      }
+      return next;
+    });
+  }, [activeFilePath]);
+
+  // Split resizer mouse drag
+  const startSplitResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDraggingSplit(true);
+    const startX = e.clientX;
+    const startW = treeWidth;
+    const onMove = (ev: PointerEvent) => {
+      const delta = startX - ev.clientX;
+      const containerW = splitContainerRef.current?.clientWidth ?? 600;
+      const maxW = Math.max(200, Math.min(380, containerW - 180));
+      setTreeWidth(Math.max(165, Math.min(maxW, Math.round(startW + delta))));
+    };
+    const onUp = () => {
+      setDraggingSplit(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const handleCopyContent = async () => {
+    if (!preview?.content) return;
+    try {
+      await navigator.clipboard.writeText(preview.content);
+      setCopiedFile(true);
+      setMoreMenuOpen(false);
+      showToast('已复制文件内容', 'success');
+      setTimeout(() => setCopiedFile(false), 1500);
+    } catch {
+      showToast('复制失败', 'error');
+    }
+  };
+
+  const handleCopyPath = async () => {
+    if (!activeFilePath) return;
+    try {
+      await navigator.clipboard.writeText(activeFilePath);
+      setMoreMenuOpen(false);
+      showToast('已复制文件路径', 'info');
+    } catch {
+      showToast('复制失败', 'error');
+    }
+  };
+
+  const handleCreateSubmit = async () => {
+    if (!projectId || !creatingKind) return;
+    const cleaned = createDraft.trim().replace(/^\/+/, '');
+    if (!cleaned) {
+      setCreatingKind(null);
+      return;
+    }
+    try {
+      const created = await createFileOrDir(projectId, cleaned, creatingKind === 'dir', '');
+      setCreatingKind(null);
+      setCreateDraft('');
+      if (!created.is_dir) {
+        openFileTab(created.path);
+      }
+      showToast(`已创建 ${created.name}`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '创建失败', 'error');
+    }
+  };
+
+  const handleRenameSubmit = async (oldPath: string) => {
+    if (!projectId) return;
+    const trimmed = renameDraft.trim();
+    setRenamingPath(null);
+    if (!trimmed) return;
+    const parent = oldPath.includes('/') ? oldPath.slice(0, oldPath.lastIndexOf('/')) : '';
+    const nextPath = trimmed.includes('/') ? trimmed : parent ? `${parent}/${trimmed}` : trimmed;
+    if (nextPath === oldPath) return;
+    try {
+      await renameFileOrDir(projectId, oldPath, nextPath);
+      showToast('已重命名', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '重命名失败', 'error');
+    }
+  };
+
+  const handleDeleteNode = async (node: FileTreeNode) => {
+    if (!projectId) return;
+    const ok = window.confirm(`确定删除「${node.name}」吗？`);
+    if (!ok) return;
+    try {
+      await deleteFile(projectId, node.path);
+      showToast(`已删除 ${node.name}`, 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '删除失败', 'error');
+    }
+  };
+
+  const handleDropFiles = async (e: React.DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    setDragOverTree(false);
+    if (!projectId) return;
+    const files = Array.from(e.dataTransfer.files);
+    if (files.length === 0) return;
+    for (const file of files) {
+      try {
+        const res = await uploadFile(projectId, file);
+        openFileTab(res.path);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : `上传 ${file.name} 失败`, 'error');
+      }
+    }
+    showToast(`已上传 ${files.length} 个文件`, 'success');
+  };
+
+  const breadcrumbSegments = useMemo(() => {
+    if (!activeFilePath) return [];
+    return activeFilePath.split('/').filter(Boolean);
+  }, [activeFilePath]);
+
+  const codeLines = useMemo(
+    () => (preview?.content ? preview.content.replace(/\r\n/g, '\n').split('\n') : []),
+    [preview?.content],
+  );
+
+  const renderTreeNodes = (nodes: FileTreeNode[], depth = 0) => {
+    return nodes.map((node) => {
+      const isExpanded = Boolean(expandedDirs[node.path]);
+      const isSelected = !node.is_dir && node.path === activeFilePath;
+      const isRenaming = renamingPath === node.path;
+
+      return (
+        <div key={node.path}>
+          <div
+            data-testid={`file-tree-node-${node.path}`}
+            className="group flex items-center gap-1 rounded-[7px] py-1 pr-1.5 transition-colors"
+            style={{
+              paddingLeft: `${8 + depth * 14}px`,
+              backgroundColor: isSelected ? 'var(--bg-active)' : 'transparent',
+            }}
+            onMouseEnter={(e) => {
+              if (!isSelected) e.currentTarget.style.backgroundColor = 'var(--hover-wash)';
+            }}
+            onMouseLeave={(e) => {
+              if (!isSelected) e.currentTarget.style.backgroundColor = 'transparent';
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                if (node.is_dir) {
+                  setExpandedDirs((prev) => ({ ...prev, [node.path]: !prev[node.path] }));
+                } else {
+                  openFileTab(node.path);
+                }
+              }}
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+            >
+              <FileTypeIcon name={node.name} isDir={node.is_dir} isOpen={isExpanded} size={15} />
+              {isRenaming ? (
+                <input
+                  type="text"
+                  autoFocus
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onClick={(e) => e.stopPropagation()}
+                  onBlur={() => void handleRenameSubmit(node.path)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleRenameSubmit(node.path);
+                    if (e.key === 'Escape') setRenamingPath(null);
+                  }}
+                  className="min-w-0 flex-1 rounded px-1 py-0.5 text-[12.5px] outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    boxShadow: '0 0 0 1.5px var(--accent-cobalt-solid)',
+                  }}
+                />
+              ) : (
+                <span
+                  className="truncate text-[13px]"
+                  style={{
+                    color: 'var(--fg-primary)',
+                    fontWeight: isSelected ? 500 : 400,
+                  }}
+                  title={node.path}
+                >
+                  {node.name}
+                </span>
+              )}
+            </button>
+
+            {!isRenaming && (
+              <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setRenameDraft(node.name);
+                    setRenamingPath(node.path);
+                  }}
+                  title="重命名"
+                  className="flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--hover-wash-strong)]"
+                  style={{ color: 'var(--fg-muted)' }}
+                >
+                  <Pencil size={11} />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleDeleteNode(node);
+                  }}
+                  title="删除"
+                  className="flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--hover-wash-strong)]"
+                  style={{ color: 'var(--accent-coral-solid)' }}
+                >
+                  <Trash2 size={11} />
+                </button>
+              </div>
+            )}
+          </div>
+
+          {node.is_dir && isExpanded && node.children.length > 0 && (
+            <div>{renderTreeNodes(node.children, depth + 1)}</div>
+          )}
+        </div>
+      );
+    });
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {/* Secondary Breadcrumb & Single-File Action Bar (Reference Image 3) */}
+      <div
+        className="flex h-[40px] shrink-0 items-center justify-between gap-2 px-4"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          borderBottom: '1px solid var(--border-subtle)',
+        }}
+      >
+        <div className="flex min-w-0 items-center gap-1.5 text-[13px]">
+          <span className="shrink-0" style={{ color: 'var(--fg-secondary)' }}>
+            {projectName}
+          </span>
+          {breadcrumbSegments.length === 0 ? (
+            <>
+              <ChevronRight size={13} style={{ color: 'var(--fg-placeholder)' }} />
+              <span style={{ color: 'var(--fg-muted)' }}>工作区</span>
+            </>
+          ) : (
+            breadcrumbSegments.map((seg, idx) => {
+              const isLast = idx === breadcrumbSegments.length - 1;
+              return (
+                <span key={`${seg}-${idx}`} className="flex min-w-0 items-center gap-1.5">
+                  <ChevronRight
+                    size={13}
+                    className="shrink-0"
+                    style={{ color: 'var(--fg-placeholder)' }}
+                  />
+                  {isLast ? (
+                    <span
+                      className="flex min-w-0 items-center gap-1.5 font-medium"
+                      style={{ color: 'var(--fg-primary)' }}
+                    >
+                      <FileTypeIcon name={seg} size={14} />
+                      <span className="truncate">{seg}</span>
+                    </span>
+                  ) : (
+                    <span className="truncate" style={{ color: 'var(--fg-secondary)' }}>
+                      {seg}
+                    </span>
+                  )}
+                </span>
+              );
+            })
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {activeFilePath && isMarkdownPath(activeFilePath) && (
+            <button
+              type="button"
+              onClick={() => setMdMode((m) => (m === 'rendered' ? 'source' : 'rendered'))}
+              title={mdMode === 'rendered' ? '切换源码' : '切换排版渲染'}
+              className="mr-1 inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11.5px] transition-colors hover:bg-[var(--hover-wash)]"
+              style={{ color: 'var(--fg-secondary)' }}
+            >
+              {mdMode === 'rendered' ? <Code2 size={13} /> : <Eye size={13} />}
+              <span>{mdMode === 'rendered' ? '源码' : '预览'}</span>
+            </button>
+          )}
+
+          {activeFilePath && (
+            <div ref={moreRef} className="relative">
+              <button
+                type="button"
+                data-testid="file-more-menu-btn"
+                onClick={() => setMoreMenuOpen((v) => !v)}
+                title="文件操作"
+                className="flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--hover-wash)]"
+                style={{ color: 'var(--fg-secondary)' }}
+                aria-label="文件更多操作"
+              >
+                <MoreVertical size={15} />
+              </button>
+
+              {moreMenuOpen && (
+                <div className="optical-popover absolute right-0 top-8 z-40 w-40 rounded-[12px] p-1 text-[12.5px]">
+                  <button
+                    type="button"
+                    disabled={!preview?.content}
+                    onClick={() => void handleCopyContent()}
+                    className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left hover:bg-[var(--hover-wash)] disabled:opacity-45"
+                  >
+                    {copiedFile ? (
+                      <Check size={13} style={{ color: 'var(--accent-emerald-solid)' }} />
+                    ) : (
+                      <Copy size={13} />
+                    )}
+                    <span>复制文件内容</span>
+                  </button>
+                  {projectId && (
+                    <a
+                      href={getProjectFileDownloadUrl(projectId, activeFilePath)}
+                      download
+                      onClick={() => setMoreMenuOpen(false)}
+                      className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left hover:bg-[var(--hover-wash)]"
+                    >
+                      <Download size={13} />
+                      <span>下载文件</span>
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyPath()}
+                    className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left hover:bg-[var(--hover-wash)]"
+                  >
+                    <Copy size={13} />
+                    <span>复制路径</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              if (projectId && activeFilePath) {
+                void loadPreview(projectId, activeFilePath);
+              } else if (projectId) {
+                void fetchFiles(projectId);
+              }
+            }}
+            title="刷新当前文件"
+            className="flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--hover-wash)]"
+            style={{ color: 'var(--fg-secondary)' }}
+            aria-label="刷新当前文件"
+          >
+            <RotateCw size={14} className={loadingPreview ? 'animate-rev-spin' : ''} />
+          </button>
+
+          <button
+            type="button"
+            data-testid="toggle-right-filetree-btn"
+            onClick={toggleRightFileTree}
+            title={rightFileTreeOpen ? '收起文件树' : '展开文件树'}
+            className="flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors"
+            style={{
+              backgroundColor: rightFileTreeOpen ? 'var(--bg-active)' : 'transparent',
+              color: rightFileTreeOpen ? 'var(--fg-primary)' : 'var(--fg-secondary)',
+            }}
+            aria-label="切换右侧文件树"
+          >
+            <PanelRight size={15} strokeWidth={1.75} />
+          </button>
+        </div>
+      </div>
+
+      {/* Left Content Viewer + Hairline Splitter + Right Workspace Tree (Reference Image 3) */}
+      <div
+        ref={splitContainerRef}
+        className={`flex min-h-0 flex-1 overflow-hidden ${draggingSplit ? 'select-none' : ''}`}
+      >
+        {/* Left: Pure Code / Markdown / Image / Table Reader */}
+        <div
+          ref={codeContainerRef}
+          className="rev-scroll min-w-0 flex-1 overflow-auto"
+          style={{ backgroundColor: 'var(--bg-code)' }}
+        >
+          {!activeFilePath ? (
+            <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+              <p className="text-[13.5px]" style={{ color: 'var(--fg-muted)' }}>
+                从右侧工作区选择文件即可阅读内容
+              </p>
+              <p className="mt-1 text-[12px]" style={{ color: 'var(--fg-placeholder)' }}>
+                支持拖拽上传文件、新建目录、重命名与代码语法高亮
+              </p>
+            </div>
+          ) : loadingPreview ? (
+            <div
+              className="flex h-full items-center justify-center gap-2 text-[13px]"
+              style={{ color: 'var(--fg-muted)' }}
+            >
+              <Loader2 size={15} className="animate-rev-spin" />
+              <span>正在读取文件…</span>
+            </div>
+          ) : previewError ? (
+            <div className="p-5 text-[13px]" style={{ color: 'var(--accent-coral-solid)' }}>
+              {previewError}
+            </div>
+          ) : isImagePath(activeFilePath) && projectId ? (
+            <div className="flex h-full items-center justify-center p-6">
+              <img
+                src={getProjectFileDownloadUrl(projectId, activeFilePath)}
+                alt={activeFilePath}
+                className="max-h-full max-w-full rounded-[10px] object-contain"
+                style={{ boxShadow: 'var(--shadow-card)' }}
+              />
+            </div>
+          ) : isHtmlPath(activeFilePath) && preview ? (
+            <iframe
+              title={activeFilePath}
+              sandbox="allow-scripts"
+              srcDoc={preview.content}
+              className="h-full w-full border-0 bg-white"
+            />
+          ) : isCsvPath(activeFilePath) && preview ? (
+            <div className="overflow-auto p-3">
+              {(() => {
+                const rows = parseDelimitedRows(
+                  preview.content,
+                  activeFilePath.endsWith('.tsv') ? '\t' : ',',
+                );
+                const head = rows[0] ?? [];
+                const body = rows.slice(1);
+                return (
+                  <table className="w-full border-collapse text-[12.5px]">
+                    <thead>
+                      <tr>
+                        {head.map((col, idx) => (
+                          <th
+                            key={idx}
+                            className="sticky top-0 px-3 py-2 text-left font-medium"
+                            style={{
+                              backgroundColor: 'var(--bg-subtle)',
+                              borderBottom: '1px solid var(--border-subtle)',
+                            }}
+                          >
+                            {col}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {body.map((row, rIdx) => (
+                        <tr key={rIdx}>
+                          {row.map((cell, cIdx) => (
+                            <td
+                              key={cIdx}
+                              className="px-3 py-1.5"
+                              style={{ borderBottom: '1px solid var(--border-subtle)' }}
+                            >
+                              {cell}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                );
+              })()}
+            </div>
+          ) : isMarkdownPath(activeFilePath) && mdMode === 'rendered' && preview ? (
+            <div className="mx-auto max-w-[720px] px-6 py-5">
+              <SafeMarkdown content={preview.content} />
+            </div>
+          ) : (
+            <div className="font-mono-code min-w-max py-3">
+              {codeLines.map((line, idx) => {
+                const lineNo = idx + 1;
+                const isHl =
+                  highlightSpan !== null &&
+                  lineNo >= highlightSpan.start &&
+                  lineNo <= highlightSpan.end;
+                const tokens = tokenizeCodeLine(line, activeFilePath);
+                return (
+                  <div
+                    key={lineNo}
+                    data-code-line={lineNo}
+                    className="flex px-4 leading-[1.68]"
+                    style={{
+                      backgroundColor: isHl ? 'var(--accent-cobalt-soft)' : 'transparent',
+                    }}
+                  >
+                    <span
+                      className="tabular-nums mr-5 w-8 shrink-0 select-none text-right text-[12px]"
+                      style={{ color: 'var(--fg-placeholder)' }}
+                    >
+                      {lineNo}
+                    </span>
+                    <span className="whitespace-pre">
+                      {tokens.map((tok, tIdx) => (
+                        <span key={tIdx} style={{ color: SYNTAX_TOKEN_COLOR[tok.kind] }}>
+                          {tok.text}
+                        </span>
+                      ))}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Hairline Draggable Vertical Divider + Right Workspace File Tree */}
+        {rightFileTreeOpen && (
+          <>
+            <div
+              onPointerDown={startSplitResize}
+              className="w-[4px] shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent-cobalt-border)]"
+              style={{ borderLeft: '1px solid var(--border-subtle)' }}
+              title="拖拽调节文件树宽度"
+            />
+
+            <aside
+              data-testid="workspace-file-tree"
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOverTree(true);
+              }}
+              onDragLeave={() => setDragOverTree(false)}
+              onDrop={(e) => void handleDropFiles(e)}
+              className="flex h-full shrink-0 flex-col overflow-hidden"
+              style={{
+                width: `${treeWidth}px`,
+                backgroundColor: dragOverTree ? 'var(--accent-cobalt-soft)' : 'var(--bg-surface)',
+              }}
+            >
+              {/* Tree Header ("工作区" + create/upload/refresh) */}
+              <div className="flex h-[38px] shrink-0 items-center justify-between px-3">
+                <div className="flex items-center gap-1 text-[13px] font-medium" style={{ color: 'var(--fg-secondary)' }}>
+                  <span>工作区</span>
+                  <ChevronDown size={13} style={{ color: 'var(--fg-muted)' }} />
+                </div>
+
+                <div className="flex items-center gap-0.5">
+                  <input
+                    ref={fileUploadInputRef}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    onChange={async (e) => {
+                      const files = Array.from(e.target.files ?? []);
+                      e.target.value = '';
+                      if (!projectId || files.length === 0) return;
+                      for (const f of files) {
+                        const res = await uploadFile(projectId, f);
+                        openFileTab(res.path);
+                      }
+                      showToast(`已上传 ${files.length} 个文件`, 'success');
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreatingKind('file');
+                      setCreateDraft('');
+                    }}
+                    title="新建文件"
+                    className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
+                    style={{ color: 'var(--fg-muted)' }}
+                  >
+                    <FilePlus2 size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreatingKind('dir');
+                      setCreateDraft('');
+                    }}
+                    title="新建文件夹"
+                    className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
+                    style={{ color: 'var(--fg-muted)' }}
+                  >
+                    <FolderPlus size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileUploadInputRef.current?.click()}
+                    title="上传文件"
+                    className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
+                    style={{ color: 'var(--fg-muted)' }}
+                  >
+                    <Upload size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => projectId && void fetchFiles(projectId)}
+                    title="刷新文件树"
+                    className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
+                    style={{ color: 'var(--fg-muted)' }}
+                  >
+                    <RotateCw size={13} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Inline Create File/Folder Bar */}
+              {creatingKind && (
+                <div className="px-2.5 pb-2">
+                  <input
+                    type="text"
+                    autoFocus
+                    value={createDraft}
+                    onChange={(e) => setCreateDraft(e.target.value)}
+                    placeholder={creatingKind === 'dir' ? '输入文件夹路径，如 src/utils' : '输入文件路径，如 notes.md'}
+                    onBlur={() => void handleCreateSubmit()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleCreateSubmit();
+                      if (e.key === 'Escape') setCreatingKind(null);
+                    }}
+                    className="h-8 w-full rounded-[8px] px-2.5 text-[12.5px] outline-none"
+                    style={{
+                      backgroundColor: 'var(--bg-subtle)',
+                      boxShadow: '0 0 0 1.5px var(--accent-cobalt-solid)',
+                    }}
+                  />
+                </div>
+              )}
+
+              {/* Real Nested File Tree */}
+              <div className="rev-scroll min-h-0 flex-1 overflow-y-auto px-1.5 pb-4">
+                <div className="mb-1 flex items-center gap-1.5 px-2 py-1 text-[13px] font-medium" style={{ color: 'var(--fg-primary)' }}>
+                  <FileTypeIcon name={projectName} isDir isOpen size={15} />
+                  <span className="truncate">{projectName}</span>
+                </div>
+
+                {fileTree.length === 0 ? (
+                  <div className="px-3 py-6 text-center text-[12px]" style={{ color: 'var(--fg-muted)' }}>
+                    工作区暂无文件，可拖拽上传或点击上方新建
+                  </div>
+                ) : (
+                  <div className="pl-2">{renderTreeNodes(fileTree, 0)}</div>
+                )}
+              </div>
+            </aside>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
