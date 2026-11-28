@@ -348,3 +348,154 @@ export interface ApiErrorEnvelope {
   };
   detail?: unknown;
 }
+
+/* --- Offline Benchmark Eval Dashboard (backend/schemas/eval.py) --- */
+
+export interface EvalEnvStampOut {
+  mode: string;
+  model_id: string;
+  system_prompt_sha256: string;
+  tools_sha256: string;
+  corpus_sha256: string;
+  combined_hash: string;
+}
+
+export interface EvalPricingOut {
+  model_pattern: string;
+  currency: string;
+  input_per_1m_cny: number;
+  cached_input_per_1m_cny: number;
+  output_per_1m_cny: number;
+  cny_per_usd: number;
+}
+
+export interface EvalArmMetricsOut {
+  accuracy: number;
+  em_accuracy: number;
+  gold_doc_recall: number;
+  avg_steps: number;
+  avg_latency_ms: number;
+  avg_tokens: number;
+  cache_hit_rate: number;
+  avg_cost_cny: number;
+  avg_cost_usd: number;
+  total_cost_cny: number;
+  total_cost_usd: number;
+}
+
+export interface EvalBootstrapCIOut {
+  g1_mean: number;
+  g1_ci_low: number;
+  g1_ci_high: number;
+  g2_mean: number;
+  g2_ci_low: number;
+  g2_ci_high: number;
+  delta_mean: number;
+  delta_ci_low: number;
+  delta_ci_high: number;
+  p_value: number;
+  n_resamples: number;
+}
+
+export interface EvalMetricComparisonOut extends EvalBootstrapCIOut {
+  metric: string;
+  label: string;
+  unit: string;
+}
+
+export interface EvalFailureBucketOut {
+  unretrieved_gold: number;
+  reasoning_error: number;
+  step_exhausted: number;
+  total_failed: number;
+}
+
+export type EvalFailureCategory =
+  | 'none'
+  | 'unretrieved_gold'
+  | 'reasoning_error'
+  | 'step_exhausted';
+
+export type EvalOutcomeTag = 'g2_win' | 'g2_loss' | 'both_correct' | 'both_wrong';
+
+export interface EvalArmTaskSummaryOut {
+  final_answer: string;
+  em_correct: boolean;
+  judge_correct: boolean;
+  judge_reason: string;
+  correct: boolean;
+  gold_recalled: boolean;
+  gold_recall_ratio: number;
+  retrieved_doc_ids: string[];
+  failure_category: EvalFailureCategory;
+  stop_reason: string;
+  steps: number;
+  latency_ms: number;
+  prompt_tokens: number;
+  cached_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cost_cny: number;
+  cost_usd: number;
+}
+
+export interface EvalTaskRowOut {
+  task_id: string;
+  query: string;
+  gold_answer: string;
+  gold_doc_ids: string[];
+  outcome_tag: EvalOutcomeTag;
+  g1: EvalArmTaskSummaryOut;
+  g2: EvalArmTaskSummaryOut;
+}
+
+export interface EvalRunListItemOut {
+  run_id: string;
+  created_at: string;
+  dataset: string;
+  model_id: string;
+  runtime_mode: string;
+  num_tasks: number;
+  num_docs: number;
+  canary_protected: boolean;
+  redacted: boolean;
+  has_trajectories: boolean;
+  env_stamp_hash: string;
+  g1_accuracy: number;
+  g2_accuracy: number;
+  accuracy_delta: number;
+  g1_gold_recall: number;
+  g2_gold_recall: number;
+  total_cost_cny: number;
+  total_cost_usd: number;
+}
+
+export interface EvalRunDetailOut {
+  run_id: string;
+  created_at: string;
+  dataset: string;
+  canary_protected: boolean;
+  redacted: boolean;
+  has_trajectories: boolean;
+  num_tasks: number;
+  num_docs: number;
+  model_id: string;
+  runtime_mode: string;
+  env_stamp: EvalEnvStampOut;
+  pricing: EvalPricingOut;
+  arms: Record<string, EvalArmMetricsOut>;
+  paired_bootstrap_accuracy: EvalBootstrapCIOut;
+  metric_comparisons: EvalMetricComparisonOut[];
+  failure_attribution: Record<string, EvalFailureBucketOut>;
+  outcome_counts: Record<string, number>;
+  tasks: EvalTaskRowOut[];
+}
+
+export interface EvalTaskTrajectoryOut {
+  run_id: string;
+  task_id: string;
+  task_summary: EvalTaskRowOut;
+  env_stamps: Record<string, EvalEnvStampOut>;
+  g1_events: SessionEvent[];
+  g2_events: SessionEvent[];
+}

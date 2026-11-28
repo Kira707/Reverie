@@ -11,6 +11,9 @@ import type {
   AuthResponse,
   CompactRequest,
   CompactResponse,
+  EvalRunDetailOut,
+  EvalRunListItemOut,
+  EvalTaskTrajectoryOut,
   EventPageResponse,
   FilePreviewResponse,
   FileTreeResponse,
@@ -447,5 +450,24 @@ export function getEventsPageApi(
 export function getPromptViewApi(sessionId: string): Promise<StructuredPromptViewOut> {
   return apiFetch<StructuredPromptViewOut>(
     `/api/sessions/${encodeURIComponent(sessionId)}/prompt-view`,
+  );
+}
+
+/* --- Offline Eval Dashboard API (backend/routers/eval.py) --- */
+
+export function listEvalRunsApi(): Promise<EvalRunListItemOut[]> {
+  return apiFetch<EvalRunListItemOut[]>('/api/eval/runs');
+}
+
+export function getEvalRunApi(runId: string): Promise<EvalRunDetailOut> {
+  return apiFetch<EvalRunDetailOut>(`/api/eval/runs/${encodeURIComponent(runId)}`);
+}
+
+export function getEvalTaskTrajectoryApi(
+  runId: string,
+  taskId: string,
+): Promise<EvalTaskTrajectoryOut> {
+  return apiFetch<EvalTaskTrajectoryOut>(
+    `/api/eval/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}`,
   );
 }

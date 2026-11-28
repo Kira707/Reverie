@@ -1,4 +1,5 @@
-import { KeyRound, LogOut, Moon, Sun } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { BarChart3, KeyRound, LogOut, Moon, Sun } from 'lucide-react';
 import { useAuthStore } from '@/stores/authStore';
 import { useUiStore } from '@/stores/uiStore';
 
@@ -7,6 +8,7 @@ interface QuotaFooterProps {
 }
 
 export function QuotaFooter({ onLogout }: QuotaFooterProps) {
+  const navigate = useNavigate();
   const { user, quota, apiKeys } = useAuthStore();
   const { theme, toggleTheme, setByokModalOpen } = useUiStore();
 
@@ -63,19 +65,34 @@ export function QuotaFooter({ onLogout }: QuotaFooterProps) {
         </div>
       </div>
 
-      {/* Action Buttons Row */}
+      {/* Action Buttons Row (§4.1 #3: Eval + Settings + Theme + Logout) */}
       <div className="flex items-center gap-1.5">
         <button
           type="button"
-          onClick={() => setByokModalOpen(true)}
-          className="flex h-[30px] flex-1 items-center justify-center gap-1.5 rounded-[6px] text-[12px] transition-colors hover:bg-[var(--hover-wash)]"
+          data-testid="open-eval-btn"
+          onClick={() => navigate('/eval')}
+          className="flex h-[30px] flex-1 items-center justify-center gap-1 rounded-[6px] text-[11.5px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
           style={{
             border: '1px solid var(--border-subtle)',
             color: 'var(--fg-secondary)',
           }}
         >
-          <KeyRound size={13} />
-          <span>密钥设置</span>
+          <BarChart3 size={12} style={{ color: 'var(--accent-cobalt-solid)' }} />
+          <span>评测看板</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setByokModalOpen(true)}
+          title="BYOK 密钥与全局设置"
+          className="flex h-[30px] flex-1 items-center justify-center gap-1 rounded-[6px] text-[11.5px] transition-colors hover:bg-[var(--hover-wash)]"
+          style={{
+            border: '1px solid var(--border-subtle)',
+            color: 'var(--fg-secondary)',
+          }}
+        >
+          <KeyRound size={12} />
+          <span>设置</span>
         </button>
 
         <button
@@ -83,13 +100,13 @@ export function QuotaFooter({ onLogout }: QuotaFooterProps) {
           onClick={toggleTheme}
           title={theme === 'dark' ? '切换白昼冷晶主题' : '切换深空黑曜主题'}
           aria-label="切换主题"
-          className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
+          className="flex h-[30px] w-[28px] shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
           style={{
             border: '1px solid var(--border-subtle)',
             color: 'var(--fg-secondary)',
           }}
         >
-          {theme === 'dark' ? <Sun size={13} /> : <Moon size={13} />}
+          {theme === 'dark' ? <Sun size={12} /> : <Moon size={12} />}
         </button>
 
         <button
@@ -97,13 +114,13 @@ export function QuotaFooter({ onLogout }: QuotaFooterProps) {
           onClick={onLogout}
           title="退出登录"
           aria-label="退出登录"
-          className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
+          className="flex h-[30px] w-[28px] shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
           style={{
             border: '1px solid var(--border-subtle)',
             color: 'var(--fg-muted)',
           }}
         >
-          <LogOut size={13} />
+          <LogOut size={12} />
         </button>
       </div>
     </div>
