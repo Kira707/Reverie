@@ -148,7 +148,7 @@ export function SlimHeader({
 
       {/* Center: Execution Mode 3-State Segmented Switcher with Spring Thumb */}
       <div
-        className="relative hidden h-[30px] shrink-0 grid-cols-3 items-center rounded-[8px] p-[3px] md:grid"
+        className="relative hidden h-[30px] shrink-0 grid-cols-3 items-center rounded-[8px] p-[3px] lg:grid"
         style={{
           backgroundColor: 'var(--bg-tonal-1)',
           border: '1px solid var(--border-subtle)',
@@ -202,7 +202,7 @@ export function SlimHeader({
           <button
             type="button"
             onClick={() => setModelMenuOpen((v) => !v)}
-            className="flex h-[28px] max-w-[190px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] transition-colors hover:bg-[var(--bg-tonal-4)]"
+            className="flex h-[28px] max-w-[140px] items-center gap-1.5 rounded-full px-2.5 text-[11.5px] transition-colors hover:bg-[var(--bg-tonal-4)] xl:max-w-[190px]"
             style={{
               backgroundColor: 'var(--bg-tonal-3)',
               border: '1px solid var(--border-card)',

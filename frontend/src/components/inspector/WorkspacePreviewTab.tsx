@@ -319,8 +319,17 @@ export function WorkspacePreviewTab({
   previewAnchor,
   onRefreshFiles,
 }: WorkspacePreviewTabProps) {
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [highlightSpan, setHighlightSpan] = useState<{ start: number; end: number } | null>(null);
+  const [selectedPath, setSelectedPath] = useState<string | null>(
+    () => previewAnchor?.path ?? null,
+  );
+  const [highlightSpan, setHighlightSpan] = useState<{ start: number; end: number } | null>(() =>
+    previewAnchor?.startLine !== undefined
+      ? {
+          start: previewAnchor.startLine,
+          end: previewAnchor.endLine ?? previewAnchor.startLine,
+        }
+      : null,
+  );
   const [preview, setPreview] = useState<FilePreviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -362,12 +371,12 @@ export function WorkspacePreviewTab({
     }
   }, [previewAnchor]);
 
-  // Auto-select first file if nothing selected yet
+  // Auto-select first file only when neither selectedPath nor an active previewAnchor is set
   useEffect(() => {
-    if (!selectedPath && regularFiles.length > 0) {
+    if (!selectedPath && !previewAnchor && regularFiles.length > 0) {
       setSelectedPath(regularFiles[0]!.path);
     }
-  }, [selectedPath, regularFiles]);
+  }, [selectedPath, previewAnchor, regularFiles]);
 
   // Fetch file content whenever selectedPath changes (for non-image files)
   useEffect(() => {
