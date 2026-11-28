@@ -14,6 +14,19 @@ from .auth import (
     RegisterRequest,
     UserOut,
 )
+from .eval import (
+    EvalArmMetricsOut,
+    EvalArmTaskSummaryOut,
+    EvalBootstrapCIOut,
+    EvalEnvStampOut,
+    EvalFailureBucketOut,
+    EvalMetricComparisonOut,
+    EvalPricingOut,
+    EvalRunDetailOut,
+    EvalRunListItemOut,
+    EvalTaskRowOut,
+    EvalTaskTrajectoryOut,
+)
 from .kb import CitationOut, KBIndexResponse, KBSearchRequest, KBSearchResponse
 from .projects import (
     FileEntry,
@@ -58,6 +71,17 @@ __all__ = [
     "CitationOut",
     "CompactRequest",
     "CompactResponse",
+    "EvalArmMetricsOut",
+    "EvalArmTaskSummaryOut",
+    "EvalBootstrapCIOut",
+    "EvalEnvStampOut",
+    "EvalFailureBucketOut",
+    "EvalMetricComparisonOut",
+    "EvalPricingOut",
+    "EvalRunDetailOut",
+    "EvalRunListItemOut",
+    "EvalTaskRowOut",
+    "EvalTaskTrajectoryOut",
     "EventPageResponse",
     "FileEntry",
     "FilePreviewResponse",

@@ -1,0 +1,429 @@
+{
+  "run_id": "synthetic-deepseek-v41-flash",
+  "created_at": "2026-11-28T06:14:09.952489+00:00",
+  "dataset": "Reverie Synthetic Academic Benchmark (Non-BrowseComp Fixture)",
+  "canary_protected": false,
+  "redacted": false,
+  "num_tasks": 4,
+  "num_docs": 12,
+  "model_id": "deepseek-v4.1-flash",
+  "runtime_mode": "deterministic",
+  "env_stamp": {
+    "mode": "deterministic",
+    "model_id": "deepseek-v4.1-flash",
+    "system_prompt_sha256": "fe00b2f34ca9b0a86d809c196c53c7e80e1afe1ea7882cecf3185a684e27eac5",
+    "tools_sha256": "de8a7be3515ac59a9ed570218a3b64816d97582e0a3689cfe91ee3ec6c0a1e87",
+    "corpus_sha256": "4bac773bd20466785cfcd371fa257e5d261ff702fe288340e2438388e571f863",
+    "combined_hash": "d936f6c6a3f435856d69c0cd7baf6a82bea5d4598478b5712a1c5bdbd6ef1b7d"
+  },
+  "arm_env_stamps": {
+    "g1": {
+      "mode": "deterministic",
+      "model_id": "deepseek-v4.1-flash",
+      "system_prompt_sha256": "fe00b2f34ca9b0a86d809c196c53c7e80e1afe1ea7882cecf3185a684e27eac5",
+      "tools_sha256": "ce4476d6b744084a508e078bd2e6bae97c1cd206aa1b02d8fe906d4d6bdf2713",
+      "corpus_sha256": "4bac773bd20466785cfcd371fa257e5d261ff702fe288340e2438388e571f863",
+      "combined_hash": "246badba94de1ecb7236e45229ece8c9a116ea8da072de78a2218b177c0d7dc2"
+    },
+    "g2": {
+      "mode": "deterministic",
+      "model_id": "deepseek-v4.1-flash",
+      "system_prompt_sha256": "fe00b2f34ca9b0a86d809c196c53c7e80e1afe1ea7882cecf3185a684e27eac5",
+      "tools_sha256": "de8a7be3515ac59a9ed570218a3b64816d97582e0a3689cfe91ee3ec6c0a1e87",
+      "corpus_sha256": "4bac773bd20466785cfcd371fa257e5d261ff702fe288340e2438388e571f863",
+      "combined_hash": "d936f6c6a3f435856d69c0cd7baf6a82bea5d4598478b5712a1c5bdbd6ef1b7d"
+    }
+  },
+  "pricing": {
+    "model_pattern": "deepseek-v4.1-flash",
+    "currency": "CNY",
+    "input_per_1m_cny": 1.0,
+    "cached_input_per_1m_cny": 0.02,
+    "output_per_1m_cny": 4.0,
+    "cny_per_usd": 7.2
+  },
+  "arms": {
+    "g1": {
+      "accuracy": 1.0,
+      "em_accuracy": 0.0,
+      "gold_doc_recall": 1.0,
+      "avg_steps": 4.0,
+      "avg_latency_ms": 9000.0,
+      "avg_tokens": 7255.75,
+      "cache_hit_rate": 0.676108,
+      "avg_cost_cny": 0.005101,
+      "avg_cost_usd": 0.000708,
+      "total_cost_cny": 0.020403,
+      "total_cost_usd": 0.002834
+    },
+    "g2": {
+      "accuracy": 1.0,
+      "em_accuracy": 0.0,
+      "gold_doc_recall": 1.0,
+      "avg_steps": 4.25,
+      "avg_latency_ms": 8933.5,
+      "avg_tokens": 10289.75,
+      "cache_hit_rate": 0.74747,
+      "avg_cost_cny": 0.005206,
+      "avg_cost_usd": 0.000723,
+      "total_cost_cny": 0.020822,
+      "total_cost_usd": 0.002892
+    }
+  },
+  "paired_bootstrap_accuracy": {
+    "g1_mean": 1.0,
+    "g1_ci_low": 1.0,
+    "g1_ci_high": 1.0,
+    "g2_mean": 1.0,
+    "g2_ci_low": 1.0,
+    "g2_ci_high": 1.0,
+    "delta_mean": 0.0,
+    "delta_ci_low": 0.0,
+    "delta_ci_high": 0.0,
+    "p_value": 1.0,
+    "n_resamples": 10000
+  },
+  "metric_comparisons": [
+    {
+      "metric": "accuracy",
+      "label": "Accuracy",
+      "unit": "ratio",
+      "g1_mean": 1.0,
+      "g1_ci_low": 1.0,
+      "g1_ci_high": 1.0,
+      "g2_mean": 1.0,
+      "g2_ci_low": 1.0,
+      "g2_ci_high": 1.0,
+      "delta_mean": 0.0,
+      "delta_ci_low": 0.0,
+      "delta_ci_high": 0.0,
+      "p_value": 1.0,
+      "n_resamples": 10000
+    },
+    {
+      "metric": "gold_doc_recall",
+      "label": "Gold Doc Recall",
+      "unit": "ratio",
+      "g1_mean": 1.0,
+      "g1_ci_low": 1.0,
+      "g1_ci_high": 1.0,
+      "g2_mean": 1.0,
+      "g2_ci_low": 1.0,
+      "g2_ci_high": 1.0,
+      "delta_mean": 0.0,
+      "delta_ci_low": 0.0,
+      "delta_ci_high": 0.0,
+      "p_value": 1.0,
+      "n_resamples": 10000
+    },
+    {
+      "metric": "avg_steps",
+      "label": "Avg Tool Steps",
+      "unit": "steps",
+      "g1_mean": 4.0,
+      "g1_ci_low": 3.25,
+      "g1_ci_high": 4.75,
+      "g2_mean": 4.25,
+      "g2_ci_low": 3.0,
+      "g2_ci_high": 6.75,
+      "delta_mean": 0.25,
+      "delta_ci_low": -1.5,
+      "delta_ci_high": 2.75,
+      "p_value": 0.949,
+      "n_resamples": 10000
+    },
+    {
+      "metric": "avg_latency_ms",
+      "label": "Avg Latency (ms)",
+      "unit": "ms",
+      "g1_mean": 9000.0,
+      "g1_ci_low": 6191.0,
+      "g1_ci_high": 11895.0,
+      "g2_mean": 8933.5,
+      "g2_ci_low": 5515.5,
+      "g2_ci_high": 15621.0,
+      "delta_mean": -66.5,
+      "delta_ci_low": -5356.0,
+      "delta_ci_high": 6734.5,
+      "p_value": 0.8642,
+      "n_resamples": 10000
+    }
+  ],
+  "failure_attribution": {
+    "g1": {
+      "unretrieved_gold": 0,
+      "reasoning_error": 0,
+      "step_exhausted": 0,
+      "total_failed": 0
+    },
+    "g2": {
+      "unretrieved_gold": 0,
+      "reasoning_error": 0,
+      "step_exhausted": 0,
+      "total_failed": 0
+    }
+  },
+  "outcome_counts": {
+    "g2_win": 0,
+    "g2_loss": 0,
+    "both_correct": 4,
+    "both_wrong": 0
+  },
+  "tasks": [
+    {
+      "task_id": "syn_01",
+      "query": "In the Helios-KV study, what prefix cache hit ratio and reduced TTFT (in ms) are achieved on 16-step trajectories?",
+      "gold_answer": "91.4% and 195ms",
+      "gold_doc_ids": [
+        "sys01"
+      ],
+      "outcome_tag": "both_correct",
+      "g1": {
+        "final_answer": "**91.4% prefix cache hit ratio**, with TTFT cut from **840 ms to 195 ms** (a 645 ms reduction) on A100-80GB.\n\nThis is reported for Helios-KV's 16-step trajectories when system instructions stay byte-frozen and dynamic tool descriptions are pinned in deterministic alphabetical order (`doc_sys01.md`). The 91.4% hit / 195 ms TTFT figures are corroborated in `doc_bg04.md`, which describes the joint Helios-KV deployment as \"91.4% cache hit, 195ms TTFT.\" No other document in `.parsed/` attributes different numbers to Helios-KV (e.g., `doc_neg01.md` reports 68.0% / 410 ms, but for the unrelated Aurora-KV single-turn setting).\n\n**Sources:** `.parsed/doc_sys01.md`, `.parsed/doc_bg04.md`",
+        "em_correct": false,
+        "judge_correct": true,
+        "judge_reason": "The model explicitly states the gold figures: 91.4% prefix cache hit ratio and 195 ms TTFT for 16-step trajectories.",
+        "correct": true,
+        "gold_recalled": true,
+        "gold_recall_ratio": 1.0,
+        "retrieved_doc_ids": [
+          "sys01",
+          "bg04",
+          "neg01"
+        ],
+        "failure_category": "none",
+        "stop_reason": "stop",
+        "steps": 5,
+        "latency_ms": 12907,
+        "prompt_tokens": 8473,
+        "cached_tokens": 5760,
+        "completion_tokens": 1128,
+        "total_tokens": 9601,
+        "cost_cny": 0.0073402,
+        "cost_usd": 0.00101947
+      },
+      "g2": {
+        "final_answer": "**Helios-KV achieves a 91.4% prefix cache hit ratio on 16-step trajectories, and it cuts TTFT from 840 ms to 195 ms (i.e., a 645 ms reduction) on A100-80GB.**\n\nSource: `.parsed/doc_sys01.md` (DocID `sys01`, lines 1–5); corroborated by `.parsed/doc_bg04.md` (\"Helios-KV (91.4% cache hit, 195ms TTFT)\").",
+        "em_correct": false,
+        "judge_correct": true,
+        "judge_reason": "The model explicitly reports the gold values: a 91.4% prefix cache hit ratio and 195 ms TTFT.",
+        "correct": true,
+        "gold_recalled": true,
+        "gold_recall_ratio": 1.0,
+        "retrieved_doc_ids": [
+          "sys01",
+          "neg01",
+          "bg04",
+          "neg04",
+          "bg01",
+          "bg02",
+          "bg03",
+          "neg02"
+        ],
+        "failure_category": "none",
+        "stop_reason": "stop",
+        "steps": 3,
+        "latency_ms": 5703,
+        "prompt_tokens": 5597,
+        "cached_tokens": 3968,
+        "completion_tokens": 402,
+        "total_tokens": 5999,
+        "cost_cny": 0.00331636,
+        "cost_usd": 0.00046061
+      }
+    },
+    {
+      "task_id": "syn_02",
+      "query": "According to Aegis-Exec, what hot-start latency (in ms) does the resident Unix domain socket daemon achieve compared to docker run?",
+      "gold_answer": "38ms",
+      "gold_doc_ids": [
+        "sys04"
+      ],
+      "outcome_tag": "both_correct",
+      "g1": {
+        "final_answer": "**38 ms** hot-start latency, compared to 1,420 ms cold-start overhead with `docker run` — per `.parsed/doc_sys04.md` (the Aegis-Exec paper, DocID sys04).\n\nAegis-Exec achieves this by using a resident container (`network_mode:none`, read-only rootfs, `cap_drop:ALL`, `pids_limit:64`) accessed through a Unix domain socket daemon with `Semaphore(2)`; this reduces the 1,420 ms per-invocation `docker run` cold-start overhead down to **38 ms**.",
+        "em_correct": false,
+        "judge_correct": true,
+        "judge_reason": "The model explicitly states the required 38 ms hot-start latency compared to docker run.",
+        "correct": true,
+        "gold_recalled": true,
+        "gold_recall_ratio": 1.0,
+        "retrieved_doc_ids": [
+          "sys04"
+        ],
+        "failure_category": "none",
+        "stop_reason": "stop",
+        "steps": 3,
+        "latency_ms": 5265,
+        "prompt_tokens": 3561,
+        "cached_tokens": 1920,
+        "completion_tokens": 339,
+        "total_tokens": 3900,
+        "cost_cny": 0.0030354,
+        "cost_usd": 0.00042158
+      },
+      "g2": {
+        "final_answer": "**38 ms** hot-start latency — down from the **1,420 ms** cold-start overhead of `docker run`, achieved via a resident container with a Unix domain socket daemon and `Semaphore(2)`.\n\nSource: `.parsed/doc_sys04.md` (line 5).",
+        "em_correct": false,
+        "judge_correct": true,
+        "judge_reason": "The model explicitly states the hot-start latency is 38 ms, matching the gold answer.",
+        "correct": true,
+        "gold_recalled": true,
+        "gold_recall_ratio": 1.0,
+        "retrieved_doc_ids": [
+          "sys04",
+          "neg03",
+          "neg04",
+          "sys02",
+          "bg01",
+          "bg02",
+          "bg03",
+          "bg04"
+        ],
+        "failure_category": "none",
+        "stop_reason": "stop",
+        "steps": 3,
+        "latency_ms": 5453,
+        "prompt_tokens": 5686,
+        "cached_tokens": 3840,
+        "completion_tokens": 356,
+        "total_tokens": 6042,
+        "cost_cny": 0.0033468,
+        "cost_usd": 0.00046483
+      }
+    },
+    {
+      "task_id": "syn_03",
+      "query": "In Prism-RAG, what Gold Evidence Recall@6 and median agent tool steps are achieved when combining dense vectors, tsvector RRF, and reranking?",
+      "gold_answer": "92.8% and 4.1",
+      "gold_doc_ids": [
+        "sys03"
+      ],
+      "outcome_tag": "both_correct",
+      "g1": {
+        "final_answer": "**Gold Evidence Recall@6: 92.8%** (up from 74.2% for grep-only), with **4.1 median agent tool steps** (down from 7.4).\n\nThis is the configuration combining dense cosine retrieval with PostgreSQL tsvector BM25 via RRF (k=60) plus a cross-encoder reranker.\n\nSources: `.parsed/doc_sys03.md` (primary claim), corroborated by `.parsed/doc_bg04.md`.",
+        "em_correct": false,
+        "judge_correct": true,
+        "judge_reason": "The model explicitly states Gold Evidence Recall@6 of 92.8% and 4.1 median agent tool steps, matching the gold answer.",
+        "correct": true,
+        "gold_recalled": true,
+        "gold_recall_ratio": 1.0,
+        "retrieved_doc_ids": [
+          "bg04",
+          "neg02",
+          "sys03"
+        ],
+        "failure_category": "none",
+        "stop_reason": "stop",
+        "steps": 4,
+        "latency_ms": 8969,
+        "prompt_tokens": 6688,
+        "cached_tokens": 4736,
+        "completion_tokens": 750,
+        "total_tokens": 7438,
+        "cost_cny": 0.00504672,
+        "cost_usd": 0.00070093
+      },
+      "g2": {
+        "final_answer": "**Prism-RAG** — combining dense cosine retrieval with PostgreSQL tsvector BM25 via RRF (k=60) plus a cross-encoder reranker — achieves:\n\n- **Gold Evidence Recall@6: 92.8%** (up from 74.2% for the grep-only baseline)\n- **Median agent tool steps: 4.1** (down from 7.4)\n\nSources: `.parsed/doc_sys03.md` (lines 1–5) states this directly; `.parsed/doc_bg04.md` corroborates the same figures (\"Prism-RAG (92.8% Recall@6, 4.1 median steps)\").",
+        "em_correct": false,
+        "judge_correct": true,
+        "judge_reason": "The model explicitly gives the gold figures: 92.8% Gold Evidence Recall@6 and 4.1 median agent tool steps.",
+        "correct": true,
+        "gold_recalled": true,
+        "gold_recall_ratio": 1.0,
+        "retrieved_doc_ids": [
+          "sys03",
+          "bg04",
+          "neg02",
+          "sys01",
+          "sys02",
+          "neg01",
+          "neg03",
+          "bg03",
+          "bg01",
+          "bg02"
+        ],
+        "failure_category": "none",
+        "stop_reason": "stop",
+        "steps": 3,
+        "latency_ms": 5625,
+        "prompt_tokens": 6153,
+        "cached_tokens": 4096,
+        "completion_tokens": 389,
+        "total_tokens": 6542,
+        "cost_cny": 0.00369492,
+        "cost_usd": 0.00051318
+      }
+    },
+    {
+      "task_id": "syn_04",
+      "query": "In the joint Helios-KV + Prism-RAG study, by what percentage did end-to-end research query cost drop, and what is Chronos-Log's recovery rate across 1,200 crash-injection trials?",
+      "gold_answer": "64.7% and 100%",
+      "gold_doc_ids": [
+        "bg04",
+        "sys02"
+      ],
+      "outcome_tag": "both_correct",
+      "g1": {
+        "final_answer": "**Answer:**\n\n- **Cost reduction:** End-to-end research query cost dropped by **64.7%** vs. mutable grep-only baselines — the joint deployment combined Helios-KV (91.4% cache hit, 195ms TTFT) with Prism-RAG (92.8% Recall@6, 4.1 median steps). (`.parsed/doc_bg04.md`)\n- **Chronos-Log recovery rate:** **100%** of in-flight sessions recovered across **1,200 crash-injection trials**, with zero orphan `tool_call` 400 errors. (`.parsed/doc_sys02.md`)",
+        "em_correct": false,
+        "judge_correct": true,
+        "judge_reason": "The model explicitly states a 64.7% end-to-end query cost reduction and a 100% Chronos-Log recovery rate across 1,200 crash-injection trials.",
+        "correct": true,
+        "gold_recalled": true,
+        "gold_recall_ratio": 1.0,
+        "retrieved_doc_ids": [
+          "bg04",
+          "sys01",
+          "sys02",
+          "sys03",
+          "sys04"
+        ],
+        "failure_category": "none",
+        "stop_reason": "stop",
+        "steps": 4,
+        "latency_ms": 8859,
+        "prompt_tokens": 7404,
+        "cached_tokens": 5248,
+        "completion_tokens": 680,
+        "total_tokens": 8084,
+        "cost_cny": 0.00498096,
+        "cost_usd": 0.0006918
+      },
+      "g2": {
+        "final_answer": "Both figures are verified directly in the parsed documents:\n\n- **End-to-end research query cost drop: 64.7%** — in the joint Helios-KV + Prism-RAG deployment (Helios-KV: 91.4% cache hit, 195ms TTFT; Prism-RAG: 92.8% Recall@6, 4.1 median steps), compared to mutable grep-only baselines (`.parsed/doc_bg04.md`).\n- **Chronos-Log recovery rate: 100%** across 1,200 crash-injection trials, recovering all in-flight sessions with zero orphan `tool_call` 400 errors (`.parsed/doc_sys02.md`).\n\n(Note: the 14.3% orphan `tool_call` rejection rate in `.parsed/doc_neg04.md` belongs to Delta-State, a separate mutable-checkpointing baseline, not Chronos-Log.)",
+        "em_correct": false,
+        "judge_correct": true,
+        "judge_reason": "The model explicitly provides both required figures: 64.7% cost drop and 100% Chronos-Log recovery rate across 1,200 trials.",
+        "correct": true,
+        "gold_recalled": true,
+        "gold_recall_ratio": 1.0,
+        "retrieved_doc_ids": [
+          "bg04",
+          "sys01",
+          "sys03",
+          "sys02",
+          "bg01",
+          "bg02",
+          "bg03",
+          "sys04",
+          "neg01",
+          "neg02",
+          "neg03",
+          "neg04"
+        ],
+        "failure_category": "none",
+        "stop_reason": "stop",
+        "steps": 8,
+        "latency_ms": 18953,
+        "prompt_tokens": 21094,
+        "cached_tokens": 16896,
+        "completion_tokens": 1482,
+        "total_tokens": 22576,
+        "cost_cny": 0.01046392,
+        "cost_usd": 0.00145332
+      }
+    }
+  ]
+}

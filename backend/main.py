@@ -19,6 +19,7 @@ from backend.core.redis import CoordinationBackend, RedisCoordinator
 from backend.core.security import verify_csrf_token
 from backend.routers import auth as auth_router
 from backend.routers import configs as configs_router
+from backend.routers import eval as eval_router
 from backend.routers import kb as kb_router
 from backend.routers import projects as projects_router
 from backend.routers import sessions as sessions_router
@@ -152,6 +153,7 @@ def create_app(
     app.include_router(projects_router.router)
     app.include_router(kb_router.router)
     app.include_router(sessions_router.router)
+    app.include_router(eval_router.router)
     return app
 
 

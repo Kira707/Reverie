@@ -1,0 +1,152 @@
+"""Offline evaluation dashboard endpoints (/api/eval/runs, /runs/{id}, /runs/{id}/tasks/{tid})."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends
+
+from backend.core.config import Settings
+from backend.core.errors import NotFoundError, ValidationError
+from backend.core.paths import contained_path
+from backend.models import User
+from backend.routers.deps import get_current_user, get_settings_dep
+from backend.schemas.eval import (
+    EvalRunDetailOut,
+    EvalRunListItemOut,
+    EvalTaskTrajectoryOut,
+)
+
+router = APIRouter(prefix="/api/eval", tags=["eval"])
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+
+
+def _validate_id(raw: str, label: str) -> str:
+    if not _SAFE_ID_RE.match(raw) or ".." in raw or raw in (".", ".."):
+        raise ValidationError(f"Invalid {label}: {raw!r}")
+    return raw
+
+
+def _discover_run_dirs(roots: list[Path]) -> dict[str, Path]:
+    """Discover evaluation runs across configured roots; earlier roots take precedence."""
+    discovered: dict[str, Path] = {}
+    for root in roots:
+        if not root.exists() or not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir():
+                continue
+            summary_fp = entry / "summary.json"
+            if summary_fp.exists() and summary_fp.is_file() and entry.name not in discovered:
+                discovered[entry.name] = entry
+    return discovered
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _has_trajectories(run_dir: Path) -> bool:
+    traj_dir = run_dir / "trajectories"
+    return traj_dir.exists() and any(traj_dir.glob("*.json"))
+
+
+@router.get("/runs", response_model=list[EvalRunListItemOut])
+async def list_eval_runs(
+    _user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_settings_dep),
+) -> list[EvalRunListItemOut]:
+    def _scan() -> list[EvalRunListItemOut]:
+        runs = _discover_run_dirs(settings.eval_runs_dirs)
+        items: list[EvalRunListItemOut] = []
+        for run_id, run_dir in runs.items():
+            raw = _load_json(run_dir / "summary.json")
+            arms = raw.get("arms") or {}
+            g1 = arms.get("g1") or {}
+            g2 = arms.get("g2") or {}
+            g1_acc = float(g1.get("accuracy") or 0.0)
+            g2_acc = float(g2.get("accuracy") or 0.0)
+            stamp = raw.get("env_stamp") or {}
+            items.append(
+                EvalRunListItemOut(
+                    run_id=str(raw.get("run_id") or run_id),
+                    created_at=str(raw.get("created_at") or ""),
+                    dataset=str(raw.get("dataset") or ""),
+                    model_id=str(raw.get("model_id") or ""),
+                    runtime_mode=str(raw.get("runtime_mode") or "deterministic"),
+                    num_tasks=int(raw.get("num_tasks") or 0),
+                    num_docs=int(raw.get("num_docs") or 0),
+                    canary_protected=bool(raw.get("canary_protected", False)),
+                    redacted=bool(raw.get("redacted", False)),
+                    has_trajectories=_has_trajectories(run_dir),
+                    env_stamp_hash=str(stamp.get("combined_hash") or ""),
+                    g1_accuracy=g1_acc,
+                    g2_accuracy=g2_acc,
+                    accuracy_delta=round(g2_acc - g1_acc, 6),
+                    g1_gold_recall=float(g1.get("gold_doc_recall") or 0.0),
+                    g2_gold_recall=float(g2.get("gold_doc_recall") or 0.0),
+                    total_cost_cny=round(
+                        float(g1.get("total_cost_cny") or 0.0) + float(g2.get("total_cost_cny") or 0.0),
+                        6,
+                    ),
+                    total_cost_usd=round(
+                        float(g1.get("total_cost_usd") or 0.0) + float(g2.get("total_cost_usd") or 0.0),
+                        6,
+                    ),
+                )
+            )
+        items.sort(key=lambda x: x.created_at, reverse=True)
+        return items
+
+    return await asyncio.to_thread(_scan)
+
+
+@router.get("/runs/{run_id}", response_model=EvalRunDetailOut)
+async def get_eval_run(
+    run_id: str,
+    _user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_settings_dep),
+) -> EvalRunDetailOut:
+    safe_run = _validate_id(run_id, "run_id")
+
+    def _read() -> EvalRunDetailOut:
+        runs = _discover_run_dirs(settings.eval_runs_dirs)
+        run_dir = runs.get(safe_run)
+        if run_dir is None:
+            raise NotFoundError(f"Evaluation run not found: {safe_run}")
+        raw = _load_json(run_dir / "summary.json")
+        raw["has_trajectories"] = _has_trajectories(run_dir)
+        return EvalRunDetailOut.model_validate(raw)
+
+    return await asyncio.to_thread(_read)
+
+
+@router.get("/runs/{run_id}/tasks/{task_id}", response_model=EvalTaskTrajectoryOut)
+async def get_eval_task_trajectory(
+    run_id: str,
+    task_id: str,
+    _user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_settings_dep),
+) -> EvalTaskTrajectoryOut:
+    safe_run = _validate_id(run_id, "run_id")
+    safe_task = _validate_id(task_id, "task_id")
+
+    def _read() -> EvalTaskTrajectoryOut:
+        runs = _discover_run_dirs(settings.eval_runs_dirs)
+        run_dir = runs.get(safe_run)
+        if run_dir is None:
+            raise NotFoundError(f"Evaluation run not found: {safe_run}")
+        traj_fp = contained_path(run_dir, f"trajectories/{safe_task}.json")
+        if not traj_fp.exists() or not traj_fp.is_file():
+            raise NotFoundError(
+                f"Trajectory not available for task '{safe_task}' in run '{safe_run}'"
+            )
+        raw = _load_json(traj_fp)
+        return EvalTaskTrajectoryOut.model_validate(raw)
+
+    return await asyncio.to_thread(_read)

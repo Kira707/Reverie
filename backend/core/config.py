@@ -72,6 +72,11 @@ class Settings(BaseSettings):
     tavily_api_key: str = ""
     searxng_url: str = ""
 
+    # Offline eval runs directories (var/eval/runs holds local/private BrowseComp runs; eval/fixtures/runs holds Git-safe demos).
+    eval_runs_dirs: list[Path] = Field(
+        default_factory=lambda: [Path("var/eval/runs"), Path("eval/fixtures/runs")]
+    )
+
     @property
     def effective_sandbox_mode(self) -> Literal["worker", "local"]:
         if self.sandbox_mode == "auto":

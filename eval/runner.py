@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
+import re
 import time
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
 from backend.reverie_runtime.events import (
@@ -32,10 +37,7 @@ from backend.reverie_runtime.tools import ToolRegistry
 from backend.reverie_runtime.tools.builtin.fs import HANDLERS as FS_HANDLERS
 from backend.reverie_runtime.tools.builtin.rag_search import HANDLERS as RAG_HANDLERS
 from backend.services.rag_service import (
-    DeterministicHashEmbeddingClient,
     LexicalRerankClient,
-    _cosine_similarity,
-    _lexical_fts_score,
     _make_snippet,
     chunk_parsed_markdown,
 )
@@ -60,6 +62,13 @@ Rules:
 3. Once verified, end with a concise, direct final answer stating the exact requested entity, number, or fact and citing the supporting `.parsed/doc_*.md` filename(s)."""
 
 
+_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]")
+
+
+def _fast_tokenize(text: str) -> list[str]:
+    return [t.lower() for t in _TOKEN_RE.findall(text)]
+
+
 @dataclass(slots=True)
 class _IndexedChunk:
     chunk_id: str
@@ -69,70 +78,121 @@ class _IndexedChunk:
     start_line: int
     end_line: int
     content: str
-    vector: list[float]
 
 
 class InMemoryHybridRetriever:
-    """Zero-DB Hybrid RAG retriever (dense cosine + FTS + RRF + rerank) over frozen `.parsed/` corpus."""
+    """Fast vectorized Hybrid RAG retriever (NumPy float32 cosine + inverted-index BM25 + RRF + rerank)."""
 
-    def __init__(self, chunks: list[_IndexedChunk], embedder: DeterministicHashEmbeddingClient) -> None:
+    def __init__(
+        self,
+        chunks: list[_IndexedChunk],
+        matrix: np.ndarray,
+        inverted: dict[str, list[tuple[int, int]]],
+        dim: int,
+    ) -> None:
         self._chunks = chunks
-        self._embedder = embedder
+        self._matrix = matrix
+        self._inverted = inverted
+        self._dim = dim
         self._reranker = LexicalRerankClient()
 
+    @staticmethod
+    def _hash_tokens_to_vec(tokens: list[str], dim: int) -> np.ndarray:
+        vec = np.zeros(dim, dtype=np.float32)
+        if not tokens:
+            return vec
+        counts = Counter(tokens)
+        for tok, cnt in counts.items():
+            digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=6).digest()
+            idx = int.from_bytes(digest[:4], "big") % dim
+            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+            vec[idx] += sign * (1.0 + np.log1p(cnt))
+        norm = float(np.linalg.norm(vec))
+        if norm > 0.0:
+            vec /= norm
+        return vec
+
     @classmethod
-    async def from_workspace(cls, workspace_root: Path) -> InMemoryHybridRetriever:
-        embedder = DeterministicHashEmbeddingClient(dim=512)
+    def _build_sync(cls, workspace_root: Path, dim: int = 256) -> InMemoryHybridRetriever:
         parsed_dir = workspace_root / ".parsed"
         indexed: list[_IndexedChunk] = []
-        raw_chunks = []
+        vectors: list[np.ndarray] = []
+        inverted: dict[str, list[tuple[int, int]]] = defaultdict(list)
+
         for fp in sorted(parsed_dir.glob("*.md"), key=lambda p: p.name):
             rel = f".parsed/{fp.name}"
             md_text = fp.read_text(encoding="utf-8", errors="replace")
-            for ch in chunk_parsed_markdown(md_text, doc_name=fp.name, parsed_path=rel, max_chars=900):
-                raw_chunks.append(ch)
-        vectors = await embedder.embed([c.content for c in raw_chunks]) if raw_chunks else []
-        for idx, (ch, vec) in enumerate(zip(raw_chunks, vectors)):
-            indexed.append(
-                _IndexedChunk(
-                    chunk_id=f"chunk_{idx:05d}",
-                    doc_name=ch.doc_name,
-                    parsed_path=ch.parsed_path,
-                    page_no=ch.page_no,
-                    start_line=ch.start_line,
-                    end_line=ch.end_line,
-                    content=ch.content,
-                    vector=vec,
+            for ch in chunk_parsed_markdown(md_text, doc_name=fp.name, parsed_path=rel, max_chars=1800, overlap_lines=1):
+                c_idx = len(indexed)
+                indexed.append(
+                    _IndexedChunk(
+                        chunk_id=f"chunk_{c_idx:06d}",
+                        doc_name=ch.doc_name,
+                        parsed_path=ch.parsed_path,
+                        page_no=ch.page_no,
+                        start_line=ch.start_line,
+                        end_line=ch.end_line,
+                        content=ch.content,
+                    )
                 )
-            )
-        return cls(indexed, embedder)
+                toks = _fast_tokenize(ch.content)
+                vectors.append(cls._hash_tokens_to_vec(toks, dim))
+                for tok, tf in Counter(toks).items():
+                    inverted[tok].append((c_idx, tf))
 
-    async def search(self, project_id: str, query: str, top_k: int = 6) -> list[RetrievedChunk]:
-        if not self._chunks:
+        matrix = np.vstack(vectors) if vectors else np.zeros((0, dim), dtype=np.float32)
+        return cls(indexed, matrix, dict(inverted), dim)
+
+    @classmethod
+    async def from_workspace(cls, workspace_root: Path) -> InMemoryHybridRetriever:
+        return await asyncio.to_thread(cls._build_sync, workspace_root)
+
+    def _search_sync(self, query: str, top_k: int) -> list[dict[str, Any]]:
+        n_chunks = len(self._chunks)
+        if n_chunks == 0:
             return []
-        q_vec = (await self._embedder.embed([query]))[0]
-        candidate_k = max(20, top_k * 3)
+        candidate_k = min(n_chunks, max(24, top_k * 4))
+        q_toks = _fast_tokenize(query)
+        q_vec = self._hash_tokens_to_vec(q_toks, self._dim)
 
-        vec_scored = sorted(
-            ((c, _cosine_similarity(q_vec, c.vector)) for c in self._chunks),
-            key=lambda x: -x[1],
-        )[:candidate_k]
-        fts_scored = sorted(
-            ((c, s) for c in self._chunks if (s := _lexical_fts_score(query, c.content)) > 0.0),
-            key=lambda x: -x[1],
-        )[:candidate_k]
+        # 1. Vectorized cosine similarity via BLAS matrix-vector product (~1-2ms for 50k chunks).
+        vec_scores = self._matrix @ q_vec
+        if candidate_k < n_chunks:
+            top_v_idx = np.argpartition(vec_scores, -candidate_k)[-candidate_k:]
+            top_v_idx = top_v_idx[np.argsort(-vec_scores[top_v_idx])]
+        else:
+            top_v_idx = np.argsort(-vec_scores)
 
-        merged: dict[str, dict[str, Any]] = {}
-        for rank, (c, vs) in enumerate(vec_scored, start=1):
-            e = merged.setdefault(c.chunk_id, {"c": c, "v": 0.0, "f": 0.0, "rrf": 0.0})
+        # 2. Inverted-index BM25-like sparse scoring over posting lists only.
+        fts_accum: dict[int, float] = defaultdict(float)
+        unique_q = set(q_toks)
+        for tok in unique_q:
+            postings = self._inverted.get(tok)
+            if not postings:
+                continue
+            idf = float(np.log1p((n_chunks - len(postings) + 0.5) / (len(postings) + 0.5)))
+            for c_idx, tf in postings:
+                fts_accum[c_idx] += idf * (tf / (tf + 1.5))
+
+        top_f_items = sorted(fts_accum.items(), key=lambda x: -x[1])[:candidate_k]
+
+        # 3. Reciprocal Rank Fusion (k=60).
+        merged: dict[int, dict[str, Any]] = {}
+        for rank, c_idx_np in enumerate(top_v_idx, start=1):
+            c_idx = int(c_idx_np)
+            vs = float(max(0.0, vec_scores[c_idx]))
+            e = merged.setdefault(c_idx, {"c": self._chunks[c_idx], "v": 0.0, "f": 0.0, "rrf": 0.0})
             e["v"] = vs
             e["rrf"] += 1.0 / (60.0 + rank)
-        for rank, (c, fs) in enumerate(fts_scored, start=1):
-            e = merged.setdefault(c.chunk_id, {"c": c, "v": 0.0, "f": 0.0, "rrf": 0.0})
-            e["f"] = fs
+        for rank, (c_idx, fs) in enumerate(top_f_items, start=1):
+            e = merged.setdefault(c_idx, {"c": self._chunks[c_idx], "v": 0.0, "f": 0.0, "rrf": 0.0})
+            e["f"] = float(fs)
             e["rrf"] += 1.0 / (60.0 + rank)
 
-        fused = sorted(merged.values(), key=lambda x: -x["rrf"])[:candidate_k]
+        return sorted(merged.values(), key=lambda x: -x["rrf"])[:candidate_k]
+
+    async def search(self, project_id: str, query: str, top_k: int = 6) -> list[RetrievedChunk]:
+        fused = await asyncio.to_thread(self._search_sync, query, top_k)
         if not fused:
             return []
 
@@ -559,9 +619,14 @@ def main() -> int:
         default="https://ark.cn-beijing.volces.com/api/coding/v3",
     )
     parser.add_argument("--env-file", type=Path, default=Path(".env.research"))
-    parser.add_argument("--api-key-var", type=str, default="ARK_API_KEY_1")
-    parser.add_argument("--max-steps", type=int, default=8)
-    parser.add_argument("--concurrency", type=int, default=2)
+    parser.add_argument(
+        "--api-key-var",
+        type=str,
+        default="ARK_API_KEY_1",
+        help="Single env var or comma-separated list (e.g., ARK_API_KEY_1,ARK_API_KEY_2,ARK_API_KEY_3) for round-robin.",
+    )
+    parser.add_argument("--max-steps", type=int, default=12)
+    parser.add_argument("--concurrency", type=int, default=3)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--no-judge", action="store_true")
@@ -569,16 +634,50 @@ def main() -> int:
     args = parser.parse_args()
 
     env_vals = _load_env_file(args.env_file)
-    api_key = os.environ.get(args.api_key_var) or env_vals.get(args.api_key_var) or ""
-    if not api_key:
-        raise SystemExit(f"Missing API key in env or {args.env_file} for variable {args.api_key_var}")
+    key_vars = [v.strip() for v in args.api_key_var.split(",") if v.strip()]
+    api_keys = [
+        k for v in key_vars if (k := (os.environ.get(v) or env_vals.get(v) or "").strip())
+    ]
+    if not api_keys:
+        raise SystemExit(f"Missing API key in env or {args.env_file} for variable(s) {key_vars}")
 
-    adapter = OpenAICompatibleAdapter(
-        base_url=args.base_url,
-        api_key=api_key,
-        model_id=args.model,
-        default_overrides={"temperature": 0.0},
-    )
+    if len(api_keys) == 1:
+        adapter: Any = OpenAICompatibleAdapter(
+            base_url=args.base_url,
+            api_key=api_keys[0],
+            model_id=args.model,
+            default_overrides={"temperature": 0.0},
+        )
+    else:
+        adapters = [
+            OpenAICompatibleAdapter(
+                base_url=args.base_url,
+                api_key=k,
+                model_id=args.model,
+                default_overrides={"temperature": 0.0},
+            )
+            for k in api_keys
+        ]
+
+        class _RoundRobinAdapter:
+            model_id = args.model
+            context_window = adapters[0].context_window
+
+            def __init__(self) -> None:
+                self._idx = 0
+
+            def _next(self) -> OpenAICompatibleAdapter:
+                a = adapters[self._idx % len(adapters)]
+                self._idx += 1
+                return a
+
+            def stream(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, overrides: dict[str, Any] | None = None):
+                return self._next().stream(messages, tools=tools, overrides=overrides)
+
+            async def complete(self, messages: list[dict[str, Any]], max_tokens: int = 2048, overrides: dict[str, Any] | None = None):
+                return await self._next().complete(messages, max_tokens=max_tokens, overrides=overrides)
+
+        adapter = _RoundRobinAdapter()
     summary = asyncio.run(
         run_eval_ablation(
             dataset_dir=args.dataset_dir,
