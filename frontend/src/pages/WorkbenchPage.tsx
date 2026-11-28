@@ -29,6 +29,7 @@ export function WorkbenchPage() {
   const { logout } = useAuthStore();
   const {
     mode,
+    previewAnchor,
     dismissedErrorAuraSeq,
     goalCompletedAuraActive,
     dismissErrorAura,
@@ -41,6 +42,7 @@ export function WorkbenchPage() {
     filesByProject,
     kbCitationsCache,
     fetchProjects,
+    fetchFiles,
     selectProject,
     reset: resetProjects,
   } = useProjectStore();
@@ -199,6 +201,17 @@ export function WorkbenchPage() {
     navigate('/login', { replace: true });
   };
 
+  const handleCreateSessionWithPreset = async (presetId: string, presetName: string) => {
+    if (!activeProjectId) return;
+    const created = await createSession({
+      project_id: activeProjectId,
+      title: `${presetName} Session`,
+      mode,
+      preset_id: presetId,
+    });
+    navigate(`/workbench/${activeProjectId}/${created.id}`);
+  };
+
   const handlePlanRequestModify = (callId: string, feedback: string) => {
     void submitApproval(callId, false, feedback);
     requestComposerFocus();
@@ -302,6 +315,7 @@ export function WorkbenchPage() {
         }
         rightPane={
           <InspectorPanel
+            projectId={activeProjectId}
             promptView={promptView}
             loadingPromptView={loadingPromptView}
             cumulativeCostUsd={projected.waterline.cumulativeCostUsd}
@@ -310,9 +324,16 @@ export function WorkbenchPage() {
             eventsTotalCount={eventsTotalCount}
             loadingOlderEvents={loadingOlderEvents}
             projectFiles={projectFiles}
+            previewAnchor={previewAnchor}
             onRefreshPromptView={() => void refreshPromptView()}
+            onRefreshFiles={() => {
+              if (activeProjectId) void fetchFiles(activeProjectId);
+            }}
             onLoadOlderEvents={() => void loadOlderEvents()}
             onForkAtSeq={(seq) => void forkAtSeq(seq)}
+            onCreateSessionWithPreset={(pid, pname) =>
+              void handleCreateSessionWithPreset(pid, pname)
+            }
           />
         }
       />
