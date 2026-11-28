@@ -259,10 +259,23 @@ def _make_handler(
                     {
                         "id": "u-perf",
                         "username": "perf_tester",
+                        "display_name": "Perf Tester",
+                        "avatar_url": None,
                         "email": "perf@reverie.local",
                         "role": "admin",
                         "status": "active",
                         "is_demo": False,
+                        "preferences": {
+                            "theme": "light",
+                            "language": "zh-CN",
+                            "default_provider_id": "platform",
+                            "default_model_id": "deepseek-v4.1-flash",
+                            "default_thinking_effort": "medium",
+                            "auto_approve_writes": True,
+                            "auto_approve_exec": False,
+                            "auto_compact": True,
+                            "max_steps": 20,
+                        },
                         "expires_at": None,
                         "created_at": now_iso,
                     }
@@ -280,61 +293,76 @@ def _make_handler(
                 )
                 return
 
-            if path == "/api/account/api-keys":
-                self._send_json([])
+            if path == "/api/providers":
+                self._send_json(
+                    {
+                        "providers": [
+                            {
+                                "id": "platform",
+                                "name": "内置体验模型",
+                                "protocol": "openai",
+                                "base_url": "",
+                                "masked_key": None,
+                                "enabled_models": ["deepseek-v4.1-flash"],
+                                "is_active": True,
+                                "is_builtin": True,
+                                "created_at": None,
+                                "updated_at": None,
+                            }
+                        ]
+                    }
+                )
                 return
 
-            if path == "/api/projects":
+            if path == "/api/projects/tree":
                 self._send_json(
-                    [
-                        {
-                            "id": PROJECT_ID,
-                            "owner_id": "u-perf",
-                            "name": "Perf Gate Project",
-                            "description": "Automated browser streaming benchmark project",
-                            "rag_enabled": False,
-                            "default_mode": "standard",
-                            "settings_json": {},
-                            "created_at": now_iso,
-                            "updated_at": now_iso,
-                        }
-                    ]
+                    {
+                        "projects": [
+                            {
+                                "id": PROJECT_ID,
+                                "owner_id": "u-perf",
+                                "name": "Perf Gate Project",
+                                "description": "Automated browser streaming benchmark project",
+                                "is_default": True,
+                                "rag_enabled": False,
+                                "default_mode": "standard",
+                                "settings_json": {},
+                                "created_at": now_iso,
+                                "updated_at": now_iso,
+                                "sessions": [
+                                    {
+                                        "id": SESSION_ID,
+                                        "project_id": PROJECT_ID,
+                                        "user_id": "u-perf",
+                                        "parent_id": None,
+                                        "forked_from_id": None,
+                                        "forked_at_seq": None,
+                                        "title": "Perf 500+4000 Stream Session",
+                                        "mode": "standard",
+                                        "status": "idle",
+                                        "task_state": "idle",
+                                        "is_pinned": False,
+                                        "has_unread": False,
+                                        "preset_id": None,
+                                        "agent_role": None,
+                                        "provider_id": "platform",
+                                        "model_id": "deepseek-v4.1-flash",
+                                        "thinking_effort": "medium",
+                                        "step_count": 83,
+                                        "total_tokens": 12450,
+                                        "model_overrides_json": {"model": "deepseek-v4.1-flash"},
+                                        "created_at": now_iso,
+                                        "updated_at": now_iso,
+                                    }
+                                ],
+                            }
+                        ]
+                    }
                 )
                 return
 
             if path == f"/api/projects/{PROJECT_ID}/files":
-                self._send_json({"project_id": PROJECT_ID, "entries": []})
-                return
-
-            if path == f"/api/projects/{PROJECT_ID}/skills":
-                self._send_json({"skills": [], "diagnostics": [], "inject_mode": "pull"})
-                return
-
-            if path == "/api/runtime/configs":
-                self._send_json([])
-                return
-
-            if path == "/api/sessions":
-                self._send_json(
-                    [
-                        {
-                            "id": SESSION_ID,
-                            "project_id": PROJECT_ID,
-                            "owner_id": "u-perf",
-                            "parent_session_id": None,
-                            "forked_from_seq": None,
-                            "title": "Perf 500+4000 Stream Session",
-                            "mode": "standard",
-                            "status": "idle",
-                            "agent_role": None,
-                            "step_count": 83,
-                            "total_tokens": 12450,
-                            "model_overrides_json": {"model": "deepseek-v4.1-flash"},
-                            "created_at": now_iso,
-                            "updated_at": now_iso,
-                        }
-                    ]
-                )
+                self._send_json({"project_id": PROJECT_ID, "tree": [], "entries": []})
                 return
 
             if path == f"/api/sessions/{SESSION_ID}":
@@ -342,13 +370,21 @@ def _make_handler(
                     {
                         "id": SESSION_ID,
                         "project_id": PROJECT_ID,
-                        "owner_id": "u-perf",
-                        "parent_session_id": None,
-                        "forked_from_seq": None,
+                        "user_id": "u-perf",
+                        "parent_id": None,
+                        "forked_from_id": None,
+                        "forked_at_seq": None,
                         "title": "Perf 500+4000 Stream Session",
                         "mode": "standard",
                         "status": "idle",
+                        "task_state": "idle",
+                        "is_pinned": False,
+                        "has_unread": False,
+                        "preset_id": None,
                         "agent_role": None,
+                        "provider_id": "platform",
+                        "model_id": "deepseek-v4.1-flash",
+                        "thinking_effort": "medium",
                         "step_count": 83,
                         "total_tokens": 12450,
                         "model_overrides_json": {"model": "deepseek-v4.1-flash"},
@@ -358,8 +394,11 @@ def _make_handler(
                             "prompt_tokens": 9600,
                             "completion_tokens": 2850,
                             "cached_tokens": 7200,
+                            "total_tokens": 12450,
+                            "cache_hit_rate": 0.75,
                             "cost_usd": 0.015,
-                            "turns": 83,
+                            "step_count": 83,
+                            "child_session_count": 0,
                         },
                         "latest_seq": state["latest_seq"],
                         "goal_progress": None,
@@ -367,7 +406,10 @@ def _make_handler(
                 )
                 return
 
-            if path == f"/api/sessions/{SESSION_ID}/events/page":
+            if path in (
+                f"/api/sessions/{SESSION_ID}/messages",
+                f"/api/sessions/{SESSION_ID}/events/page",
+            ):
                 self._send_json(
                     {
                         "session_id": SESSION_ID,
@@ -380,28 +422,45 @@ def _make_handler(
                 )
                 return
 
-            if path == f"/api/sessions/{SESSION_ID}/prompt-view":
+            if path == f"/api/sessions/{SESSION_ID}/status":
                 self._send_json(
                     {
                         "session_id": SESSION_ID,
-                        "messages": [],
-                        "blocks": [
-                            {
-                                "id": "blk-sys",
-                                "category": "system_core",
-                                "label": "System Core",
-                                "role": "system",
-                                "content": "Reverie Perf Gate System Core",
-                                "seq_range": [1, 1],
-                                "estimated_tokens": 1200,
-                                "cached_prefix": True,
-                            }
-                        ],
-                        "total_estimated_tokens": 12450,
-                        "cached_prefix_tokens": 7200,
-                        "context_window": 128000,
+                        "mode": "standard",
+                        "task_state": "idle",
+                        "provider_id": "platform",
+                        "model_id": "deepseek-v4.1-flash",
+                        "thinking_effort": "medium",
+                        "context": {
+                            "used_tokens": 9600,
+                            "limit_tokens": 128000,
+                            "usage_ratio": 0.075,
+                            "cached_tokens": 7200,
+                            "cache_hit_rate": 0.75,
+                            "prefix_cached_tokens": 7200,
+                        },
+                        "session_usage": {
+                            "prompt_tokens": 9600,
+                            "completion_tokens": 2850,
+                            "cached_tokens": 7200,
+                            "total_tokens": 12450,
+                            "cache_hit_rate": 0.75,
+                            "cost_usd": 0.015,
+                            "step_count": 83,
+                            "child_session_count": 0,
+                        },
+                        "quota": {
+                            "quota_usd_limit": 20.0,
+                            "quota_usd_used": 0.12,
+                            "quota_usd_remaining": 19.88,
+                            "updated_at": now_iso,
+                        },
                     }
                 )
+                return
+
+            if path == f"/api/sessions/{SESSION_ID}/turns":
+                self._send_json([])
                 return
 
             self._send_json({})
@@ -654,11 +713,13 @@ def run_perf_gate(
             # 3. Trigger the 4,000-chunk high-frequency SSE stream
             textarea = page.locator("textarea").first
             textarea.fill("启动 4000 帧高刷流式渲染压测")
-            page.locator("button:has-text('发送')").first.click()
+            page.locator('[data-testid="composer-send-btn"]').first.click()
 
             # Wait for the stream sentinel to appear and the streaming state to settle
             page.locator(f"text={STREAM_SENTINEL}").wait_for(state="visible", timeout=30_000)
-            page.locator("button:has-text('发送')").first.wait_for(state="visible", timeout=15_000)
+            page.locator('[data-testid="composer-send-btn"]').first.wait_for(
+                state="visible", timeout=15_000
+            )
 
             stream_metrics = page.evaluate(
                 """() => {

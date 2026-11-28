@@ -316,4 +316,26 @@ describe('eventProjector (pure deterministic projection)', () => {
       'reasoning_effort:stripped',
     ]);
   });
+
+  it('projects autonomous mode/changed events onto the active turn and updates activeMode', () => {
+    const events: SessionEvent[] = [
+      ev(0, 'session/start', { mode: 'standard' }),
+      ev(1, 'user/message', { content: 'Plan and verify this architecture' }),
+      ev(2, 'mode/changed', {
+        from_mode: 'standard',
+        to_mode: 'goal',
+        trigger: 'agent',
+        reason: 'Multi-step verification required',
+      }),
+      ev(3, 'assistant/message', { content: 'Switched to goal mode.', tool_calls: [] }),
+      ev(4, 'turn/end', { turn_id: 't1', stop_reason: 'stop' }),
+    ];
+
+    const state = projectSessionUiState(events);
+    expect(state.activeMode).toBe('goal');
+    expect(state.turns[0]?.mode).toBe('goal');
+    expect(state.turns[0]?.modeChanges).toHaveLength(1);
+    expect(state.turns[0]?.modeChanges[0]?.trigger).toBe('agent');
+    expect(state.turns[0]?.modeChanges[0]?.toMode).toBe('goal');
+  });
 });
