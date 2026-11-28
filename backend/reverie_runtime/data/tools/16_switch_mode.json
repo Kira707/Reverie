@@ -1,0 +1,31 @@
+{
+  "name": "switch_mode",
+  "permission": "read",
+  "stops_turn": false,
+  "description": "Autonomously transition the current session from Standard mode into Plan mode (for multi-file or risky architecture changes requiring user approval before writes) or Goal mode (for complex multi-step objectives requiring acceptance criteria verification).",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "target_mode": {
+        "type": "string",
+        "enum": ["plan", "goal"],
+        "description": "Target execution mode to activate."
+      },
+      "reason": {
+        "type": "string",
+        "description": "Concise explanation of why the task benefits from switching into this mode."
+      },
+      "objective": {
+        "type": "string",
+        "description": "Optional explicit objective when switching into goal mode."
+      },
+      "acceptance_criteria": {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Optional measurable verification checklist when switching into goal mode."
+      }
+    },
+    "required": ["target_mode", "reason"],
+    "additionalProperties": false
+  }
+}

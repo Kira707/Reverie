@@ -108,6 +108,18 @@
       "output_per_1m_usd": 1.60
     },
     {
+      "pattern": "claude",
+      "context_window": 200000,
+      "max_output_tokens": 16384,
+      "supports_tools": true,
+      "supports_reasoning": true,
+      "token_limit_key": "max_tokens",
+      "unsupported_params": [],
+      "input_per_1m_usd": 3.00,
+      "cached_input_per_1m_usd": 0.30,
+      "output_per_1m_usd": 15.00
+    },
+    {
       "pattern": "qwen",
       "context_window": 131072,
       "max_output_tokens": 8192,

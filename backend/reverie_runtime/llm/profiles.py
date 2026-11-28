@@ -99,6 +99,21 @@ class ParameterResolver:
                 warnings.append(f"Stripped unsupported param '{key}' for {model_id}")
                 continue
 
+            if key == "thinking_effort":
+                effort = str(value).strip().lower()
+                if effort in ("", "off", "none"):
+                    continue
+                if effort not in ("low", "medium", "high"):
+                    warnings.append(f"Ignored unknown thinking_effort '{effort}'")
+                    continue
+                if not profile.supports_reasoning or "reasoning_effort" in unsupported:
+                    warnings.append(
+                        f"Stripped 'thinking_effort' (not supported by {model_id})"
+                    )
+                    continue
+                resolved["reasoning_effort"] = effort
+                continue
+
             if key == "reasoning_effort" and not profile.supports_reasoning:
                 warnings.append(f"Stripped 'reasoning_effort' (not supported by {model_id})")
                 continue

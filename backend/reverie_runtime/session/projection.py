@@ -15,6 +15,7 @@ from ..events import (
     COMPACTION_SUMMARY,
     CONFIG_SNAPSHOT,
     CONTEXT_INJECTED,
+    LLM_USAGE,
     TOOL_RESULT,
     TURN_ROLLED_BACK,
     USER_MESSAGE,
@@ -142,7 +143,7 @@ def _project(
                 {
                     "id": f"system-{latest_snapshot.seq}",
                     "category": "system_core",
-                    "label": "System Core (Static Prefix)",
+                    "label": "System Prompt",
                     "role": "system",
                     "content": sys_prompt,
                     "seq_range": [latest_snapshot.seq, latest_snapshot.seq],
@@ -157,7 +158,7 @@ def _project(
             {
                 "id": "tools-schema",
                 "category": "tools_schema",
-                "label": f"Tools Schema ({len(tools_schema)})",
+                "label": f"Tools ({len(tools_schema)})",
                 "role": "system",
                 "content": tools_text,
                 "seq_range": None,
@@ -171,7 +172,7 @@ def _project(
             {
                 "id": "skills-catalogue",
                 "category": "skills_catalogue",
-                "label": "Skills Catalogue (L1)",
+                "label": "Skills Index",
                 "role": "system",
                 "content": skills_catalogue,
                 "seq_range": None,
@@ -342,4 +343,112 @@ def build_structured_prompt_view(
         "blocks": blocks,
         "total_estimated_tokens": total_tokens,
         "cached_prefix_tokens": prefix_tokens,
+    }
+
+
+def list_session_turns(log: Sequence[SessionEvent]) -> list[dict[str, Any]]:
+    """Summarize each user-initiated turn with token usage, cache hit rate, and cost."""
+    active = _filter_rolled_back(log)
+    user_indices = [
+        idx
+        for idx, ev in enumerate(active)
+        if ev.type == USER_MESSAGE and not ev.data.get("is_synthetic")
+    ]
+    turns: list[dict[str, Any]] = []
+    for turn_idx, start_pos in enumerate(user_indices):
+        end_pos = user_indices[turn_idx + 1] if turn_idx + 1 < len(user_indices) else len(active)
+        slice_evs = active[start_pos:end_pos]
+        prompt_t = completion_t = cached_t = total_t = 0
+        cost_usd = 0.0
+        model_id = ""
+        for ev in slice_evs:
+            if ev.type == LLM_USAGE:
+                pt = int(ev.data.get("prompt_tokens") or 0)
+                ct = int(ev.data.get("completion_tokens") or 0)
+                ca = int(ev.data.get("cached_tokens") or 0)
+                tt = int(ev.data.get("total_tokens") or (pt + ct))
+                prompt_t += pt
+                completion_t += ct
+                cached_t += ca
+                total_t += tt
+                cost_usd += float(ev.data.get("cost_usd") or 0.0)
+                if ev.data.get("model"):
+                    model_id = str(ev.data["model"])
+        cache_rate = round(cached_t / prompt_t, 4) if prompt_t > 0 else 0.0
+        user_ev = active[start_pos]
+        turns.append(
+            {
+                "turn_index": turn_idx,
+                "user_seq": user_ev.seq,
+                "end_seq": slice_evs[-1].seq,
+                "user_preview": str(user_ev.data.get("content") or "")[:120],
+                "model_id": model_id,
+                "prompt_tokens": prompt_t,
+                "completion_tokens": completion_t,
+                "cached_tokens": cached_t,
+                "total_tokens": total_t,
+                "cache_hit_rate": cache_rate,
+                "cost_usd": round(cost_usd, 8),
+            }
+        )
+    return turns
+
+
+def build_turn_trace(
+    log: Sequence[SessionEvent],
+    turn_index: int,
+    *,
+    tools_schema: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Build a flat chronological request trace for a single turn with per-block cache_hit bool."""
+    active = _filter_rolled_back(log)
+    turns = list_session_turns(active)
+    if turn_index < 0 or turn_index >= len(turns):
+        return None
+    meta = turns[turn_index]
+    prefix_events = [ev for ev in active if ev.seq <= meta["end_seq"]]
+    _, raw_blocks = _project(prefix_events, tools_schema=tools_schema)
+
+    # Mark blocks in real request order with a simple boolean cache_hit indicator.
+    # Use the last step's cached_tokens budget in this turn if available; otherwise prefix heuristic.
+    last_cached = 0
+    for ev in reversed(prefix_events):
+        if ev.seq < meta["user_seq"]:
+            break
+        if ev.type == LLM_USAGE:
+            last_cached = int(ev.data.get("cached_tokens") or 0)
+            break
+
+    running_tokens = 0
+    flat_blocks: list[dict[str, Any]] = []
+    for blk in raw_blocks:
+        est = int(blk["estimated_tokens"])
+        if last_cached > 0:
+            cache_hit = running_tokens < last_cached
+        else:
+            cache_hit = bool(blk.get("cached_prefix")) and meta["cached_tokens"] > 0
+        running_tokens += est
+        flat_blocks.append(
+            {
+                "id": blk["id"],
+                "role": blk["role"],
+                "kind": blk["category"],
+                "title": blk["label"],
+                "content": blk["content"],
+                "estimated_tokens": est,
+                "cache_hit": cache_hit,
+            }
+        )
+
+    return {
+        "turn_index": meta["turn_index"],
+        "user_seq": meta["user_seq"],
+        "model_id": meta["model_id"],
+        "prompt_tokens": meta["prompt_tokens"],
+        "completion_tokens": meta["completion_tokens"],
+        "cached_tokens": meta["cached_tokens"],
+        "total_tokens": meta["total_tokens"],
+        "cache_hit_rate": meta["cache_hit_rate"],
+        "cost_usd": meta["cost_usd"],
+        "blocks": flat_blocks,
     }

@@ -47,11 +47,13 @@ class ContextInjectionEngine:
         self,
         *,
         skills_dir: Path | str | None = DEFAULT_SKILLS_DIR,
+        skills: tuple[SkillRecord, ...] | list[SkillRecord] | None = None,
         lorebook_entries: tuple[LorebookEntry, ...] | list[LorebookEntry] = (),
         auto_inject_skills: bool = True,
-        max_injections_per_turn: int = 4,
+        max_injections_per_turn: int = 8,
     ) -> None:
         self._skills_dir = Path(skills_dir) if skills_dir is not None else None
+        self._resolved_skills = tuple(skills) if skills is not None else None
         self._lorebook = tuple(lorebook_entries)
         self._auto_inject_skills = auto_inject_skills
         self._max_per_turn = max(1, max_injections_per_turn)
@@ -71,14 +73,21 @@ class ContextInjectionEngine:
 
         injections: list[dict[str, Any]] = []
 
-        if self._auto_inject_skills and self._skills_dir is not None:
-            scan = scan_skills(self._skills_dir)
-            for skill in scan.skills:
-                if skill.mode != "auto" or not skill.triggers:
+        if self._auto_inject_skills:
+            if self._resolved_skills is not None:
+                candidate_skills = self._resolved_skills
+            elif self._skills_dir is not None:
+                candidate_skills = scan_skills(self._skills_dir).skills
+            else:
+                candidate_skills = ()
+
+            for skill in candidate_skills:
+                if skill.mode != "auto":
                     continue
                 if ("skill", skill.name) in already_injected:
                     continue
-                if _matches_triggers(user_text, skill.triggers):
+                should_inject = (not skill.triggers) or _matches_triggers(user_text, skill.triggers)
+                if should_inject:
                     injections.append(
                         {"source": "skill", "key": skill.name, "content": skill.body}
                     )
@@ -87,16 +96,17 @@ class ContextInjectionEngine:
                         return injections
 
         for entry in self._lorebook:
-            if not entry.enabled:
+            if not entry.enabled or entry.injection_mode != "auto":
                 continue
             if ("lorebook", entry.key) in already_injected:
                 continue
-            if _matches_triggers(
+            matched = entry.always_inject or _matches_triggers(
                 user_text,
                 entry.keywords,
                 case_sensitive=entry.case_sensitive,
                 is_regex=entry.is_regex,
-            ):
+            )
+            if matched:
                 injections.append(
                     {"source": "lorebook", "key": entry.key, "content": entry.content}
                 )

@@ -18,6 +18,7 @@ from ..events import (
     CONFIG_SNAPSHOT,
     CONTEXT_INJECTED,
     LLM_USAGE,
+    MODE_CHANGED,
     STEP_END,
     STEP_START,
     TOOL_APPROVAL,
@@ -35,7 +36,13 @@ from ..protocols import ToolContext, ToolOutput
 from ..session.compaction import compact_session
 from ..session.projection import _filter_rolled_back, derive_messages
 from .hooks import HookBus, make_default_hook_bus
-from .modes import GoalCircuitBreakerTripped, GoalContract, compute_goal_progress
+from .modes import (
+    GoalCircuitBreakerTripped,
+    GoalContract,
+    attach_mode_hooks,
+    compute_goal_progress,
+    render_mode_instructions,
+)
 
 _CHUNK_CHAR_THRESHOLD = 32
 _CHUNK_TIME_THRESHOLD_S = 0.15
@@ -180,6 +187,33 @@ async def _execute_tool_calls(
             ),
         )
         yield ("event", ev_res)
+
+        pending_switch = ctx.metadata.pop("pending_mode_switch", None)
+        if isinstance(pending_switch, dict):
+            new_mode = str(pending_switch.get("to_mode") or "")
+            if new_mode in ("plan", "goal") and new_mode != ctx.execution_mode:
+                ctx.execution_mode = new_mode
+                contract: GoalContract | None = None
+                if new_mode == "goal":
+                    raw_gc = pending_switch.get("goal_contract")
+                    contract = (
+                        GoalContract.from_dict(raw_gc)
+                        if isinstance(raw_gc, dict)
+                        else GoalContract(objective=str(pending_switch.get("reason") or ""))
+                    )
+                    ctx.metadata["goal_contract"] = contract
+                attach_mode_hooks(hooks, new_mode, goal_contract=contract)
+                ev_mode = await _append_yield(ctx, MODE_CHANGED, dict(pending_switch))
+                yield ("event", ev_mode)
+                # Append mode instructions at tail so the static system prefix remains cache-stable.
+                instructions = render_mode_instructions(new_mode, goal_contract=contract)
+                if instructions:
+                    ev_inj = await _append_yield(
+                        ctx,
+                        CONTEXT_INJECTED,
+                        {"source": "mode", "key": new_mode, "content": instructions},
+                    )
+                    yield ("event", ev_inj)
 
         if output.stops_turn:
             ev_step_end = await _append_step_end(ctx, step, stopped=True)

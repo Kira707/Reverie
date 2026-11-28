@@ -37,6 +37,7 @@ CONTEXT_INJECTED = "context/injected"
 COMPACTION_SUMMARY = "compaction/summary"
 
 # --- 6. Control & error ---
+MODE_CHANGED = "mode/changed"
 AGENT_INTERRUPT = "agent/interrupt"
 AGENT_ERROR = "agent/error"
 
@@ -61,6 +62,7 @@ ALL_EVENT_TYPES: frozenset[str] = frozenset(
         SUBAGENT_END,
         CONTEXT_INJECTED,
         COMPACTION_SUMMARY,
+        MODE_CHANGED,
         AGENT_INTERRUPT,
         AGENT_ERROR,
     }
@@ -78,6 +80,7 @@ CONVERSATION_EVENT_TYPES: frozenset[str] = frozenset(
         SUBAGENT_END,
         CONTEXT_INJECTED,
         COMPACTION_SUMMARY,
+        MODE_CHANGED,
         TURN_ROLLED_BACK,
         AGENT_INTERRUPT,
         AGENT_ERROR,

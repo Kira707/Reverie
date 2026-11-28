@@ -15,6 +15,8 @@ class LorebookEntry:
     is_regex: bool = False
     priority: int = 0
     enabled: bool = True
+    injection_mode: str = "auto"  # "auto" | "pull"
+    always_inject: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,14 +51,20 @@ class PromptPreset:
 
 
 def parse_lorebook_entries(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[LorebookEntry, ...]:
-    """Parse Reverie Lorebook JSON or Character Card V2 ``character_book.entries``."""
+    """Parse Reverie Lorebook JSON (single entry or collection) or Character Card V2 entries."""
     raw_entries: Any
     if isinstance(payload, list):
         raw_entries = payload
     elif isinstance(payload, dict):
-        raw_entries = payload.get("entries") or payload.get("items") or []
-        if isinstance(raw_entries, dict):
-            raw_entries = list(raw_entries.values())
+        if "entries" in payload or "items" in payload:
+            raw_entries = payload.get("entries") or payload.get("items") or []
+            if isinstance(raw_entries, dict):
+                raw_entries = list(raw_entries.values())
+        elif "content" in payload:
+            # Single-entry lorebook record for fine-grained per-item control.
+            raw_entries = [payload]
+        else:
+            raw_entries = []
     else:
         return ()
 
@@ -74,8 +82,15 @@ def parse_lorebook_entries(payload: dict[str, Any] | list[dict[str, Any]]) -> tu
         else:
             keywords = ()
         content = str(item.get("content") or "").strip()
-        if not keywords or not content:
+        always_inject = bool(item.get("always_inject", False))
+        injection_mode = str(item.get("injection_mode") or "auto").strip().lower()
+        if injection_mode not in ("auto", "pull"):
+            injection_mode = "auto"
+        if not content:
             continue
+        if not keywords and not always_inject and injection_mode == "auto":
+            # Auto entry without explicit keywords behaves as always-inject once per session.
+            always_inject = True
         entry_key = str(item.get("name") or item.get("comment") or item.get("id") or f"entry_{idx}")
         parsed.append(
             LorebookEntry(
@@ -86,6 +101,8 @@ def parse_lorebook_entries(payload: dict[str, Any] | list[dict[str, Any]]) -> tu
                 is_regex=bool(item.get("is_regex", False)),
                 priority=int(item.get("priority") or item.get("insertion_order") or 0),
                 enabled=True,
+                injection_mode=injection_mode,
+                always_inject=always_inject,
             )
         )
 

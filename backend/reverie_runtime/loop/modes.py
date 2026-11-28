@@ -239,15 +239,12 @@ class GoalModePolicy:
         return StopDecision(allow_stop=False, synthetic_user_prompt=prompt)
 
 
-def compose_mode_system_prompt(
-    base_prompt: str,
-    mode: str,
-    *,
-    goal_contract: GoalContract | None = None,
+def render_mode_instructions(
+    mode: str, *, goal_contract: GoalContract | None = None
 ) -> str:
-    """Append mode-specific static instructions once into the frozen system prompt."""
+    """Return mode-specific instruction block (used both for static prefix and tail injection)."""
     if mode == "plan":
-        return f"{base_prompt.rstrip()}\n\n{_load_prompt_file('plan_mode.md')}"
+        return _load_prompt_file("plan_mode.md")
     if mode == "goal":
         extra = _load_prompt_file("goal_mode.md")
         if goal_contract is not None:
@@ -264,6 +261,19 @@ def compose_mode_system_prompt(
                 f"max_cost_usd=${goal_contract.max_cost_usd:.2f}, "
                 f"max_consecutive_errors={goal_contract.max_consecutive_errors}"
             )
+        return extra
+    return ""
+
+
+def compose_mode_system_prompt(
+    base_prompt: str,
+    mode: str,
+    *,
+    goal_contract: GoalContract | None = None,
+) -> str:
+    """Append mode-specific static instructions once into the frozen system prompt."""
+    extra = render_mode_instructions(mode, goal_contract=goal_contract)
+    if extra:
         return f"{base_prompt.rstrip()}\n\n{extra}"
     return base_prompt
 

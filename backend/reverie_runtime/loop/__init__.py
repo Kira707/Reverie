@@ -21,6 +21,7 @@ from .modes import (
     compose_mode_system_prompt,
     compute_goal_progress,
     is_plan_approved,
+    render_mode_instructions,
 )
 from .runner import load_default_system_prompt, resume_turn, run_turn
 
@@ -42,6 +43,7 @@ __all__ = [
     "load_default_system_prompt",
     "make_default_hook_bus",
     "make_l3_artifact_offload_hook",
+    "render_mode_instructions",
     "resume_turn",
     "run_turn",
 ]

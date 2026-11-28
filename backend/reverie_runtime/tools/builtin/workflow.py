@@ -79,13 +79,18 @@ async def tool_complete_goal(args: dict[str, Any], ctx: ToolContext) -> ToolOutp
 
 async def tool_load_skill(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     name = str(args["name"]).strip()
-    skills_dir = Path(ctx.metadata.get("skills_dir") or DEFAULT_SKILLS_DIR)
-    scan = await asyncio.to_thread(scan_skills, skills_dir)
-    skill = next((s for s in scan.skills if s.name == name), None)
+    resolved_skills = ctx.metadata.get("resolved_skills")
+    if resolved_skills is not None:
+        skills_list = list(resolved_skills)
+    else:
+        skills_dir = Path(ctx.metadata.get("skills_dir") or DEFAULT_SKILLS_DIR)
+        skills_list = list((await asyncio.to_thread(scan_skills, skills_dir)).skills)
+
+    skill = next((s for s in skills_list if s.name == name), None)
     if skill is None:
-        avail = ", ".join(s.name for s in scan.skills) or "(none)"
+        avail = ", ".join(s.name for s in skills_list) or "(none)"
         return ToolOutput(
-            content=f"Skill '{name}' not found. Available skills: {avail}",
+            content=f"Skill '{name}' not found or disabled. Available skills: {avail}",
             is_error=True,
         )
 
@@ -96,9 +101,49 @@ async def tool_load_skill(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     return ToolOutput(content=f"{header}\n\n{skill.body}")
 
 
+async def tool_switch_mode(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    target_mode = str(args["target_mode"]).strip().lower()
+    reason = str(args["reason"]).strip()
+    if target_mode not in ("plan", "goal"):
+        raise ValueError("target_mode must be 'plan' or 'goal'")
+    if not reason:
+        raise ValueError("reason must be non-empty")
+
+    runtime_ctx = ctx.metadata.get("runtime_context")
+    current_mode = getattr(runtime_ctx, "execution_mode", "standard")
+    if current_mode == target_mode:
+        return ToolOutput(content=f"Session is already in '{target_mode}' mode.")
+
+    switch_payload: dict[str, Any] = {
+        "from_mode": current_mode,
+        "to_mode": target_mode,
+        "trigger": "agent",
+        "reason": reason,
+    }
+    if target_mode == "goal":
+        objective = str(args.get("objective") or reason).strip()
+        criteria = [
+            str(c).strip() for c in (args.get("acceptance_criteria") or []) if str(c).strip()
+        ]
+        switch_payload["goal_contract"] = {
+            "objective": objective,
+            "acceptance_criteria": criteria,
+        }
+
+    if runtime_ctx is not None:
+        runtime_ctx.metadata["pending_mode_switch"] = switch_payload
+    else:
+        ctx.metadata["pending_mode_switch"] = switch_payload
+
+    return ToolOutput(
+        content=f"Transitioned execution mode from '{current_mode}' to '{target_mode}'. Reason: {reason}"
+    )
+
+
 HANDLERS = {
     "todo_write": tool_todo_write,
     "submit_plan": tool_submit_plan,
     "complete_goal": tool_complete_goal,
     "load_skill": tool_load_skill,
+    "switch_mode": tool_switch_mode,
 }
