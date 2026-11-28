@@ -330,6 +330,7 @@ export interface ProjectOptions {
   contextWindow?: number;
   defaultModel?: string;
   initialGoalProgress?: GoalProgressSnapshot | null;
+  sessionStatus?: string;
 }
 
 export function projectSessionUiState(
@@ -907,6 +908,19 @@ export function projectSessionUiState(
 
       default:
         break;
+    }
+  }
+
+  // When loading historical conversation-only messages (which exclude low-level turn/end),
+  // reconcile trailing turn running state against authoritative backend session status.
+  if (options.sessionStatus === 'idle' && unresolvedApprovals.size === 0) {
+    turnActive = false;
+    stopCurrentStepStreaming();
+    if (currentTurn && currentTurn.isRunning) {
+      currentTurn.isRunning = false;
+      if (!currentTurn.stopReason) {
+        currentTurn.stopReason = 'stop';
+      }
     }
   }
 

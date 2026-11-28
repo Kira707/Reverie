@@ -338,4 +338,16 @@ describe('eventProjector (pure deterministic projection)', () => {
     expect(state.turns[0]?.modeChanges[0]?.trigger).toBe('agent');
     expect(state.turns[0]?.modeChanges[0]?.toMode).toBe('goal');
   });
+
+  it('settles conversation-only historical turns without turn/end when sessionStatus is idle', () => {
+    const events: SessionEvent[] = [
+      ev(1, 'user/message', { content: 'Hello' }),
+      ev(2, 'assistant/message', { content: 'Hi there!', tool_calls: [], finish_reason: 'stop' }),
+    ];
+
+    const settled = projectSessionUiState(events, { sessionStatus: 'idle' });
+    expect(settled.derivedStatus).toBe('idle');
+    expect(settled.turns[0]?.isRunning).toBe(false);
+    expect(settled.turns[0]?.steps[0]?.contentStreaming).toBe(false);
+  });
 });

@@ -72,6 +72,7 @@ export function WorkbenchPage() {
             ? activeSessionDetail.model_overrides_json.model
             : undefined),
         initialGoalProgress: activeSessionDetail?.goal_progress ?? null,
+        sessionStatus: isStreaming ? 'running' : activeSessionDetail?.status,
       }),
     [
       events,
@@ -79,6 +80,8 @@ export function WorkbenchPage() {
       activeSessionDetail?.model_id,
       activeSessionDetail?.model_overrides_json,
       activeSessionDetail?.goal_progress,
+      activeSessionDetail?.status,
+      isStreaming,
     ],
   );
 
