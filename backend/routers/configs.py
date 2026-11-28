@@ -1,10 +1,11 @@
-"""Account quota, BYOK keys, admin invites, runtime skills scan, and runtime_configs CRUD."""
+"""Account profile/settings/quota, two-level model providers, and unified extensions CRUD."""
 
 from __future__ import annotations
 
 import asyncio
 import uuid
 
+import httpx
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +17,8 @@ from backend.reverie_runtime.context_engine import DEFAULT_SKILLS_DIR, scan_skil
 from backend.routers.deps import (
     get_current_user,
     get_db,
+    get_extension_service,
+    get_http_client,
     get_quota_service,
     get_settings_dep,
     require_admin,
@@ -24,9 +27,35 @@ from backend.schemas.auth import (
     ApiKeyCreate,
     ApiKeyOut,
     ApiKeyUpdate,
+    DiscoverModelsRequest,
+    DiscoverModelsResponse,
     InviteCodeCreate,
     InviteCodeOut,
+    ProfileUpdate,
+    ProviderCreate,
+    ProviderOut,
+    ProvidersListResponse,
+    ProviderUpdate,
     QuotaOut,
+    UserOut,
+    UserPreferencesOut,
+    UserSettingsUpdate,
+)
+from backend.schemas.extensions import (
+    ExtensionsOverviewOut,
+    ExtensionTokenEstimateOut,
+    LorebookExtensionCreate,
+    LorebookExtensionOut,
+    LorebookExtensionUpdate,
+    McpExtensionCreate,
+    McpExtensionOut,
+    McpExtensionUpdate,
+    PresetExtensionCreate,
+    PresetExtensionOut,
+    PresetExtensionUpdate,
+    SkillExtensionCreate,
+    SkillExtensionOut,
+    SkillExtensionUpdate,
 )
 from backend.schemas.runtime_configs import (
     RuntimeConfigCreate,
@@ -37,9 +66,42 @@ from backend.schemas.runtime_configs import (
     SkillItemOut,
     SkillsScanResponse,
 )
+from backend.services.extension_service import ExtensionService
 from backend.services.quota_service import QuotaService
 
-router = APIRouter(tags=["account", "admin", "runtime"])
+router = APIRouter(tags=["account", "providers", "extensions", "admin"])
+
+
+# ------------------------------------------------------------------
+# Account Profile, General Settings & Quota
+# ------------------------------------------------------------------
+@router.patch("/api/account/profile", response_model=UserOut)
+async def update_profile(
+    payload: ProfileUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    quota_service: QuotaService = Depends(get_quota_service),
+) -> UserOut:
+    updated = await quota_service.update_profile(db, user, payload)
+    return UserOut.model_validate(updated)
+
+
+@router.get("/api/account/settings", response_model=UserPreferencesOut)
+async def get_settings(
+    user: User = Depends(get_current_user),
+    quota_service: QuotaService = Depends(get_quota_service),
+) -> UserPreferencesOut:
+    return quota_service.get_user_settings(user)
+
+
+@router.patch("/api/account/settings", response_model=UserPreferencesOut)
+async def update_settings(
+    payload: UserSettingsUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    quota_service: QuotaService = Depends(get_quota_service),
+) -> UserPreferencesOut:
+    return await quota_service.update_user_settings(db, user, payload)
 
 
 @router.get("/api/account/quota", response_model=QuotaOut)
@@ -56,6 +118,272 @@ async def get_quota(
         quota_usd_used=used,
         quota_usd_remaining=max(0.0, round(limit - used, 6)),
         updated_at=q.updated_at,
+    )
+
+
+# ------------------------------------------------------------------
+# Two-Level Model Providers (Built-in + Custom OpenAI / Anthropic)
+# ------------------------------------------------------------------
+@router.get("/api/providers", response_model=ProvidersListResponse)
+async def list_providers(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    quota_service: QuotaService = Depends(get_quota_service),
+) -> ProvidersListResponse:
+    items = await quota_service.list_providers(db, user.id)
+    return ProvidersListResponse(providers=items)
+
+
+@router.post("/api/providers", response_model=ProviderOut, status_code=201)
+async def create_provider(
+    payload: ProviderCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    quota_service: QuotaService = Depends(get_quota_service),
+) -> ProviderOut:
+    return await quota_service.create_provider(db, user.id, payload)
+
+
+@router.post("/api/providers/discover-models", response_model=DiscoverModelsResponse)
+async def discover_provider_models(
+    payload: DiscoverModelsRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    quota_service: QuotaService = Depends(get_quota_service),
+    http_client: httpx.AsyncClient = Depends(get_http_client),
+) -> DiscoverModelsResponse:
+    return await quota_service.discover_provider_models(
+        db, user.id, payload, http_client=http_client
+    )
+
+
+@router.patch("/api/providers/{provider_id}", response_model=ProviderOut)
+async def update_provider(
+    provider_id: uuid.UUID,
+    payload: ProviderUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    quota_service: QuotaService = Depends(get_quota_service),
+) -> ProviderOut:
+    return await quota_service.update_provider(db, user.id, provider_id, payload)
+
+
+@router.delete("/api/providers/{provider_id}", status_code=204)
+async def delete_provider(
+    provider_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    quota_service: QuotaService = Depends(get_quota_service),
+) -> Response:
+    await quota_service.delete_provider(db, user.id, provider_id)
+    return Response(status_code=204)
+
+
+# ------------------------------------------------------------------
+# Unified Extensions (Skills / MCP / Presets & Characters / Lorebooks)
+# ------------------------------------------------------------------
+@router.get("/api/extensions", response_model=ExtensionsOverviewOut)
+async def get_extensions_overview(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> ExtensionsOverviewOut:
+    return await ext_service.get_overview(db, user.id)
+
+
+@router.get("/api/extensions/token-estimate", response_model=ExtensionTokenEstimateOut)
+async def get_extension_token_estimate(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> ExtensionTokenEstimateOut:
+    return await ext_service.estimate_auto_injection_tokens(db, user.id)
+
+
+@router.get("/api/extensions/skills", response_model=list[SkillExtensionOut])
+async def list_extension_skills(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> list[SkillExtensionOut]:
+    return await ext_service.list_skills(db, user.id)
+
+
+@router.post("/api/extensions/skills", response_model=SkillExtensionOut, status_code=201)
+async def create_extension_skill(
+    payload: SkillExtensionCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> SkillExtensionOut:
+    return await ext_service.create_skill(db, user.id, payload)
+
+
+@router.patch("/api/extensions/skills/{skill_id}", response_model=SkillExtensionOut)
+async def update_extension_skill(
+    skill_id: str,
+    payload: SkillExtensionUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> SkillExtensionOut:
+    return await ext_service.update_skill(db, user.id, skill_id, payload)
+
+
+@router.delete("/api/extensions/skills/{skill_id}", status_code=204)
+async def delete_extension_skill(
+    skill_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> Response:
+    await ext_service.delete_skill(db, user.id, skill_id)
+    return Response(status_code=204)
+
+
+@router.get("/api/extensions/mcps", response_model=list[McpExtensionOut])
+async def list_extension_mcps(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> list[McpExtensionOut]:
+    return await ext_service.list_mcps(db, user.id)
+
+
+@router.post("/api/extensions/mcps", response_model=McpExtensionOut, status_code=201)
+async def create_extension_mcp(
+    payload: McpExtensionCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> McpExtensionOut:
+    return await ext_service.create_mcp(db, user.id, payload)
+
+
+@router.patch("/api/extensions/mcps/{mcp_id}", response_model=McpExtensionOut)
+async def update_extension_mcp(
+    mcp_id: uuid.UUID,
+    payload: McpExtensionUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> McpExtensionOut:
+    return await ext_service.update_mcp(db, user.id, mcp_id, payload)
+
+
+@router.delete("/api/extensions/mcps/{mcp_id}", status_code=204)
+async def delete_extension_mcp(
+    mcp_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> Response:
+    await ext_service.delete_mcp(db, user.id, mcp_id)
+    return Response(status_code=204)
+
+
+@router.get("/api/extensions/presets", response_model=list[PresetExtensionOut])
+async def list_extension_presets(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> list[PresetExtensionOut]:
+    return await ext_service.list_presets(db, user.id)
+
+
+@router.post("/api/extensions/presets", response_model=PresetExtensionOut, status_code=201)
+async def create_extension_preset(
+    payload: PresetExtensionCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> PresetExtensionOut:
+    return await ext_service.create_preset(db, user.id, payload)
+
+
+@router.patch("/api/extensions/presets/{preset_id}", response_model=PresetExtensionOut)
+async def update_extension_preset(
+    preset_id: uuid.UUID,
+    payload: PresetExtensionUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> PresetExtensionOut:
+    return await ext_service.update_preset(db, user.id, preset_id, payload)
+
+
+@router.delete("/api/extensions/presets/{preset_id}", status_code=204)
+async def delete_extension_preset(
+    preset_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> Response:
+    await ext_service.delete_preset(db, user.id, preset_id)
+    return Response(status_code=204)
+
+
+@router.get("/api/extensions/lorebooks", response_model=list[LorebookExtensionOut])
+async def list_extension_lorebooks(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> list[LorebookExtensionOut]:
+    return await ext_service.list_lorebooks(db, user.id)
+
+
+@router.post("/api/extensions/lorebooks", response_model=LorebookExtensionOut, status_code=201)
+async def create_extension_lorebook(
+    payload: LorebookExtensionCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> LorebookExtensionOut:
+    return await ext_service.create_lorebook(db, user.id, payload)
+
+
+@router.patch("/api/extensions/lorebooks/{lorebook_id}", response_model=LorebookExtensionOut)
+async def update_extension_lorebook(
+    lorebook_id: uuid.UUID,
+    payload: LorebookExtensionUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> LorebookExtensionOut:
+    return await ext_service.update_lorebook(db, user.id, lorebook_id, payload)
+
+
+@router.delete("/api/extensions/lorebooks/{lorebook_id}", status_code=204)
+async def delete_extension_lorebook(
+    lorebook_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> Response:
+    await ext_service.delete_lorebook(db, user.id, lorebook_id)
+    return Response(status_code=204)
+
+
+# ------------------------------------------------------------------
+# Admin Invites & Legacy Compatibility Routes
+# ------------------------------------------------------------------
+@router.post("/api/admin/invite-codes", response_model=InviteCodeOut, status_code=201)
+async def create_invite_code(
+    payload: InviteCodeCreate,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    quota_service: QuotaService = Depends(get_quota_service),
+) -> InviteCodeOut:
+    code, invite = await quota_service.create_invite_code(
+        db, created_by=admin.id, payload=payload
+    )
+    return InviteCodeOut(
+        code=code,
+        initial_quota_usd=float(invite.initial_quota_usd),
+        max_uses=invite.max_uses,
+        used_count=invite.used_count,
+        expires_at=invite.expires_at,
+        note=invite.note,
     )
 
 
@@ -98,26 +426,6 @@ async def delete_api_key(
 ) -> Response:
     await quota_service.delete_api_key(db, user.id, key_id)
     return Response(status_code=204)
-
-
-@router.post("/api/admin/invite-codes", response_model=InviteCodeOut, status_code=201)
-async def create_invite_code(
-    payload: InviteCodeCreate,
-    admin: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
-    quota_service: QuotaService = Depends(get_quota_service),
-) -> InviteCodeOut:
-    code, invite = await quota_service.create_invite_code(
-        db, created_by=admin.id, payload=payload
-    )
-    return InviteCodeOut(
-        code=code,
-        initial_quota_usd=float(invite.initial_quota_usd),
-        max_uses=invite.max_uses,
-        used_count=invite.used_count,
-        expires_at=invite.expires_at,
-        note=invite.note,
-    )
 
 
 @router.get("/api/runtime/skills", response_model=SkillsScanResponse)

@@ -6,6 +6,7 @@ import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 
+import httpx
 from fastapi import Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +15,7 @@ from backend.core.errors import AuthError, PermissionDeniedError
 from backend.core.redis import CoordinationBackend
 from backend.core.security import decode_access_token
 from backend.models import User
+from backend.services.extension_service import ExtensionService
 from backend.services.project_service import ProjectService
 from backend.services.quota_service import QuotaService
 from backend.services.rag_service import RAGService
@@ -52,6 +54,14 @@ def get_turn_manager(request: Request) -> TurnManager:
 
 def get_rag_service(request: Request) -> RAGService:
     return request.app.state.rag_service
+
+
+def get_extension_service(request: Request) -> ExtensionService:
+    return request.app.state.extension_service
+
+
+def get_http_client(request: Request) -> httpx.AsyncClient:
+    return request.app.state.http_client
 
 
 async def get_current_user(

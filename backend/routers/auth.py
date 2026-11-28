@@ -66,18 +66,20 @@ async def register(
     user = await quota_service.register_user(
         db,
         username=payload.username,
+        display_name=payload.display_name,
         email=payload.email,
         password=payload.password,
         invite_code=payload.invite_code,
     )
-    # Seed an out-of-the-box paper workspace so new users can explore autonomous retrieval immediately.
+    # Seed the user's default project folder so quick-start conversations work immediately.
     await project_service.create_project(
         db,
         user.id,
         ProjectCreate(
-            name="Reverie Paper Demo",
-            description="Pre-seeded research paper workspace ready for autonomous retrieval.",
+            name="默认文件夹",
+            description="Default workspace ready for autonomous retrieval and analysis.",
             seed_demo_paper=True,
+            is_default=True,
         ),
     )
     csrf_token = _issue_session_cookies(response, user, settings)

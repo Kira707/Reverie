@@ -20,9 +20,9 @@ from backend.core.security import verify_csrf_token
 from backend.routers import auth as auth_router
 from backend.routers import configs as configs_router
 from backend.routers import eval as eval_router
-from backend.routers import kb as kb_router
 from backend.routers import projects as projects_router
 from backend.routers import sessions as sessions_router
+from backend.services.extension_service import ExtensionService
 from backend.services.pg_event_store import PgEventStore
 from backend.services.project_service import ProjectService
 from backend.services.quota_service import QuotaService
@@ -56,6 +56,7 @@ def create_app(
         event_store = PgEventStore(db_mgr.session_factory)
         quota_service = QuotaService(cfg)
         project_service = ProjectService(cfg, parse_pool=parse_pool)
+        extension_service = ExtensionService(cfg)
         rag_service = RAGService(
             settings=cfg,
             session_factory=db_mgr.session_factory,
@@ -71,6 +72,7 @@ def create_app(
             coordinator=coord,
             quota_service=quota_service,
             project_service=project_service,
+            extension_service=extension_service,
             rag_service=rag_service,
             http_client=http_client,
             model_factory=model_factory,
@@ -79,9 +81,11 @@ def create_app(
         app.state.settings = cfg
         app.state.db = db_mgr
         app.state.coordinator = coord
+        app.state.http_client = http_client
         app.state.event_store = event_store
         app.state.quota_service = quota_service
         app.state.project_service = project_service
+        app.state.extension_service = extension_service
         app.state.rag_service = rag_service
         app.state.session_service = session_service
         app.state.turn_manager = turn_manager
@@ -106,6 +110,7 @@ def create_app(
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Session-Id", "X-Project-Id"],
     )
 
     @app.middleware("http")
@@ -151,9 +156,10 @@ def create_app(
     app.include_router(auth_router.router)
     app.include_router(configs_router.router)
     app.include_router(projects_router.router)
-    app.include_router(kb_router.router)
     app.include_router(sessions_router.router)
-    app.include_router(eval_router.router)
+    # Offline eval API is disabled by default in user-facing deployments.
+    if cfg.enable_eval_api:
+        app.include_router(eval_router.router)
     return app
 
 

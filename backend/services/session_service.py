@@ -173,6 +173,7 @@ class SessionService:
                 "project_id": str(sess.project_id),
                 "parent_id": str(sess.parent_id) if sess.parent_id else None,
                 "title": sess.title,
+                "session": session_out.model_dump(mode="json"),
             },
         )
         return session_out

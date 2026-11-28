@@ -1,4 +1,4 @@
-"""Agent session CRUD, SSE streaming turns, reconnect replay, Fork, Rollback, and Inspector endpoints."""
+"""Agent session CRUD, quick-start, pin/read/duplicate, SSE turns, status, and turn trace endpoints."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from backend.routers.deps import (
     get_coordinator,
     get_current_user,
     get_db,
+    get_project_service,
+    get_quota_service,
     get_session_service,
     get_turn_manager,
 )
@@ -21,14 +23,21 @@ from backend.schemas.sessions import (
     ApprovalRequest,
     CompactRequest,
     CompactResponse,
+    DuplicateSessionRequest,
     EventPageResponse,
-    RollbackResponse,
+    QuickStartRequest,
     SendMessageRequest,
     SessionCreate,
     SessionDetailOut,
     SessionOut,
+    SessionStatusOut,
+    SessionUpdate,
     StructuredPromptViewOut,
+    TurnSummaryOut,
+    TurnTraceOut,
 )
+from backend.services.project_service import ProjectService
+from backend.services.quota_service import QuotaService
 from backend.services.session_service import SessionService
 from backend.services.turn_manager import TurnManager
 
@@ -39,6 +48,17 @@ _SSE_HEADERS = {
     "Connection": "keep-alive",
     "X-Accel-Buffering": "no",
 }
+
+
+def _derive_quick_title(content: str) -> str:
+    clean = " ".join(content.strip().split())
+    for prefix in ("/plan ", "/goal ", "/standard "):
+        if clean.lower().startswith(prefix):
+            clean = clean[len(prefix) :].strip()
+            break
+    if not clean:
+        return "New Session"
+    return clean[:48] + ("..." if len(clean) > 48 else "")
 
 
 @router.get("", response_model=list[SessionOut])
@@ -57,9 +77,62 @@ async def create_session(
     payload: SessionCreate,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    project_service: ProjectService = Depends(get_project_service),
     session_service: SessionService = Depends(get_session_service),
 ) -> SessionOut:
-    return await session_service.create_session(db, user.id, payload)
+    return await session_service.create_session(
+        db, user.id, payload, project_service=project_service
+    )
+
+
+@router.post("/quick-start")
+async def quick_start_session(
+    payload: QuickStartRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    project_service: ProjectService = Depends(get_project_service),
+    session_service: SessionService = Depends(get_session_service),
+    turn_manager: TurnManager = Depends(get_turn_manager),
+) -> StreamingResponse:
+    """Create a session in the default project (or specified project) and stream its first turn."""
+    created = await session_service.create_session(
+        db,
+        user.id,
+        SessionCreate(
+            project_id=payload.project_id,
+            title=payload.title or _derive_quick_title(payload.content),
+            mode=payload.mode or "standard",
+            preset_id=payload.preset_id,
+            provider_id=payload.provider_id,
+            model_id=payload.model_id,
+            thinking_effort=payload.thinking_effort,
+            model_overrides_json=payload.model_overrides or {},
+        ),
+        project_service=project_service,
+    )
+    await turn_manager.start_turn(
+        user_id=user.id,
+        session_id=created.id,
+        content=payload.content,
+        attachments=payload.attachments,
+        mode=payload.mode,
+        provider_id=payload.provider_id,
+        model_id=payload.model_id,
+        thinking_effort=payload.thinking_effort,
+        model_overrides=payload.model_overrides,
+        api_key_id=payload.api_key_id,
+        goal_contract=payload.goal_contract,
+    )
+    headers = {
+        **_SSE_HEADERS,
+        "X-Session-Id": str(created.id),
+        "X-Project-Id": str(created.project_id),
+    }
+    return StreamingResponse(
+        turn_manager.stream_sse(created.id, after_seq=-1),
+        media_type="text/event-stream",
+        headers=headers,
+    )
 
 
 @router.get("/{session_id}", response_model=SessionDetailOut)
@@ -74,6 +147,27 @@ async def get_session(
     return await session_service.get_session_detail(
         db, user.id, session_id, turn_manager=turn_manager, coordinator=coordinator
     )
+
+
+@router.patch("/{session_id}", response_model=SessionOut)
+async def update_session(
+    session_id: uuid.UUID,
+    payload: SessionUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    session_service: SessionService = Depends(get_session_service),
+) -> SessionOut:
+    return await session_service.update_session(db, user.id, session_id, payload)
+
+
+@router.post("/{session_id}/read", response_model=SessionOut)
+async def mark_session_read(
+    session_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    session_service: SessionService = Depends(get_session_service),
+) -> SessionOut:
+    return await session_service.mark_read(db, user.id, session_id)
 
 
 @router.delete("/{session_id}", status_code=204)
@@ -101,6 +195,9 @@ async def send_message(
         content=payload.content,
         attachments=payload.attachments,
         mode=payload.mode,
+        provider_id=payload.provider_id,
+        model_id=payload.model_id,
+        thinking_effort=payload.thinking_effort,
         model_overrides=payload.model_overrides,
         api_key_id=payload.api_key_id,
         goal_contract=payload.goal_contract,
@@ -109,6 +206,28 @@ async def send_message(
         turn_manager.stream_sse(session_id, after_seq=cursor_seq),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,
+    )
+
+
+@router.get("/{session_id}/messages", response_model=EventPageResponse)
+async def list_session_messages(
+    session_id: uuid.UUID,
+    before: int | None = Query(default=None, ge=0),
+    after: int | None = Query(default=None, ge=-1),
+    limit: int = Query(default=50, ge=1, le=200),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    session_service: SessionService = Depends(get_session_service),
+) -> EventPageResponse:
+    """User-facing paginated conversation history (excludes low-level debug events)."""
+    return await session_service.get_events_page(
+        db,
+        user.id,
+        session_id,
+        before=before,
+        after=after,
+        limit=limit,
+        conversation_only=True,
     )
 
 
@@ -164,6 +283,18 @@ async def interrupt_session(
     return {"session_id": str(session_id), "interrupt_requested": True, "was_active": active}
 
 
+@router.post("/{session_id}/duplicate", response_model=SessionOut, status_code=201)
+async def duplicate_session(
+    session_id: uuid.UUID,
+    payload: DuplicateSessionRequest | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    session_service: SessionService = Depends(get_session_service),
+) -> SessionOut:
+    body = payload or DuplicateSessionRequest()
+    return await session_service.duplicate_session(db, user.id, session_id, title=body.title)
+
+
 @router.post("/{session_id}/fork", response_model=SessionOut, status_code=201)
 async def fork_session(
     session_id: uuid.UUID,
@@ -173,19 +304,6 @@ async def fork_session(
     session_service: SessionService = Depends(get_session_service),
 ) -> SessionOut:
     return await session_service.fork_session(db, user.id, session_id, at_seq=seq)
-
-
-@router.post("/{session_id}/rollback", response_model=RollbackResponse)
-async def rollback_session(
-    session_id: uuid.UUID,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    session_service: SessionService = Depends(get_session_service),
-    turn_manager: TurnManager = Depends(get_turn_manager),
-) -> RollbackResponse:
-    return await session_service.rollback_last_turn(
-        db, user.id, session_id, turn_manager=turn_manager
-    )
 
 
 @router.post("/{session_id}/compact", response_model=CompactResponse)
@@ -203,9 +321,52 @@ async def compact_session(
         user.id,
         session_id,
         keep_hint=body.keep_hint,
+        provider_id=body.provider_id,
+        model_id=body.model_id,
         api_key_id=body.api_key_id,
         turn_manager=turn_manager,
     )
+
+
+@router.get("/{session_id}/status", response_model=SessionStatusOut)
+async def get_session_status(
+    session_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    session_service: SessionService = Depends(get_session_service),
+    turn_manager: TurnManager = Depends(get_turn_manager),
+    coordinator: CoordinationBackend = Depends(get_coordinator),
+    quota_service: QuotaService = Depends(get_quota_service),
+) -> SessionStatusOut:
+    return await session_service.get_session_status(
+        db,
+        user.id,
+        session_id,
+        turn_manager=turn_manager,
+        coordinator=coordinator,
+        quota_service=quota_service,
+    )
+
+
+@router.get("/{session_id}/turns", response_model=list[TurnSummaryOut])
+async def list_session_turns_endpoint(
+    session_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    session_service: SessionService = Depends(get_session_service),
+) -> list[TurnSummaryOut]:
+    return await session_service.list_turns(db, user.id, session_id)
+
+
+@router.get("/{session_id}/turns/{turn_index}/trace", response_model=TurnTraceOut)
+async def get_session_turn_trace(
+    session_id: uuid.UUID,
+    turn_index: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    session_service: SessionService = Depends(get_session_service),
+) -> TurnTraceOut:
+    return await session_service.get_turn_trace(db, user.id, session_id, turn_index)
 
 
 @router.get("/{session_id}/events/page", response_model=EventPageResponse)
@@ -214,7 +375,7 @@ async def get_events_page(
     before: int | None = Query(default=None, ge=0),
     after: int | None = Query(default=None, ge=-1),
     limit: int = Query(default=50, ge=1, le=200),
-    conversation_only: bool = Query(default=False),
+    conversation_only: bool = Query(default=True),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     session_service: SessionService = Depends(get_session_service),
