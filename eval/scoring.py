@@ -16,6 +16,7 @@ from backend.reverie_runtime.events import (
     TOOL_RESULT,
     SessionEvent,
 )
+from backend.reverie_runtime.llm.types import LLMError
 from backend.reverie_runtime.protocols import ModelAdapter
 
 FailureCategory = Literal["none", "unretrieved_gold", "reasoning_error", "step_exhausted"]
@@ -77,7 +78,19 @@ async def judge_answer(
             ),
         },
     ]
-    res = await judge_model.complete(messages, max_tokens=256, overrides={"temperature": 0.0})
+    # Reasoning models may exhaust 256 tokens in internal thinking before emitting JSON; retry once with larger budget.
+    res = None
+    last_err: LLMError | None = None
+    for budget in (256, 1024):
+        try:
+            res = await judge_model.complete(
+                messages, max_tokens=budget, overrides={"temperature": 0.0}
+            )
+            break
+        except LLMError as exc:
+            last_err = exc
+    if res is None:
+        return em, f"Judge LLMError ({last_err}); fell back to EM ({em})"
     raw = res.content.strip()
     match = re.search(r"\{.*\}", raw, re.DOTALL)
     if match:
