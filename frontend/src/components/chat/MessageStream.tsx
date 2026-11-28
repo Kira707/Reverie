@@ -14,7 +14,11 @@ import {
 } from 'lucide-react';
 import { isNearBottom } from '@/core/streamBatcher';
 import type { FileEntry, ProjectOut } from '@/types/api';
+import type { GoalProgressSnapshot } from '@/types/events';
 import type { CompactionDividerItem, RenderTurn, StreamItem } from '@/types/ui';
+import { GoalBanner } from './GoalBanner';
+import { HitlApprovalCard } from './HitlApprovalCard';
+import { PlanCard } from './PlanCard';
 import { ReasoningBlock } from './ReasoningBlock';
 import { SafeMarkdown } from './SafeMarkdown';
 import { ToolCallCard } from './ToolCallCard';
@@ -32,7 +36,7 @@ function CompactionDivider({ item }: { item: CompactionDividerItem }) {
   const [expanded, setExpanded] = useState(false);
 
   return (
-    <div className="my-5">
+    <div className="my-5" data-testid="compaction-divider">
       <div className="flex items-center gap-3">
         <div
           className="h-px flex-1"
@@ -83,11 +87,21 @@ function CompactionDivider({ item }: { item: CompactionDividerItem }) {
 
 interface TurnViewProps {
   turn: RenderTurn;
+  primaryPendingApprovalId: string | null;
+  isStreaming: boolean;
   onForkAtSeq: (seq: number) => void;
   onSubmitApproval: (callId: string, approved: boolean, reason?: string) => void;
+  onPlanRequestModify: (callId: string, feedback: string) => void;
 }
 
-function TurnView({ turn, onForkAtSeq, onSubmitApproval }: TurnViewProps) {
+function TurnView({
+  turn,
+  primaryPendingApprovalId,
+  isStreaming,
+  onForkAtSeq,
+  onSubmitApproval,
+  onPlanRequestModify,
+}: TurnViewProps) {
   const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
 
   const handleCopy = async (text: string, seq: number) => {
@@ -136,8 +150,7 @@ function TurnView({ turn, onForkAtSeq, onSubmitApproval }: TurnViewProps) {
       <div className="space-y-2.5">
         {turn.steps.map((step) => {
           const hasText = step.content.trim().length > 0;
-          const canForkStep =
-            step.assistantMessageSeq !== null && !turn.isRunning;
+          const canForkStep = step.assistantMessageSeq !== null && !turn.isRunning;
 
           return (
             <div key={step.id} className="space-y-1.5">
@@ -150,13 +163,38 @@ function TurnView({ turn, onForkAtSeq, onSubmitApproval }: TurnViewProps) {
 
               {step.toolCalls.length > 0 && (
                 <div className="space-y-1">
-                  {step.toolCalls.map((tc) => (
-                    <ToolCallCard
-                      key={tc.id}
-                      item={tc}
-                      onSubmitApproval={onSubmitApproval}
-                    />
-                  ))}
+                  {step.toolCalls.map((tc) => {
+                    if (tc.name === 'submit_plan' && tc.planProposal) {
+                      return (
+                        <PlanCard
+                          key={tc.id}
+                          item={tc}
+                          submitting={isStreaming}
+                          onApprove={(id) => onSubmitApproval(id, true)}
+                          onRequestModify={onPlanRequestModify}
+                        />
+                      );
+                    }
+                    if (tc.status === 'awaiting_approval') {
+                      return (
+                        <HitlApprovalCard
+                          key={tc.id}
+                          item={tc}
+                          isPrimaryPending={primaryPendingApprovalId === tc.id}
+                          submitting={isStreaming}
+                          onApprove={(id) => onSubmitApproval(id, true)}
+                          onDeny={(id, reason) => onSubmitApproval(id, false, reason)}
+                        />
+                      );
+                    }
+                    return (
+                      <ToolCallCard
+                        key={tc.id}
+                        item={tc}
+                        onSubmitApproval={onSubmitApproval}
+                      />
+                    );
+                  })}
                 </div>
               )}
 
@@ -272,6 +310,9 @@ interface MessageStreamProps {
   project: ProjectOut | null;
   projectFiles: FileEntry[];
   streamItems: StreamItem[];
+  goalProgress: GoalProgressSnapshot | null;
+  showGoalBanner: boolean;
+  primaryPendingApprovalId: string | null;
   isStreaming: boolean;
   reconnectingAttempt: number;
   loadingSession: boolean;
@@ -282,12 +323,16 @@ interface MessageStreamProps {
   onQuickPrompt: (prompt: string) => void;
   onForkAtSeq: (seq: number) => void;
   onSubmitApproval: (callId: string, approved: boolean, reason?: string) => void;
+  onPlanRequestModify: (callId: string, feedback: string) => void;
 }
 
 export function MessageStream({
   project,
   projectFiles,
   streamItems,
+  goalProgress,
+  showGoalBanner,
+  primaryPendingApprovalId,
   isStreaming,
   reconnectingAttempt,
   loadingSession,
@@ -298,6 +343,7 @@ export function MessageStream({
   onQuickPrompt,
   onForkAtSeq,
   onSubmitApproval,
+  onPlanRequestModify,
 }: MessageStreamProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
@@ -322,7 +368,6 @@ export function MessageStream({
     setShowJumpButton(!nearBottom);
   }, []);
 
-  // Snap to bottom post-commit only when stickToBottom is engaged (zero per-chunk reflow).
   useEffect(() => {
     const el = viewportRef.current;
     if (!el || !stickToBottomRef.current) return;
@@ -341,6 +386,11 @@ export function MessageStream({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      {/* Sticky Goal Monitor Banner (§4.3 #6) */}
+      {showGoalBanner && goalProgress && (
+        <GoalBanner progress={goalProgress} isRunning={isStreaming} />
+      )}
+
       {/* Reconnecting Banner */}
       {reconnectingAttempt > 0 && (
         <div
@@ -370,7 +420,6 @@ export function MessageStream({
               <span>正在从事件日志重建会话视图…</span>
             </div>
           ) : visibleItems.length === 0 ? (
-            /* Empty Session Overview + Pre-seeded Paper Quick Tasks */
             <div className="py-10">
               <div className="optical-card rounded-[14px] p-6">
                 <div className="flex items-center gap-2.5">
@@ -390,7 +439,7 @@ export function MessageStream({
                     </h2>
                     <p className="text-[12px]" style={{ color: 'var(--fg-muted)' }}>
                       {project?.description ||
-                        '事件溯源白盒 Agent 工作区 · 支持只读自主检索、Prompt Prefix Cache 检查与无损分支回滚'}
+                        '事件溯源白盒 Agent 工作区 · 支持只读自主检索、Plan/Goal 自治、HITL 审批与产物预览'}
                     </p>
                   </div>
                 </div>
@@ -480,8 +529,11 @@ export function MessageStream({
                   <TurnView
                     key={item.turn.id}
                     turn={item.turn}
+                    primaryPendingApprovalId={primaryPendingApprovalId}
+                    isStreaming={isStreaming}
                     onForkAtSeq={onForkAtSeq}
                     onSubmitApproval={onSubmitApproval}
+                    onPlanRequestModify={onPlanRequestModify}
                   />
                 ),
               )}

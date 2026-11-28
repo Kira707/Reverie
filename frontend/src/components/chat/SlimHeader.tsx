@@ -9,6 +9,8 @@ import {
   PanelRight,
   Sun,
 } from 'lucide-react';
+import { ModelParamsPopover } from '@/components/settings/ModelParamsPopover';
+import { inferModelProfile, resolveModelParamWarnings } from '@/core/eventProjector';
 import { useAuthStore } from '@/stores/authStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useUiStore } from '@/stores/uiStore';
@@ -17,8 +19,11 @@ import type { ExecutionMode, SessionDetailOut } from '@/types/api';
 interface SlimHeaderProps {
   session: SessionDetailOut | null;
   activeModel: string;
+  parentSessionTitle?: string | null;
   onSelectParentSession: (parentId: string) => void;
 }
+
+const MODE_ORDER: readonly ExecutionMode[] = ['standard', 'plan', 'goal'];
 
 const MODE_META: Record<ExecutionMode, { label: string; colorVar: string }> = {
   standard: { label: 'Standard', colorVar: 'var(--accent-cobalt-solid)' },
@@ -26,7 +31,12 @@ const MODE_META: Record<ExecutionMode, { label: string; colorVar: string }> = {
   goal: { label: 'Goal', colorVar: 'var(--accent-amber-solid)' },
 };
 
-export function SlimHeader({ session, activeModel, onSelectParentSession }: SlimHeaderProps) {
+export function SlimHeader({
+  session,
+  activeModel,
+  parentSessionTitle,
+  onSelectParentSession,
+}: SlimHeaderProps) {
   const {
     theme,
     toggleTheme,
@@ -37,10 +47,9 @@ export function SlimHeader({ session, activeModel, onSelectParentSession }: Slim
     rightOpen,
     toggleRight,
     inspectorPulse,
-    setByokModalOpen,
   } = useUiStore();
   const { apiKeys } = useAuthStore();
-  const { selectedApiKeyId, setSelectedApiKeyId, isStreaming } = useSessionStore();
+  const { selectedApiKeyId, modelOverrides, reasoningEffort, isStreaming } = useSessionStore();
 
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const modelMenuRef = useRef<HTMLDivElement>(null);
@@ -60,6 +69,15 @@ export function SlimHeader({ session, activeModel, onSelectParentSession }: Slim
     apiKeys.find((k) => k.id === selectedApiKeyId) ?? apiKeys.find((k) => k.is_active) ?? null;
   const displayModel = activeModel || activeByok?.default_model || 'platform-default';
 
+  const profile = inferModelProfile(displayModel);
+  const paramWarnings = resolveModelParamWarnings(
+    displayModel,
+    modelOverrides,
+    profile.supportsReasoning ? reasoningEffort : undefined,
+  );
+
+  const activeModeIndex = Math.max(0, MODE_ORDER.indexOf(mode));
+
   return (
     <header
       className="relative z-20 flex h-[48px] shrink-0 items-center justify-between gap-3 px-3"
@@ -68,7 +86,7 @@ export function SlimHeader({ session, activeModel, onSelectParentSession }: Slim
         borderBottom: '1px solid var(--border-subtle)',
       }}
     >
-      {/* Left: Sidebar Toggle + Session Title / Breadcrumb */}
+      {/* Left: Sidebar Toggle + Session Title / Subagent Breadcrumb */}
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <button
           type="button"
@@ -85,7 +103,7 @@ export function SlimHeader({ session, activeModel, onSelectParentSession }: Slim
           <button
             type="button"
             onClick={() => onSelectParentSession(session.parent_id!)}
-            className="flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
+            className="flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
             style={{
               backgroundColor: 'var(--accent-iris-soft)',
               border: '1px solid var(--accent-iris-border)',
@@ -97,9 +115,21 @@ export function SlimHeader({ session, activeModel, onSelectParentSession }: Slim
           </button>
         )}
 
-        <h1 className="truncate text-[13.5px] font-semibold" style={{ color: 'var(--fg-primary)' }}>
-          {session?.title ?? '未选择会话'}
-        </h1>
+        <div className="flex min-w-0 items-center gap-1.5">
+          {session?.parent_id && parentSessionTitle && (
+            <>
+              <span className="max-w-[120px] truncate text-[12px]" style={{ color: 'var(--fg-muted)' }}>
+                {parentSessionTitle}
+              </span>
+              <span className="text-[12px]" style={{ color: 'var(--fg-placeholder)' }}>
+                /
+              </span>
+            </>
+          )}
+          <h1 className="truncate text-[13.5px] font-semibold" style={{ color: 'var(--fg-primary)' }}>
+            {session?.title ?? '未选择会话'}
+          </h1>
+        </div>
 
         {session?.forked_at_seq !== null && session?.forked_at_seq !== undefined && (
           <span
@@ -116,17 +146,30 @@ export function SlimHeader({ session, activeModel, onSelectParentSession }: Slim
         )}
       </div>
 
-      {/* Center: Compact Execution Mode Segmented Switcher */}
+      {/* Center: Execution Mode 3-State Segmented Switcher with Spring Thumb */}
       <div
-        className="hidden h-[30px] shrink-0 items-center rounded-[8px] p-0.5 md:flex"
+        className="relative hidden h-[30px] shrink-0 grid-cols-3 items-center rounded-[8px] p-[3px] md:grid"
         style={{
           backgroundColor: 'var(--bg-tonal-1)',
           border: '1px solid var(--border-subtle)',
+          width: '234px',
         }}
         role="group"
         aria-label="执行模式"
       >
-        {(['standard', 'plan', 'goal'] as const).map((m) => {
+        {/* Sliding Spring Thumb */}
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute left-[3px] top-[3px] h-[22px] w-[76px] rounded-[6px] transition-transform"
+          style={{
+            backgroundColor: 'var(--bg-tonal-4)',
+            boxShadow: 'var(--bevel-specular)',
+            transform: `translateX(${activeModeIndex * 76}px)`,
+            transitionDuration: 'var(--dur-normal)',
+            transitionTimingFunction: 'var(--ease-spring-snappy)',
+          }}
+        />
+        {MODE_ORDER.map((m) => {
           const active = mode === m;
           const meta = MODE_META[m];
           return (
@@ -135,13 +178,9 @@ export function SlimHeader({ session, activeModel, onSelectParentSession }: Slim
               type="button"
               disabled={isStreaming}
               onClick={() => setMode(m)}
-              className="flex h-[24px] items-center gap-1.5 rounded-[6px] px-2.5 text-[11.5px] font-medium transition-all disabled:opacity-60"
+              className="relative z-10 flex h-[22px] items-center justify-center gap-1.5 rounded-[6px] text-[11.5px] font-medium transition-colors disabled:opacity-60"
               style={{
-                backgroundColor: active ? 'var(--bg-tonal-4)' : 'transparent',
-                boxShadow: active ? 'var(--bevel-specular)' : 'none',
                 color: active ? 'var(--fg-primary)' : 'var(--fg-muted)',
-                transitionDuration: 'var(--dur-normal)',
-                transitionTimingFunction: 'var(--ease-spring-snappy)',
               }}
             >
               <span
@@ -157,9 +196,9 @@ export function SlimHeader({ session, activeModel, onSelectParentSession }: Slim
         })}
       </div>
 
-      {/* Right: Model Capsule + Theme Toggle + Inspector Toggle */}
+      {/* Right: Model & Params Capsule + Theme Toggle + Inspector Toggle */}
       <div className="flex shrink-0 items-center gap-1.5">
-        <div ref={modelMenuRef} className="relative">
+        <div ref={modelMenuRef} className="relative flex items-center gap-1">
           <button
             type="button"
             onClick={() => setModelMenuOpen((v) => !v)}
@@ -170,67 +209,31 @@ export function SlimHeader({ session, activeModel, onSelectParentSession }: Slim
               boxShadow: 'var(--bevel-specular)',
               color: 'var(--fg-secondary)',
             }}
-            title="选择当前会话使用的模型密钥"
+            title="模型路由与采样参数设置"
           >
             <Cpu size={12} className="shrink-0" style={{ color: 'var(--mode-accent)' }} />
             <span className="truncate font-mono">{displayModel}</span>
+            {modelOverrides.temperature !== undefined && (
+              <span className="tabular-nums hidden font-mono text-[10px] sm:inline" style={{ color: 'var(--fg-muted)' }}>
+                T={modelOverrides.temperature.toFixed(1)}
+              </span>
+            )}
             <ChevronDown size={11} className="shrink-0" style={{ color: 'var(--fg-muted)' }} />
           </button>
 
+          {paramWarnings.length > 0 && (
+            <span
+              title={paramWarnings.map((w) => w.detail).join('\n')}
+              className="h-2 w-2 shrink-0 rounded-full"
+              style={{ backgroundColor: 'var(--accent-amber-solid)' }}
+            />
+          )}
+
           {modelMenuOpen && (
-            <div className="optical-popover absolute right-0 top-[34px] z-40 w-[250px] rounded-[10px] p-1.5">
-              <div className="px-2 py-1 text-[11px]" style={{ color: 'var(--fg-muted)' }}>
-                模型与路由密钥
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedApiKeyId(null);
-                  setModelMenuOpen(false);
-                }}
-                className="flex w-full items-center justify-between rounded-[6px] px-2 py-1.5 text-left text-[12px] hover:bg-[var(--hover-wash)]"
-                style={{
-                  backgroundColor: selectedApiKeyId === null ? 'var(--bg-tonal-4)' : undefined,
-                  color: 'var(--fg-primary)',
-                }}
-              >
-                <span>自动解析（优先激活 BYOK）</span>
-              </button>
-              {apiKeys.map((k) => (
-                <button
-                  key={k.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedApiKeyId(k.id);
-                    setModelMenuOpen(false);
-                  }}
-                  className="mt-0.5 flex w-full flex-col rounded-[6px] px-2 py-1.5 text-left hover:bg-[var(--hover-wash)]"
-                  style={{
-                    backgroundColor: selectedApiKeyId === k.id ? 'var(--bg-tonal-4)' : undefined,
-                  }}
-                >
-                  <span className="truncate text-[12px] font-medium" style={{ color: 'var(--fg-primary)' }}>
-                    {k.label}
-                  </span>
-                  <span className="truncate font-mono text-[10.5px]" style={{ color: 'var(--fg-muted)' }}>
-                    {k.default_model} · {k.masked_key}
-                  </span>
-                </button>
-              ))}
-              <div className="mt-1 pt-1" style={{ borderTop: '1px solid var(--border-subtle)' }}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setModelMenuOpen(false);
-                    setByokModalOpen(true);
-                  }}
-                  className="w-full rounded-[6px] px-2 py-1.5 text-left text-[12px] font-medium hover:bg-[var(--hover-wash)]"
-                  style={{ color: 'var(--accent-cobalt-solid)' }}
-                >
-                  管理 BYOK 密钥…
-                </button>
-              </div>
-            </div>
+            <ModelParamsPopover
+              displayModel={displayModel}
+              onClose={() => setModelMenuOpen(false)}
+            />
           )}
         </div>
 

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Paperclip, RotateCcw, Square, X } from 'lucide-react';
+import { ArrowUp, Paperclip, RotateCcw, Square, Target, X } from 'lucide-react';
 import { inferModelProfile } from '@/core/eventProjector';
 import { useProjectStore } from '@/stores/projectStore';
 import { useSessionStore } from '@/stores/sessionStore';
@@ -40,13 +40,17 @@ export function Composer({
     removePendingAttachment,
     reasoningEffort,
     setReasoningEffort,
+    goalContract,
+    setGoalContract,
     isStreaming,
+    compacting,
     sendMessage,
     interruptActiveTurn,
     rollbackLastTurn,
+    compactSession,
   } = useSessionStore();
   const { uploadFile } = useProjectStore();
-  const { openInspectorTab, showToast } = useUiStore();
+  const { mode, composerFocusNonce, openInspectorTab, showToast } = useUiStore();
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -61,6 +65,13 @@ export function Composer({
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }, [composerDraft]);
+
+  // Focus textarea when requested by PlanCard "要求修改方案"
+  useEffect(() => {
+    if (composerFocusNonce > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [composerFocusNonce]);
 
   const handleSend = () => {
     if (!composerDraft.trim() || isStreaming) return;
@@ -94,18 +105,101 @@ export function Composer({
     }
   };
 
+  const criteriaString = goalContract.acceptance_criteria.join('; ');
+
   return (
     <div className="shrink-0 px-4 pb-4 pt-2">
-      <div
-        className="optical-card composer-focus-ring mx-auto w-full max-w-[780px] rounded-[14px] transition-shadow"
-      >
+      {/* Goal Mode Contract Bar above Composer (§4.2 #1) */}
+      {mode === 'goal' && (
+        <div
+          data-testid="goal-contract-bar"
+          className="mx-auto mb-2 flex w-full max-w-[780px] flex-wrap items-center gap-2 rounded-[10px] px-3 py-1.5 text-[11.5px]"
+          style={{
+            backgroundColor: 'var(--accent-amber-soft)',
+            border: '1px solid var(--accent-amber-border)',
+          }}
+        >
+          <span className="flex shrink-0 items-center gap-1 font-semibold" style={{ color: 'var(--accent-amber-solid)' }}>
+            <Target size={12} />
+            <span>目标契约</span>
+          </span>
+
+          <label className="flex items-center gap-1" style={{ color: 'var(--fg-secondary)' }}>
+            <span>步数上限</span>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={goalContract.max_steps}
+              onChange={(e) =>
+                setGoalContract({ max_steps: Math.max(1, Number.parseInt(e.target.value, 10) || 25) })
+              }
+              className="tabular-nums h-6 w-14 rounded-[5px] px-1.5 text-right font-mono text-[11.5px] outline-none"
+              style={{
+                backgroundColor: 'var(--bg-tonal-0)',
+                border: '1px solid var(--border-card)',
+                color: 'var(--fg-primary)',
+              }}
+            />
+          </label>
+
+          <label className="flex items-center gap-1" style={{ color: 'var(--fg-secondary)' }}>
+            <span>费用上限($)</span>
+            <input
+              type="number"
+              min={0.05}
+              max={50}
+              step={0.1}
+              value={goalContract.max_cost_usd}
+              onChange={(e) =>
+                setGoalContract({
+                  max_cost_usd: Math.max(0.05, Number.parseFloat(e.target.value) || 1.0),
+                })
+              }
+              className="tabular-nums h-6 w-16 rounded-[5px] px-1.5 text-right font-mono text-[11.5px] outline-none"
+              style={{
+                backgroundColor: 'var(--bg-tonal-0)',
+                border: '1px solid var(--border-card)',
+                color: 'var(--fg-primary)',
+              }}
+            />
+          </label>
+
+          <input
+            type="text"
+            value={criteriaString}
+            onChange={(e) =>
+              setGoalContract({
+                acceptance_criteria: e.target.value
+                  .split(/[;；]/)
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              })
+            }
+            placeholder="验收条件简述（分号分隔，可选）…"
+            className="h-6 min-w-[180px] flex-1 rounded-[5px] px-2 text-[11.5px] outline-none"
+            style={{
+              backgroundColor: 'var(--bg-tonal-0)',
+              border: '1px solid var(--border-card)',
+              color: 'var(--fg-primary)',
+            }}
+          />
+        </div>
+      )}
+
+      <div className="optical-card composer-focus-ring mx-auto w-full max-w-[780px] rounded-[14px] transition-shadow">
         {/* Top Flush Dual-Layer Horizontal Context Window Bar */}
         <ContextWindowBar
           waterline={waterline}
           fallbackEstimatedTokens={fallbackEstimatedTokens}
           fallbackCachedPrefixTokens={fallbackCachedPrefixTokens}
           fallbackContextWindow={fallbackContextWindow}
+          isStreaming={isStreaming}
+          compacting={compacting}
           onOpenPromptBlocks={() => openInspectorTab('prompt')}
+          onCompactSession={async (hint) => {
+            await compactSession(hint);
+          }}
         />
 
         {/* Pending Attachment Chips */}
@@ -148,7 +242,13 @@ export function Composer({
             value={composerDraft}
             onChange={(e) => setComposerDraft(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="输入指令、检索工作区论文或提问…（Enter 发送，Shift+Enter 换行）"
+            placeholder={
+              mode === 'plan'
+                ? 'Plan 模式：输入需求，Agent 将先只读调研并提交可执行方案待你批准…'
+                : mode === 'goal'
+                  ? 'Goal 自治模式：描述目标与交付产物，Agent 将在三道熔断保护下自主推进…'
+                  : '输入指令、检索工作区论文或提问…（Enter 发送，Shift+Enter 换行）'
+            }
             className="rev-scroll max-h-[200px] w-full resize-none bg-transparent text-[14px] leading-[1.6] outline-none placeholder:text-[var(--fg-placeholder)]"
             style={{ color: 'var(--fg-primary)' }}
           />

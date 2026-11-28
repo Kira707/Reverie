@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Layers } from 'lucide-react';
+import { ArrowRight, Layers, Loader2, Scissors } from 'lucide-react';
 import { formatCompactTokens, formatCostUsd } from '@/core/eventProjector';
 import type { ContextWaterline } from '@/types/ui';
 
@@ -8,22 +8,30 @@ interface ContextWindowBarProps {
   fallbackEstimatedTokens?: number;
   fallbackCachedPrefixTokens?: number;
   fallbackContextWindow?: number;
+  isStreaming?: boolean;
+  compacting?: boolean;
   onOpenPromptBlocks: () => void;
+  onCompactSession: (keepHint: string) => Promise<void>;
 }
 
 /**
  * Flush top-edge dual-layer horizontal context window bar embedded in the Composer.
  * Segment 1: Prefix Cache hit (deep cobalt); Segment 2: Active uncached delta (bright cobalt -> amber -> coral).
- * Includes fixed 80% passive compaction threshold tick and click-to-inspect detail popover.
+ * Includes fixed 80% passive compaction threshold tick, detail popover, and manual keep_hint /compact trigger.
  */
 export function ContextWindowBar({
   waterline,
   fallbackEstimatedTokens = 0,
   fallbackCachedPrefixTokens = 0,
   fallbackContextWindow = 128_000,
+  isStreaming = false,
+  compacting = false,
   onOpenPromptBlocks,
+  onCompactSession,
 }: ContextWindowBarProps) {
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const [showCompactForm, setShowCompactForm] = useState(false);
+  const [keepHint, setKeepHint] = useState('');
   const rootRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -63,6 +71,14 @@ export function ContextWindowBar({
 
   const prefixTilde = isEstimated ? '~' : '';
 
+  const handleRunCompact = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    await onCompactSession(keepHint);
+    setKeepHint('');
+    setShowCompactForm(false);
+    setPopoverOpen(false);
+  };
+
   return (
     <div
       ref={rootRef}
@@ -73,7 +89,7 @@ export function ContextWindowBar({
         type="button"
         onClick={() => setPopoverOpen((v) => !v)}
         className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-        title="点击查看上下文 Token 拆分与本会话累计计费"
+        title="点击查看上下文 Token 拆分、累计计费或手动压缩上下文"
       >
         <span
           className="shrink-0 font-mono text-[11px] font-medium"
@@ -88,7 +104,6 @@ export function ContextWindowBar({
           style={{ backgroundColor: 'var(--bg-tonal-0)' }}
         >
           <div className="flex h-full w-full overflow-hidden rounded-full">
-            {/* Layer 1: Prefix Cache Hit */}
             <div
               className="h-full transition-[width]"
               style={{
@@ -97,7 +112,6 @@ export function ContextWindowBar({
                 transitionDuration: 'var(--dur-normal)',
               }}
             />
-            {/* Layer 2: Active Uncached Delta */}
             <div
               className="h-full transition-[width,background-color]"
               style={{
@@ -139,11 +153,9 @@ export function ContextWindowBar({
         </span>
       </button>
 
-      {/* Upward Detail Popover (280px) */}
+      {/* Upward Detail & Manual Compaction Popover (290px) */}
       {popoverOpen && (
-        <div
-          className="optical-popover absolute bottom-[32px] right-3 z-40 w-[280px] rounded-[12px] p-3.5"
-        >
+        <div className="optical-popover absolute bottom-[32px] right-3 z-40 w-[296px] rounded-[12px] p-3.5">
           <div className="mb-2.5 flex items-center justify-between">
             <span className="text-[12px] font-semibold" style={{ color: 'var(--fg-primary)' }}>
               上下文水位与计费明细
@@ -191,7 +203,7 @@ export function ContextWindowBar({
           </div>
 
           <div
-            className="mt-3 pt-2.5"
+            className="mt-3 space-y-2 pt-2.5"
             style={{ borderTop: '1px solid var(--border-subtle)' }}
           >
             <button
@@ -213,6 +225,62 @@ export function ContextWindowBar({
               </span>
               <ArrowRight size={13} />
             </button>
+
+            {!showCompactForm ? (
+              <button
+                type="button"
+                disabled={isStreaming || compacting}
+                onClick={() => setShowCompactForm(true)}
+                className="flex w-full items-center justify-between rounded-[6px] px-2.5 py-1.5 text-[12px] font-medium transition-colors hover:bg-[var(--hover-wash)] disabled:opacity-45"
+                style={{
+                  backgroundColor: 'var(--bg-tonal-3)',
+                  border: '1px solid var(--border-card)',
+                  color: 'var(--fg-secondary)',
+                }}
+              >
+                <span className="flex items-center gap-1.5">
+                  <Scissors size={12} style={{ color: 'var(--accent-amber-solid)' }} />
+                  <span>手动压缩上下文</span>
+                </span>
+                <span className="font-mono text-[10.5px]" style={{ color: 'var(--fg-muted)' }}>
+                  /compact
+                </span>
+              </button>
+            ) : (
+              <form onSubmit={handleRunCompact} className="space-y-1.5">
+                <input
+                  type="text"
+                  value={keepHint}
+                  onChange={(e) => setKeepHint(e.target.value)}
+                  placeholder="保留提示（如：保留 SQL 结构与报错堆栈）"
+                  className="h-7 w-full rounded-[6px] px-2 text-[11.5px] outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-tonal-0)',
+                    border: '1px solid var(--border-card)',
+                    color: 'var(--fg-primary)',
+                  }}
+                />
+                <div className="flex justify-end gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowCompactForm(false)}
+                    className="h-6 rounded-[5px] px-2 text-[11px] hover:bg-[var(--hover-wash)]"
+                    style={{ color: 'var(--fg-muted)' }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isStreaming || compacting}
+                    className="flex h-6 items-center gap-1 rounded-[5px] px-2.5 text-[11px] font-medium text-black disabled:opacity-50"
+                    style={{ backgroundColor: 'var(--accent-amber-solid)' }}
+                  >
+                    {compacting && <Loader2 size={10} className="animate-rev-spin" />}
+                    <span>{compacting ? '压缩中…' : '确认压缩'}</span>
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

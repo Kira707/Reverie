@@ -4,6 +4,7 @@ import { Composer } from '@/components/chat/Composer';
 import { MessageStream } from '@/components/chat/MessageStream';
 import { SlimHeader } from '@/components/chat/SlimHeader';
 import { InspectorPanel } from '@/components/inspector/InspectorPanel';
+import { EdgeAuraOverlay } from '@/components/layout/EdgeAuraOverlay';
 import { ThreePaneShell } from '@/components/layout/ThreePaneShell';
 import { ApiKeysByokModal } from '@/components/settings/ApiKeysByokModal';
 import { NewProjectModal } from '@/components/settings/NewProjectModal';
@@ -14,6 +15,8 @@ import { projectSessionUiState } from '@/core/eventProjector';
 import { useAuthStore } from '@/stores/authStore';
 import { useProjectStore } from '@/stores/projectStore';
 import { useSessionStore } from '@/stores/sessionStore';
+import { useUiStore } from '@/stores/uiStore';
+import type { EdgeAuraState } from '@/types/ui';
 
 export function WorkbenchPage() {
   const navigate = useNavigate();
@@ -23,6 +26,13 @@ export function WorkbenchPage() {
   }>();
 
   const { logout } = useAuthStore();
+  const {
+    mode,
+    dismissedErrorAuraSeq,
+    goalCompletedAuraActive,
+    dismissErrorAura,
+    requestComposerFocus,
+  } = useUiStore();
   const {
     projects,
     activeProjectId,
@@ -47,6 +57,7 @@ export function WorkbenchPage() {
     isStreaming,
     reconnectingAttempt,
     streamError,
+    goalContract,
     setSearchQuery,
     fetchSessions,
     selectSession,
@@ -71,9 +82,41 @@ export function WorkbenchPage() {
           typeof activeSessionDetail?.model_overrides_json?.model === 'string'
             ? activeSessionDetail.model_overrides_json.model
             : undefined,
+        initialGoalProgress: activeSessionDetail?.goal_progress ?? null,
       }),
-    [events, promptView?.context_window, activeSessionDetail?.model_overrides_json],
+    [
+      events,
+      promptView?.context_window,
+      activeSessionDetail?.model_overrides_json,
+      activeSessionDetail?.goal_progress,
+    ],
   );
+
+  // Compute 3-state static Edge Aura (0fps idle)
+  const edgeAuraState: EdgeAuraState = useMemo(() => {
+    if (projected.derivedStatus === 'awaiting_approval') {
+      return 'awaiting_approval';
+    }
+    if (goalCompletedAuraActive) {
+      return 'goal_completed';
+    }
+    if (projected.derivedStatus === 'error' && dismissedErrorAuraSeq !== projected.latestSeq) {
+      return 'error';
+    }
+    return 'none';
+  }, [
+    projected.derivedStatus,
+    projected.latestSeq,
+    dismissedErrorAuraSeq,
+    goalCompletedAuraActive,
+  ]);
+
+  // Dismiss error aura upon next user click or keystroke
+  const handleCenterInteract = () => {
+    if (edgeAuraState === 'error') {
+      dismissErrorAura(projected.latestSeq);
+    }
+  };
 
   // Load projects on mount or route project change
   useEffect(() => {
@@ -107,7 +150,7 @@ export function WorkbenchPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProjectId]);
 
-  // Keep URL aligned if activeSessionId changes via Fork/Delete
+  // Keep URL aligned if activeSessionId changes via Fork/Delete/Subagent jump
   useEffect(() => {
     if (activeProjectId && activeSessionId && routeSessionId !== activeSessionId) {
       navigate(`/workbench/${activeProjectId}/${activeSessionId}`, { replace: true });
@@ -132,7 +175,7 @@ export function WorkbenchPage() {
     const created = await createSession({
       project_id: activeProjectId,
       title: 'New Session',
-      mode: 'standard',
+      mode,
     });
     navigate(`/workbench/${activeProjectId}/${created.id}`);
   };
@@ -153,8 +196,31 @@ export function WorkbenchPage() {
     navigate('/login', { replace: true });
   };
 
+  const handlePlanRequestModify = (callId: string, feedback: string) => {
+    void submitApproval(callId, false, feedback);
+    requestComposerFocus();
+  };
+
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
   const projectFiles = activeProjectId ? (filesByProject[activeProjectId] ?? []) : [];
+  const parentSessionTitle = activeSessionDetail?.parent_id
+    ? (sessions.find((s) => s.id === activeSessionDetail.parent_id)?.title ?? null)
+    : null;
+
+  const effectiveGoalProgress =
+    projected.goalProgress ??
+    (mode === 'goal' && projected.turns.length > 0
+      ? {
+          steps_used: projected.stepCount,
+          max_steps: goalContract.max_steps,
+          cost_usd: projected.waterline.cumulativeCostUsd,
+          max_cost_usd: goalContract.max_cost_usd,
+          consecutive_errors: 0,
+          max_consecutive_errors: goalContract.max_consecutive_errors,
+          completed: projected.goalCompleted,
+          tripped_breaker: null,
+        }
+      : null);
 
   return (
     <>
@@ -176,10 +242,17 @@ export function WorkbenchPage() {
           </>
         }
         centerPane={
-          <div className="flex h-full flex-col overflow-hidden">
+          <div
+            className="relative flex h-full flex-col overflow-hidden"
+            onMouseDown={handleCenterInteract}
+            onKeyDown={handleCenterInteract}
+          >
+            <EdgeAuraOverlay state={edgeAuraState} />
+
             <SlimHeader
               session={activeSessionDetail}
               activeModel={projected.activeModel}
+              parentSessionTitle={parentSessionTitle}
               onSelectParentSession={handleSelectSession}
             />
 
@@ -187,6 +260,9 @@ export function WorkbenchPage() {
               project={activeProject}
               projectFiles={projectFiles}
               streamItems={projected.streamItems}
+              goalProgress={effectiveGoalProgress}
+              showGoalBanner={mode === 'goal' || Boolean(projected.goalProgress)}
+              primaryPendingApprovalId={projected.pendingApprovalCallId}
               isStreaming={isStreaming}
               reconnectingAttempt={reconnectingAttempt}
               loadingSession={loadingSession}
@@ -199,6 +275,7 @@ export function WorkbenchPage() {
               onSubmitApproval={(callId, approved, reason) =>
                 void submitApproval(callId, approved, reason)
               }
+              onPlanRequestModify={handlePlanRequestModify}
             />
 
             <Composer
