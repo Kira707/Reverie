@@ -26,6 +26,7 @@ export function MobileBottomSheet({ open, onClose, children }: MobileBottomSheet
     : `${baseVh}vh`;
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button')) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     startYRef.current = e.clientY;
     setDragDeltaY(0);
@@ -94,7 +95,7 @@ export function MobileBottomSheet({ open, onClose, children }: MobileBottomSheet
             style={{ backgroundColor: 'var(--border-strong)' }}
           />
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1" onPointerDown={(e) => e.stopPropagation()}>
             <button
               type="button"
               data-testid="sheet-snap-toggle"

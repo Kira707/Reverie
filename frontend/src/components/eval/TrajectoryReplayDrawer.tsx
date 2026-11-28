@@ -39,6 +39,18 @@ export function TrajectoryReplayDrawer({ run, task, onClose }: TrajectoryReplayD
 
   useEffect(() => {
     if (!task) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [task, onClose]);
+
+  useEffect(() => {
+    if (!task) return;
     setTrajectory(null);
     setError(null);
     if (!run.has_trajectories) {
