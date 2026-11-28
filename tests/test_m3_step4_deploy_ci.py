@@ -1,0 +1,60 @@
+"""M3 Step 4 verification: 2C4G Docker/Nginx security hardening & GitHub Actions CI checks."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_docker_compose_2c4g_security_invariants() -> None:
+    compose_raw = (REPO_ROOT / "deploy" / "docker-compose.yml").read_text(encoding="utf-8")
+    compose = yaml.safe_load(compose_raw)
+    services = compose["services"]
+    assert {"nginx", "backend", "sandbox-worker", "postgres", "redis"} <= set(services.keys())
+
+    # Hard invariant: no service may mount host Docker socket.
+    for svc_name, svc_cfg in services.items():
+        for vol in svc_cfg.get("volumes") or []:
+            assert "docker.sock" not in str(vol), f"Forbidden docker.sock mount in {svc_name}"
+
+    sbx = services["sandbox-worker"]
+    assert sbx["network_mode"] == "none"
+    assert sbx["read_only"] is True
+    assert "ALL" in sbx["cap_drop"]
+    assert sbx["mem_limit"] == "512m"
+    assert int(sbx["pids_limit"]) == 64
+
+    pg = services["postgres"]
+    assert "pgvector" in pg["image"]
+    assert "shared_buffers=256MB" in " ".join(pg["command"])
+
+    redis = services["redis"]
+    redis_cmd = " ".join(redis["command"])
+    assert "128mb" in redis_cmd and "allkeys-lru" in redis_cmd
+
+
+def test_dockerfile_nginx_and_ci_contracts() -> None:
+    dockerfile = (REPO_ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+    assert "USER reverie" in dockerfile
+    assert "ripgrep" in dockerfile
+
+    nginx_conf = (REPO_ROOT / "deploy" / "nginx.conf").read_text(encoding="utf-8")
+    assert "proxy_buffering off;" in nginx_conf
+    assert "ssl_certificate" in nginx_conf
+
+    ci_raw = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    ci = yaml.safe_load(ci_raw)
+    assert "backend" in ci["jobs"] and "frontend" in ci["jobs"]
+    assert "python tools/runtime_check.py" in ci_raw
+    assert "python tools/security_check.py" in ci_raw
+    assert "pytest -v" in ci_raw
+    assert "npm run typecheck" in ci_raw
+    assert "npm run test" in ci_raw
+    assert "npm run build" in ci_raw
+
+    env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "REVERIE_SANDBOX_MODE=worker" in env_example
+    assert "deepseek-v4.1-flash" in env_example
