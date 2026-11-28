@@ -1,0 +1,10 @@
+{
+  "dataset": "Reverie Synthetic Academic Benchmark (Non-BrowseComp Fixture)",
+  "seed": 2026,
+  "canary_protected": false,
+  "num_tasks": 4,
+  "num_docs": 12,
+  "corpus_sha256": "4bac773bd20466785cfcd371fa257e5d261ff702fe288340e2438388e571f863",
+  "tasks_sha256": "19fb959cdde8c57b3fe192fba4ccf828e78486ae0b76b025557cafd0711b88a7",
+  "created_at_ms": 1795846297259
+}

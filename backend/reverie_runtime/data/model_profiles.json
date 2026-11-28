@@ -12,6 +12,18 @@
   },
   "profiles": [
     {
+      "pattern": "deepseek-v4.1-flash",
+      "context_window": 128000,
+      "max_output_tokens": 16384,
+      "supports_tools": true,
+      "supports_reasoning": true,
+      "token_limit_key": "max_tokens",
+      "unsupported_params": [],
+      "input_per_1m_usd": 0.138889,
+      "cached_input_per_1m_usd": 0.002778,
+      "output_per_1m_usd": 0.555556
+    },
+    {
       "pattern": "deepseek-chat",
       "context_window": 128000,
       "max_output_tokens": 8192,

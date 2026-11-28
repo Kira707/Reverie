@@ -1,0 +1,112 @@
+{
+  "documents": {
+    ".parsed/doc_bg01.md": {
+      "source_path": ".parsed/doc_bg01.md",
+      "parsed_path": ".parsed/doc_bg01.md",
+      "doc_id": "bg01",
+      "source_bytes": 204,
+      "markdown_chars": 204,
+      "parsed_at_ms": 1795846297254,
+      "status": "completed"
+    },
+    ".parsed/doc_bg02.md": {
+      "source_path": ".parsed/doc_bg02.md",
+      "parsed_path": ".parsed/doc_bg02.md",
+      "doc_id": "bg02",
+      "source_bytes": 201,
+      "markdown_chars": 201,
+      "parsed_at_ms": 1795846297254,
+      "status": "completed"
+    },
+    ".parsed/doc_bg03.md": {
+      "source_path": ".parsed/doc_bg03.md",
+      "parsed_path": ".parsed/doc_bg03.md",
+      "doc_id": "bg03",
+      "source_bytes": 208,
+      "markdown_chars": 208,
+      "parsed_at_ms": 1795846297255,
+      "status": "completed"
+    },
+    ".parsed/doc_bg04.md": {
+      "source_path": ".parsed/doc_bg04.md",
+      "parsed_path": ".parsed/doc_bg04.md",
+      "doc_id": "bg04",
+      "source_bytes": 358,
+      "markdown_chars": 358,
+      "parsed_at_ms": 1795846297255,
+      "status": "completed"
+    },
+    ".parsed/doc_neg01.md": {
+      "source_path": ".parsed/doc_neg01.md",
+      "parsed_path": ".parsed/doc_neg01.md",
+      "doc_id": "neg01",
+      "source_bytes": 286,
+      "markdown_chars": 286,
+      "parsed_at_ms": 1795846297256,
+      "status": "completed"
+    },
+    ".parsed/doc_neg02.md": {
+      "source_path": ".parsed/doc_neg02.md",
+      "parsed_path": ".parsed/doc_neg02.md",
+      "doc_id": "neg02",
+      "source_bytes": 280,
+      "markdown_chars": 280,
+      "parsed_at_ms": 1795846297256,
+      "status": "completed"
+    },
+    ".parsed/doc_neg03.md": {
+      "source_path": ".parsed/doc_neg03.md",
+      "parsed_path": ".parsed/doc_neg03.md",
+      "doc_id": "neg03",
+      "source_bytes": 289,
+      "markdown_chars": 289,
+      "parsed_at_ms": 1795846297256,
+      "status": "completed"
+    },
+    ".parsed/doc_neg04.md": {
+      "source_path": ".parsed/doc_neg04.md",
+      "parsed_path": ".parsed/doc_neg04.md",
+      "doc_id": "neg04",
+      "source_bytes": 279,
+      "markdown_chars": 279,
+      "parsed_at_ms": 1795846297257,
+      "status": "completed"
+    },
+    ".parsed/doc_sys01.md": {
+      "source_path": ".parsed/doc_sys01.md",
+      "parsed_path": ".parsed/doc_sys01.md",
+      "doc_id": "sys01",
+      "source_bytes": 475,
+      "markdown_chars": 475,
+      "parsed_at_ms": 1795846297257,
+      "status": "completed"
+    },
+    ".parsed/doc_sys02.md": {
+      "source_path": ".parsed/doc_sys02.md",
+      "parsed_path": ".parsed/doc_sys02.md",
+      "doc_id": "sys02",
+      "source_bytes": 457,
+      "markdown_chars": 457,
+      "parsed_at_ms": 1795846297257,
+      "status": "completed"
+    },
+    ".parsed/doc_sys03.md": {
+      "source_path": ".parsed/doc_sys03.md",
+      "parsed_path": ".parsed/doc_sys03.md",
+      "doc_id": "sys03",
+      "source_bytes": 461,
+      "markdown_chars": 461,
+      "parsed_at_ms": 1795846297258,
+      "status": "completed"
+    },
+    ".parsed/doc_sys04.md": {
+      "source_path": ".parsed/doc_sys04.md",
+      "parsed_path": ".parsed/doc_sys04.md",
+      "doc_id": "sys04",
+      "source_bytes": 424,
+      "markdown_chars": 424,
+      "parsed_at_ms": 1795846297258,
+      "status": "completed"
+    }
+  }
+}

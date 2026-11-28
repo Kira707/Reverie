@@ -61,6 +61,10 @@
 - 后续联调或集成测试需要调用真实 LLM 接口时，可使用以下兼容端点：
   - OpenAI 协议兼容地址：`https://ark.cn-beijing.volces.com/api/coding/v3`
   - Anthropic 协议兼容地址：`https://ark.cn-beijing.volces.com/api/coding`
+- **离线评测默认模型与统一定价基准**：
+  - 评测模型统一采用 **`deepseek-v4.1-flash`**（经上述 OpenAI 兼容端点调用）；
+  - 官方 API 闲时定价（CNY / 1M tokens）：输入（缓存命中）`0.02 元`、输入（缓存未命中）`1.00 元`、输出 `4.00 元`（USD 折算按固定参考汇率 `1 USD = 7.2 CNY`，评测报表同时输出精确 `cost_cny` 与 `cost_usd`）。
+- **BrowseComp-Plus Canary 防泄漏红线**：遵循官方 `BENCHMARK DATA SHOULD NEVER APPEAR AS PLAIN TEXT ONLINE` 要求，解密后的 BrowseComp-Plus 明文语料及含真实题面的评测轨迹一律存放于被 `.gitignore` 忽略的 `var/eval/` 下，严禁提交进 Git；仓库仅保留脱敏统计汇总报告与非 BrowseComp 的自编合成学术评测夹具。
 
 ---
 
