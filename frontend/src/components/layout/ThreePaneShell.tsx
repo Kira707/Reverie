@@ -36,9 +36,10 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
     leftOpen,
     rightWidth,
     rightOpen,
+    rightFullscreen,
     setLeftWidth,
     resetLeftWidth,
-    toggleLeft,
+    setLeftOpen,
     setRightWidth,
     resetRightWidth,
     setRightOpen,
@@ -46,11 +47,10 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
     clearToast,
   } = useUiStore();
 
-  // Auto-collapse side panes when entering < 768px mobile layout so chat stays full-screen
   useEffect(() => {
     if (isMobile) {
       if (useUiStore.getState().leftOpen) {
-        useUiStore.getState().toggleLeft();
+        useUiStore.getState().setLeftOpen(false);
       }
       if (useUiStore.getState().rightOpen) {
         useUiStore.getState().setRightOpen(false);
@@ -62,28 +62,31 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
     <div
       data-layout-mode={isMobile ? 'mobile' : 'desktop'}
       className="relative flex h-full w-full overflow-hidden"
-      style={{ backgroundColor: 'var(--bg-tonal-2)', color: 'var(--fg-primary)' }}
+      style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--fg-primary)' }}
     >
-      {/* Desktop Left Rail vs Mobile Overlay Drawer */}
+      {/* Desktop Left Sidebar vs Mobile Overlay Drawer */}
       {!isMobile ? (
         <>
           <aside
+            data-testid="left-sidebar-pane"
             className="h-full shrink-0 overflow-hidden transition-[width,opacity]"
             style={{
-              width: leftOpen ? `${leftWidth}px` : '0px',
-              opacity: leftOpen ? 1 : 0,
-              backgroundColor: 'var(--bg-tonal-1)',
+              width: leftOpen && !rightFullscreen ? `${leftWidth}px` : '0px',
+              opacity: leftOpen && !rightFullscreen ? 1 : 0,
+              backgroundColor: 'var(--bg-rail)',
+              borderRight:
+                leftOpen && !rightFullscreen ? '1px solid var(--border-subtle)' : 'none',
               transitionDuration: 'var(--dur-panel)',
               transitionTimingFunction: 'var(--ease-spring-panel)',
             }}
-            aria-hidden={!leftOpen}
+            aria-hidden={!leftOpen || rightFullscreen}
           >
             <div className="flex h-full flex-col" style={{ width: `${leftWidth}px` }}>
               {leftPane}
             </div>
           </aside>
 
-          {leftOpen && (
+          {leftOpen && !rightFullscreen && (
             <ResizableSash
               side="left"
               currentWidth={leftWidth}
@@ -96,14 +99,13 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
         leftOpen && (
           <div
             data-testid="mobile-left-drawer"
-            className="fixed inset-0 z-40 flex bg-black/55"
-            onClick={toggleLeft}
+            className="fixed inset-0 z-40 flex bg-black/40 backdrop-blur-[2px]"
+            onClick={() => setLeftOpen(false)}
           >
             <aside
-              className="flex h-full w-[280px] max-w-[84vw] flex-col overflow-hidden"
+              className="flex h-full w-[276px] max-w-[84vw] flex-col overflow-hidden"
               style={{
-                backgroundColor: 'var(--bg-tonal-1)',
-                borderRight: '1px solid var(--border-strong)',
+                backgroundColor: 'var(--bg-rail)',
                 boxShadow: 'var(--shadow-popover)',
               }}
               onClick={(e) => e.stopPropagation()}
@@ -114,18 +116,20 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
         )
       )}
 
-      {/* Center Stage: Conversation & Autonomous Execution Canvas */}
-      <main
-        className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden"
-        style={{ backgroundColor: 'var(--bg-tonal-2)' }}
-      >
-        {centerPane}
-      </main>
+      {/* Center Stage (hidden smoothly when Right Sidebar enters fullscreen) */}
+      {(!rightFullscreen || isMobile) && (
+        <main
+          className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden"
+          style={{ backgroundColor: 'var(--bg-canvas)' }}
+        >
+          {centerPane}
+        </main>
+      )}
 
-      {/* Desktop Right Inspector vs Mobile Bottom Sheet (55vh / 90vh) */}
+      {/* Desktop Right Dynamic Sidebar vs Mobile Bottom Sheet */}
       {!isMobile ? (
         <>
-          {rightOpen && (
+          {rightOpen && !rightFullscreen && (
             <ResizableSash
               side="right"
               currentWidth={rightWidth}
@@ -135,17 +139,29 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
           )}
 
           <aside
-            className="h-full shrink-0 overflow-hidden transition-[width,opacity]"
+            data-testid="right-sidebar-pane"
+            className={`h-full overflow-hidden transition-[width,opacity] ${
+              rightFullscreen && rightOpen ? 'min-w-0 flex-1' : 'shrink-0'
+            }`}
             style={{
-              width: rightOpen ? `${rightWidth}px` : '0px',
+              width: rightOpen
+                ? rightFullscreen
+                  ? undefined
+                  : `${rightWidth}px`
+                : '0px',
               opacity: rightOpen ? 1 : 0,
-              backgroundColor: 'var(--bg-tonal-1)',
+              backgroundColor: 'var(--bg-surface)',
+              borderLeft:
+                rightOpen && !rightFullscreen ? '1px solid var(--border-subtle)' : 'none',
               transitionDuration: 'var(--dur-panel)',
               transitionTimingFunction: 'var(--ease-spring-panel)',
             }}
             aria-hidden={!rightOpen}
           >
-            <div className="flex h-full flex-col" style={{ width: `${rightWidth}px` }}>
+            <div
+              className="flex h-full w-full flex-col"
+              style={rightFullscreen ? undefined : { width: `${rightWidth}px` }}
+            >
               {rightPane}
             </div>
           </aside>
@@ -156,19 +172,11 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
         </MobileBottomSheet>
       )}
 
-      {/* Lightweight Toast Overlay */}
+      {/* Soft Floating Toast */}
       {toast && (
         <div
           role="status"
-          className="optical-popover fixed bottom-5 right-5 z-50 flex max-w-sm items-center gap-2.5 rounded-[10px] px-3.5 py-2.5 text-[12.5px]"
-          style={{
-            borderColor:
-              toast.tone === 'error'
-                ? 'var(--accent-coral-border)'
-                : toast.tone === 'success'
-                  ? 'var(--accent-emerald-border)'
-                  : 'var(--border-strong)',
-          }}
+          className="optical-popover fixed bottom-5 right-5 z-50 flex max-w-sm items-center gap-2.5 rounded-[12px] px-3.5 py-2.5 text-[13px]"
         >
           <span
             className="h-2 w-2 shrink-0 rounded-full"
@@ -187,7 +195,7 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
           <button
             type="button"
             onClick={clearToast}
-            className="ml-1 rounded p-0.5 transition-colors hover:bg-[var(--hover-wash)]"
+            className="ml-1 rounded-md p-0.5 transition-colors hover:bg-[var(--hover-wash)]"
             style={{ color: 'var(--fg-muted)' }}
             aria-label="关闭通知"
           >

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Composer } from '@/components/chat/Composer';
 import { MessageStream } from '@/components/chat/MessageStream';
@@ -8,15 +8,13 @@ import { EdgeAuraOverlay } from '@/components/layout/EdgeAuraOverlay';
 import { ThreePaneShell } from '@/components/layout/ThreePaneShell';
 import { ApiKeysByokModal } from '@/components/settings/ApiKeysByokModal';
 import { NewProjectModal } from '@/components/settings/NewProjectModal';
-import { KbModal } from '@/components/sidebar/KbModal';
-import { ProjectSwitcher } from '@/components/sidebar/ProjectSwitcher';
-import { QuotaFooter } from '@/components/sidebar/QuotaFooter';
-import { SessionLineageTree } from '@/components/sidebar/SessionLineageTree';
+import { GlobalSearchModal } from '@/components/sidebar/GlobalSearchModal';
+import { LeftSidebar } from '@/components/sidebar/LeftSidebar';
 import { projectSessionUiState } from '@/core/eventProjector';
-import { useAuthStore } from '@/stores/authStore';
 import { useProjectStore } from '@/stores/projectStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useUiStore } from '@/stores/uiStore';
+import type { SessionOut } from '@/types/api';
 import type { EdgeAuraState } from '@/types/ui';
 
 export function WorkbenchPage() {
@@ -26,7 +24,6 @@ export function WorkbenchPage() {
     sessionId?: string;
   }>();
 
-  const { logout } = useAuthStore();
   const {
     mode,
     previewAnchor,
@@ -34,27 +31,25 @@ export function WorkbenchPage() {
     goalCompletedAuraActive,
     dismissErrorAura,
     requestComposerFocus,
-    openFilePreview,
+    openFileTab,
   } = useUiStore();
+
   const {
-    projects,
+    projectTree,
     activeProjectId,
     filesByProject,
     kbCitationsCache,
-    fetchProjects,
+    fetchProjectTree,
     fetchFiles,
     selectProject,
-    reset: resetProjects,
   } = useProjectStore();
+
   const {
-    sessions,
     activeSessionId,
     activeSessionDetail,
     events,
     eventsHasMore,
     eventsTotalCount,
-    searchQuery,
-    loadingSessions,
     loadingSession,
     loadingOlderEvents,
     promptView,
@@ -63,20 +58,15 @@ export function WorkbenchPage() {
     reconnectingAttempt,
     streamError,
     goalContract,
-    setSearchQuery,
-    fetchSessions,
+    enterWelcomeMode,
     selectSession,
     createSession,
-    deleteSession,
     sendMessage,
     submitApproval,
     forkAtSeq,
     loadOlderEvents,
     refreshPromptView,
-    reset: resetSessions,
   } = useSessionStore();
-
-  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Single-source-of-truth deterministic projection from SessionEvent[]
   const projected = useMemo(
@@ -84,14 +74,16 @@ export function WorkbenchPage() {
       projectSessionUiState(events, {
         contextWindow: promptView?.context_window,
         defaultModel:
-          typeof activeSessionDetail?.model_overrides_json?.model === 'string'
+          activeSessionDetail?.model_id ||
+          (typeof activeSessionDetail?.model_overrides_json?.model === 'string'
             ? activeSessionDetail.model_overrides_json.model
-            : undefined,
+            : undefined),
         initialGoalProgress: activeSessionDetail?.goal_progress ?? null,
       }),
     [
       events,
       promptView?.context_window,
+      activeSessionDetail?.model_id,
       activeSessionDetail?.model_overrides_json,
       activeSessionDetail?.goal_progress,
     ],
@@ -116,100 +108,90 @@ export function WorkbenchPage() {
     goalCompletedAuraActive,
   ]);
 
-  // Dismiss error aura upon next user click or keystroke
   const handleCenterInteract = () => {
     if (edgeAuraState === 'error') {
       dismissErrorAura(projected.latestSeq);
     }
   };
 
-  // Load projects on mount or route project change
+  // Load multi-project tree on mount
   useEffect(() => {
-    void fetchProjects(routeProjectId ?? null);
-  }, [fetchProjects, routeProjectId]);
-
-  // Sync sessions when activeProjectId changes
-  useEffect(() => {
-    if (!activeProjectId) return;
     void (async () => {
-      const list = await fetchSessions(activeProjectId);
-      if (routeSessionId && list.some((s) => s.id === routeSessionId)) {
-        if (activeSessionId !== routeSessionId) {
+      const tree = await fetchProjectTree(routeProjectId ?? null);
+      if (routeSessionId) {
+        if (useSessionStore.getState().activeSessionId !== routeSessionId) {
           await selectSession(routeSessionId);
         }
-      } else if (list.length > 0) {
-        const first = list[0]!;
-        if (!activeSessionId || !list.some((s) => s.id === activeSessionId)) {
-          await selectSession(first.id);
-          navigate(`/workbench/${activeProjectId}/${first.id}`, { replace: true });
+      } else if (!routeSessionId && tree.length > 0) {
+        // Stay on Welcome View cleanly unless a session route is explicitly open
+        if (useSessionStore.getState().activeSessionId !== null) {
+          enterWelcomeMode();
         }
-      } else {
-        const created = await createSession({
-          project_id: activeProjectId,
-          title: 'New Session',
-          mode: 'standard',
-        });
-        navigate(`/workbench/${activeProjectId}/${created.id}`, { replace: true });
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeProjectId]);
+  }, [routeProjectId, routeSessionId]);
 
-  // Keep URL aligned if activeSessionId changes via Fork/Delete/Subagent jump
+  // Keep URL synced when quick-start / fork / duplicate resolves a sessionId
   useEffect(() => {
-    if (activeProjectId && activeSessionId && routeSessionId !== activeSessionId) {
-      navigate(`/workbench/${activeProjectId}/${activeSessionId}`, { replace: true });
+    if (activeSessionId && routeSessionId !== activeSessionId) {
+      const targetProj =
+        activeSessionDetail?.project_id ?? activeProjectId ?? projectTree[0]?.id;
+      if (targetProj) {
+        navigate(`/workbench/${targetProj}/${activeSessionId}`, { replace: true });
+      }
     }
-  }, [activeProjectId, activeSessionId, routeSessionId, navigate]);
+  }, [activeSessionId, activeSessionDetail?.project_id, activeProjectId, projectTree, routeSessionId, navigate]);
 
-  const handleSelectProject = (nextProjectId: string) => {
-    selectProject(nextProjectId);
-    void selectSession(null);
-    navigate(`/workbench/${nextProjectId}`);
+  const handleNewSessionWelcome = () => {
+    enterWelcomeMode();
+    navigate('/workbench');
   };
 
-  const handleSelectSession = (nextSessionId: string) => {
-    void selectSession(nextSessionId);
+  const handleSelectSessionObj = (session: SessionOut) => {
+    selectProject(session.project_id);
+    void selectSession(session.id);
+    navigate(`/workbench/${session.project_id}/${session.id}`);
+  };
+
+  const handleSelectSessionById = (sessionId: string) => {
+    const found = projectTree
+      .flatMap((p) => p.sessions)
+      .find((s) => s.id === sessionId);
+    if (found) {
+      handleSelectSessionObj(found);
+      return;
+    }
+    void selectSession(sessionId);
     if (activeProjectId) {
-      navigate(`/workbench/${activeProjectId}/${nextSessionId}`);
+      navigate(`/workbench/${activeProjectId}/${sessionId}`);
     }
   };
 
-  const handleCreateSession = async () => {
-    if (!activeProjectId) return;
+  const handleCreateSessionInProject = async (projectId: string) => {
+    selectProject(projectId);
     const created = await createSession({
-      project_id: activeProjectId,
-      title: 'New Session',
-      mode,
+      project_id: projectId,
+      title: '新会话',
+      mode: 'standard',
     });
-    navigate(`/workbench/${activeProjectId}/${created.id}`);
+    navigate(`/workbench/${projectId}/${created.id}`);
   };
 
-  const handleSearchChange = (q: string) => {
-    setSearchQuery(q);
-    if (searchTimerRef.current !== null) clearTimeout(searchTimerRef.current);
-    if (!activeProjectId) return;
-    searchTimerRef.current = setTimeout(() => {
-      void fetchSessions(activeProjectId, q);
-    }, 220);
-  };
-
-  const handleLogout = async () => {
-    resetSessions();
-    resetProjects();
-    await logout();
-    navigate('/login', { replace: true });
+  const handleSelectProject = (projectId: string) => {
+    selectProject(projectId);
   };
 
   const handleCreateSessionWithPreset = async (presetId: string, presetName: string) => {
-    if (!activeProjectId) return;
+    const targetProjectId = activeProjectId ?? projectTree[0]?.id;
+    if (!targetProjectId) return;
     const created = await createSession({
-      project_id: activeProjectId,
-      title: `${presetName} Session`,
+      project_id: targetProjectId,
+      title: `${presetName}`,
       mode,
       preset_id: presetId,
     });
-    navigate(`/workbench/${activeProjectId}/${created.id}`);
+    navigate(`/workbench/${targetProjectId}/${created.id}`);
   };
 
   const handlePlanRequestModify = (callId: string, feedback: string) => {
@@ -217,10 +199,19 @@ export function WorkbenchPage() {
     requestComposerFocus();
   };
 
-  const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
-  const projectFiles = activeProjectId ? (filesByProject[activeProjectId] ?? []) : [];
+  const activeProject =
+    projectTree.find((p) => p.id === (activeSessionDetail?.project_id ?? activeProjectId)) ??
+    projectTree.find((p) => p.is_default) ??
+    projectTree[0] ??
+    null;
+
+  const projectFiles = activeProject ? (filesByProject[activeProject.id] ?? []) : [];
+  const allSessions = useMemo(
+    () => projectTree.flatMap((p) => p.sessions),
+    [projectTree],
+  );
   const parentSessionTitle = activeSessionDetail?.parent_id
-    ? (sessions.find((s) => s.id === activeSessionDetail.parent_id)?.title ?? null)
+    ? (allSessions.find((s) => s.id === activeSessionDetail.parent_id)?.title ?? null)
     : null;
 
   const mergedCitations = useMemo(
@@ -247,20 +238,11 @@ export function WorkbenchPage() {
     <>
       <ThreePaneShell
         leftPane={
-          <>
-            <ProjectSwitcher onSelectProject={handleSelectProject} />
-            <SessionLineageTree
-              sessions={sessions}
-              activeSessionId={activeSessionId}
-              searchQuery={searchQuery}
-              loading={loadingSessions}
-              onSearchChange={handleSearchChange}
-              onCreateSession={() => void handleCreateSession()}
-              onSelectSession={handleSelectSession}
-              onDeleteSession={(sid) => void deleteSession(sid)}
-            />
-            <QuotaFooter onLogout={() => void handleLogout()} />
-          </>
+          <LeftSidebar
+            onNewSessionWelcome={handleNewSessionWelcome}
+            onSelectSession={handleSelectSessionObj}
+            onCreateSessionInProject={(pid) => void handleCreateSessionInProject(pid)}
+          />
         }
         centerPane={
           <div
@@ -275,7 +257,7 @@ export function WorkbenchPage() {
               activeModel={projected.activeModel}
               waterlinePct={Math.round(projected.waterline.usageRatio * 100)}
               parentSessionTitle={parentSessionTitle}
-              onSelectParentSession={handleSelectSession}
+              onSelectParentSession={handleSelectSessionById}
             />
 
             <MessageStream
@@ -299,14 +281,14 @@ export function WorkbenchPage() {
                 void submitApproval(callId, approved, reason)
               }
               onPlanRequestModify={handlePlanRequestModify}
-              onOpenSubagentSession={handleSelectSession}
-              onOpenFilePreview={openFilePreview}
+              onOpenSubagentSession={handleSelectSessionById}
+              onOpenFilePreview={openFileTab}
             />
 
             <Composer
-              projectId={activeProjectId}
+              projectId={activeProject?.id ?? null}
               waterline={projected.waterline}
-              canRollback={projected.canRollback}
+              canRollback={false}
               activeModel={projected.activeModel}
               fallbackEstimatedTokens={promptView?.total_estimated_tokens ?? 0}
               fallbackCachedPrefixTokens={promptView?.cached_prefix_tokens ?? 0}
@@ -316,7 +298,7 @@ export function WorkbenchPage() {
         }
         rightPane={
           <InspectorPanel
-            projectId={activeProjectId}
+            projectId={activeProject?.id ?? null}
             promptView={promptView}
             loadingPromptView={loadingPromptView}
             cumulativeCostUsd={projected.waterline.cumulativeCostUsd}
@@ -328,7 +310,7 @@ export function WorkbenchPage() {
             previewAnchor={previewAnchor}
             onRefreshPromptView={() => void refreshPromptView()}
             onRefreshFiles={() => {
-              if (activeProjectId) void fetchFiles(activeProjectId);
+              if (activeProject) void fetchFiles(activeProject.id);
             }}
             onLoadOlderEvents={() => void loadOlderEvents()}
             onForkAtSeq={(seq) => void forkAtSeq(seq)}
@@ -338,9 +320,12 @@ export function WorkbenchPage() {
           />
         }
       />
+      <GlobalSearchModal
+        onSelectSession={handleSelectSessionObj}
+        onSelectProject={handleSelectProject}
+      />
       <ApiKeysByokModal />
       <NewProjectModal />
-      <KbModal />
     </>
   );
 }
