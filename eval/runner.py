@@ -58,8 +58,8 @@ Your task is to answer the user's factual question accurately using ONLY documen
 
 Rules:
 1. Never guess from memory; verify every fact directly against files in `.parsed/`.
-2. Use the available search and file reading tools efficiently.
-3. Once verified, end with a concise, direct final answer stating the exact requested entity, number, or fact and citing the supporting `.parsed/doc_*.md` filename(s)."""
+2. Use the available search and file reading tools efficiently (target 2-6 focused tool calls; avoid redundant searches).
+3. As soon as you have verified the answer or are nearing the step budget, stop calling tools and immediately emit a concise, direct final answer stating the exact requested entity, number, or fact and citing the supporting `.parsed/doc_*.md` filename(s)."""
 
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]")
@@ -469,26 +469,28 @@ async def run_eval_ablation(
             return
 
         async with sem:
-            g1_sum, g1_evs, g1_stamp = await _run_single_arm(
-                arm="g1",
-                task=task,
-                workspace_root=workspace_root,
-                model=model,
-                judge_model=judge_model,
-                retriever=None,
-                corpus_sha256=manifest["corpus_sha256"],
-                max_steps=max_steps,
-            )
-            g2_sum, g2_evs, g2_stamp = await _run_single_arm(
-                arm="g2",
-                task=task,
-                workspace_root=workspace_root,
-                model=model,
-                judge_model=judge_model,
-                retriever=retriever,
-                corpus_sha256=manifest["corpus_sha256"],
-                max_steps=max_steps,
-            )
+            async def _run_with_retry(arm_name: str, ret: InMemoryHybridRetriever | None):
+                last_exc: Exception | None = None
+                for attempt in range(2):
+                    try:
+                        return await _run_single_arm(
+                            arm=arm_name,
+                            task=task,
+                            workspace_root=workspace_root,
+                            model=model,
+                            judge_model=judge_model,
+                            retriever=ret,
+                            corpus_sha256=manifest["corpus_sha256"],
+                            max_steps=max_steps,
+                        )
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt == 0:
+                            await asyncio.sleep(2.0)
+                raise last_exc  # type: ignore[misc]
+
+            g1_sum, g1_evs, g1_stamp = await _run_with_retry("g1", None)
+            g2_sum, g2_evs, g2_stamp = await _run_with_retry("g2", retriever)
 
         task_summary = {
             "task_id": tid,
@@ -515,6 +517,12 @@ async def run_eval_ablation(
                 ensure_ascii=False,
             ),
             encoding="utf-8",
+        )
+        print(
+            f"[eval] {len(completed_tasks)}/{len(tasks)} {tid} | "
+            f"g1={'OK' if g1_sum['correct'] else g1_sum['failure_category']} ({g1_sum['steps']}s) | "
+            f"g2={'OK' if g2_sum['correct'] else g2_sum['failure_category']} ({g2_sum['steps']}s)",
+            flush=True,
         )
 
     await asyncio.gather(*(_process_one(t) for t in tasks))
@@ -587,8 +595,11 @@ async def run_eval_ablation(
     )
     if redacted_summary_out is not None:
         redacted_summary_out.parent.mkdir(parents=True, exist_ok=True)
+        redacted_payload = redact_summary_for_git(summary)
+        if redacted_summary_out.name == "summary.json":
+            redacted_payload["run_id"] = redacted_summary_out.parent.name
         redacted_summary_out.write_text(
-            json.dumps(redact_summary_for_git(summary), ensure_ascii=False, indent=2),
+            json.dumps(redacted_payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     return summary
