@@ -46,12 +46,15 @@ class Settings(BaseSettings):
     rate_limit_per_min: int = 20
     turn_lock_ttl_seconds: int = 360
 
+    default_llm_protocol: Literal["openai", "anthropic"] = "openai"
     default_llm_base_url: str = ""
     default_llm_api_key: str = ""
     default_llm_model: str = "deepseek-chat"
+    default_llm_models: list[str] = Field(default_factory=list)
 
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
     admin_bootstrap_invite: str = ""
+    enable_eval_api: bool = False
 
     # Sandbox configuration: 'auto' resolves to 'worker' in prod and 'local' in dev/test.
     sandbox_mode: Literal["auto", "worker", "local"] = "auto"
@@ -76,6 +79,17 @@ class Settings(BaseSettings):
     eval_runs_dirs: list[Path] = Field(
         default_factory=lambda: [Path("var/eval/runs"), Path("eval/fixtures/runs")]
     )
+
+    @property
+    def platform_models(self) -> list[str]:
+        seen: set[str] = set()
+        models: list[str] = []
+        for raw in (self.default_llm_model, *self.default_llm_models):
+            m = str(raw or "").strip()
+            if m and m not in seen:
+                seen.add(m)
+                models.append(m)
+        return models
 
     @property
     def effective_sandbox_mode(self) -> Literal["worker", "local"]:

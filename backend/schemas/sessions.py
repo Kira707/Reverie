@@ -1,4 +1,4 @@
-"""Session lineage, event pagination, SSE requests, and structured prompt view schemas."""
+"""Session management, streaming turn requests, telemetry status, and turn trace schemas."""
 
 from __future__ import annotations
 
@@ -8,14 +8,36 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.schemas.auth import QuotaOut, ThinkingEffort
+
+SessionTaskState = Literal["running", "unread", "idle"]
+
 
 class SessionCreate(BaseModel):
-    project_id: uuid.UUID
+    project_id: uuid.UUID | None = None
     title: str = Field(default="New Session", min_length=1, max_length=255)
     mode: Literal["standard", "plan", "goal"] = "standard"
     preset_id: uuid.UUID | None = None
     agent_role: str | None = Field(default=None, max_length=64)
+    provider_id: str | None = Field(default=None, max_length=128)
+    model_id: str | None = Field(default=None, max_length=128)
+    thinking_effort: ThinkingEffort | None = None
     model_overrides_json: dict[str, Any] = Field(default_factory=dict)
+
+
+class SessionUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+    is_pinned: bool | None = None
+    has_unread: bool | None = None
+    mode: Literal["standard", "plan", "goal"] | None = None
+    preset_id: uuid.UUID | None = None
+    provider_id: str | None = Field(default=None, max_length=128)
+    model_id: str | None = Field(default=None, max_length=128)
+    thinking_effort: ThinkingEffort | None = None
+
+
+class DuplicateSessionRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=255)
 
 
 class SessionUsageSummary(BaseModel):
@@ -23,13 +45,14 @@ class SessionUsageSummary(BaseModel):
     completion_tokens: int = 0
     cached_tokens: int = 0
     total_tokens: int = 0
+    cache_hit_rate: float = 0.0
     cost_usd: float = 0.0
     step_count: int = 0
     child_session_count: int = 0
 
 
 class SessionOut(BaseModel):
-    """Session list & lineage item; preserves full parent/fork tree plus lightweight metrics."""
+    """Session list item with pin ordering, tri-state indicator, and explicit model selection."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -42,13 +65,37 @@ class SessionOut(BaseModel):
     title: str
     mode: str
     status: str
+    task_state: SessionTaskState = "idle"
+    is_pinned: bool = False
+    has_unread: bool = False
     preset_id: uuid.UUID | None = None
     agent_role: str | None = None
+    provider_id: str | None = None
+    model_id: str | None = None
+    thinking_effort: ThinkingEffort | None = None
     step_count: int = 0
     total_tokens: int = 0
     model_overrides_json: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
+
+
+class ProjectWithSessionsOut(BaseModel):
+    id: uuid.UUID
+    owner_id: uuid.UUID
+    name: str
+    description: str
+    is_default: bool = False
+    rag_enabled: bool = False
+    default_mode: str = "standard"
+    settings_json: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+    updated_at: datetime
+    sessions: list[SessionOut] = Field(default_factory=list)
+
+
+class ProjectTreeResponse(BaseModel):
+    projects: list[ProjectWithSessionsOut] = Field(default_factory=list)
 
 
 class GoalProgressOut(BaseModel):
@@ -72,13 +119,25 @@ class SendMessageRequest(BaseModel):
     content: str = Field(min_length=1, max_length=100_000)
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     mode: Literal["standard", "plan", "goal"] | None = None
+    provider_id: str | None = Field(default=None, max_length=128)
+    model_id: str | None = Field(default=None, max_length=128)
+    thinking_effort: ThinkingEffort | None = None
+    # Legacy alias kept for compatibility; temperature/max_tokens are ignored at gateway.
     model_overrides: dict[str, Any] | None = None
     api_key_id: uuid.UUID | None = None
     goal_contract: dict[str, Any] | None = None
 
 
+class QuickStartRequest(SendMessageRequest):
+    project_id: uuid.UUID | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+    preset_id: uuid.UUID | None = None
+
+
 class CompactRequest(BaseModel):
     keep_hint: str = Field(default="", max_length=2000)
+    provider_id: str | None = Field(default=None, max_length=128)
+    model_id: str | None = Field(default=None, max_length=128)
     api_key_id: uuid.UUID | None = None
 
 
@@ -97,13 +156,6 @@ class ApprovalRequest(BaseModel):
     reason: str = Field(default="", max_length=1000)
 
 
-class RollbackResponse(BaseModel):
-    session_id: uuid.UUID
-    rolled_back_user_seq: int
-    reverted_to_seq: int
-    restored_user_text: str
-
-
 class SessionEventOut(BaseModel):
     seq: int
     type: str
@@ -118,6 +170,65 @@ class EventPageResponse(BaseModel):
     next_before: int | None = None
     next_after: int | None = None
     total_count: int
+
+
+class ContextTelemetryOut(BaseModel):
+    used_tokens: int = 0
+    limit_tokens: int = 128000
+    usage_ratio: float = 0.0
+    cached_tokens: int = 0
+    cache_hit_rate: float = 0.0
+    prefix_cached_tokens: int = 0
+
+
+class SessionStatusOut(BaseModel):
+    session_id: uuid.UUID
+    mode: str
+    task_state: SessionTaskState
+    provider_id: str | None = None
+    model_id: str | None = None
+    thinking_effort: ThinkingEffort | None = None
+    context: ContextTelemetryOut
+    session_usage: SessionUsageSummary
+    quota: QuotaOut
+
+
+class TurnSummaryOut(BaseModel):
+    turn_index: int
+    user_seq: int
+    end_seq: int
+    user_preview: str = ""
+    model_id: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+    cache_hit_rate: float = 0.0
+    cost_usd: float = 0.0
+
+
+class TurnTraceBlockOut(BaseModel):
+    id: str
+    role: str
+    kind: str
+    title: str
+    content: str
+    estimated_tokens: int
+    cache_hit: bool
+
+
+class TurnTraceOut(BaseModel):
+    session_id: uuid.UUID
+    turn_index: int
+    user_seq: int
+    model_id: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+    cache_hit_rate: float = 0.0
+    cost_usd: float = 0.0
+    blocks: list[TurnTraceBlockOut] = Field(default_factory=list)
 
 
 class PromptBlockOut(BaseModel):

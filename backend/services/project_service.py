@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import os
 import shutil
 import time
 import uuid
-import zipfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -18,12 +16,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import Settings
-from backend.core.errors import NotFoundError, ValidationError
+from backend.core.errors import ConflictError, NotFoundError, ValidationError
 from backend.core.paths import WorkspaceManager, contained_path
 from backend.models import Project
 from backend.schemas.projects import (
     FileEntry,
     FilePreviewResponse,
+    FileTreeNode,
     ProjectCreate,
     ProjectUpdate,
     UploadResponse,
@@ -165,6 +164,7 @@ class ProjectService:
             owner_id=owner_id,
             name=payload.name.strip(),
             description=payload.description.strip(),
+            is_default=payload.is_default,
             default_mode=payload.default_mode,
             settings_json=dict(payload.settings_json),
         )
@@ -177,12 +177,50 @@ class ProjectService:
             await asyncio.to_thread(self._seed_demo_paper, project.id)
         return project
 
+    async def ensure_default_project(
+        self, db: AsyncSession, owner_id: uuid.UUID
+    ) -> Project:
+        """Return user's default project folder, creating one automatically if absent."""
+        stmt = (
+            select(Project)
+            .where(Project.owner_id == owner_id, Project.is_default.is_(True))
+            .order_by(Project.created_at.asc())
+            .limit(1)
+        )
+        existing = (await db.execute(stmt)).scalar_one_or_none()
+        if existing is not None:
+            return existing
+
+        any_proj = (
+            await db.execute(
+                select(Project)
+                .where(Project.owner_id == owner_id)
+                .order_by(Project.created_at.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if any_proj is not None:
+            any_proj.is_default = True
+            await db.commit()
+            await db.refresh(any_proj)
+            return any_proj
+
+        return await self.create_project(
+            db,
+            owner_id,
+            ProjectCreate(
+                name="默认文件夹",
+                description="Default workspace for quick-start conversations and tasks.",
+                is_default=True,
+            ),
+        )
+
     async def list_projects(self, db: AsyncSession, owner_id: uuid.UUID) -> list[Project]:
         rows = (
             await db.execute(
                 select(Project)
                 .where(Project.owner_id == owner_id)
-                .order_by(Project.updated_at.desc())
+                .order_by(Project.is_default.desc(), Project.updated_at.desc())
             )
         ).scalars().all()
         return list(rows)
@@ -221,54 +259,167 @@ class ProjectService:
         self, db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID
     ) -> None:
         project = await self.get_owned_project(db, owner_id, project_id)
+        was_default = bool(project.is_default)
         await db.delete(project)
         await db.commit()
+        if was_default:
+            remaining = (
+                await db.execute(
+                    select(Project)
+                    .where(Project.owner_id == owner_id)
+                    .order_by(Project.updated_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if remaining is not None:
+                remaining.is_default = True
+                await db.commit()
         ws = self._settings.data_dir.resolve() / str(project_id)
         if ws.exists():
             await asyncio.to_thread(shutil.rmtree, ws, True)
 
-    async def list_files(self, project_id: uuid.UUID) -> list[FileEntry]:
+    async def list_file_tree(
+        self, project_id: uuid.UUID
+    ) -> tuple[list[FileTreeNode], list[FileEntry]]:
+        """Return both a hierarchical tree and flat entries of the full workspace (no hidden filter)."""
         root = self.workspace_dir(project_id)
 
-        def _walk() -> list[FileEntry]:
-            entries: list[FileEntry] = []
-            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                dirnames.sort()
-                filenames.sort()
-                cur = Path(dirpath)
-                for d in dirnames:
-                    dp = cur / d
-                    if dp.is_symlink():
-                        continue
-                    rel = dp.relative_to(root).as_posix()
-                    st = dp.stat()
-                    entries.append(
-                        FileEntry(
-                            path=rel,
-                            name=d,
-                            is_dir=True,
-                            size_bytes=0,
-                            modified_ms=int(st.st_mtime * 1000),
-                        )
-                    )
-                for f in filenames:
-                    fp = cur / f
-                    if fp.is_symlink():
-                        continue
-                    rel = fp.relative_to(root).as_posix()
-                    st = fp.stat()
-                    entries.append(
-                        FileEntry(
-                            path=rel,
-                            name=f,
-                            is_dir=False,
-                            size_bytes=st.st_size,
-                            modified_ms=int(st.st_mtime * 1000),
-                        )
-                    )
-            return entries
+        def _build_node(directory: Path) -> tuple[list[FileTreeNode], list[FileEntry]]:
+            nodes: list[FileTreeNode] = []
+            flat: list[FileEntry] = []
+            try:
+                children = list(directory.iterdir())
+            except OSError:
+                return nodes, flat
 
-        return await asyncio.to_thread(_walk)
+            dirs = sorted(
+                (p for p in children if p.is_dir() and not p.is_symlink()),
+                key=lambda p: p.name.lower(),
+            )
+            files = sorted(
+                (p for p in children if p.is_file() and not p.is_symlink()),
+                key=lambda p: p.name.lower(),
+            )
+
+            for dp in dirs:
+                rel = dp.relative_to(root).as_posix()
+                st = dp.stat()
+                mod_ms = int(st.st_mtime * 1000)
+                sub_nodes, sub_flat = _build_node(dp)
+                nodes.append(
+                    FileTreeNode(
+                        path=rel,
+                        name=dp.name,
+                        is_dir=True,
+                        size_bytes=0,
+                        modified_ms=mod_ms,
+                        children=sub_nodes,
+                    )
+                )
+                flat.append(
+                    FileEntry(
+                        path=rel,
+                        name=dp.name,
+                        is_dir=True,
+                        size_bytes=0,
+                        modified_ms=mod_ms,
+                    )
+                )
+                flat.extend(sub_flat)
+
+            for fp in files:
+                rel = fp.relative_to(root).as_posix()
+                st = fp.stat()
+                mod_ms = int(st.st_mtime * 1000)
+                nodes.append(
+                    FileTreeNode(
+                        path=rel,
+                        name=fp.name,
+                        is_dir=False,
+                        size_bytes=st.st_size,
+                        modified_ms=mod_ms,
+                        children=[],
+                    )
+                )
+                flat.append(
+                    FileEntry(
+                        path=rel,
+                        name=fp.name,
+                        is_dir=False,
+                        size_bytes=st.st_size,
+                        modified_ms=mod_ms,
+                    )
+                )
+            return nodes, flat
+
+        return await asyncio.to_thread(_build_node, root)
+
+    async def list_files(self, project_id: uuid.UUID) -> list[FileEntry]:
+        _, entries = await self.list_file_tree(project_id)
+        return entries
+
+    async def create_file_or_dir(
+        self,
+        project_id: uuid.UUID,
+        *,
+        rel_path: str,
+        is_dir: bool,
+        content: str = "",
+    ) -> FileEntry:
+        ws = self._workspace_manager(project_id)
+        target = contained_path(ws.root, rel_path)
+        if target == ws.root:
+            raise ValidationError("Path must reference a file or subdirectory inside workspace")
+        if target.exists():
+            raise ConflictError(f"Path already exists: {rel_path}")
+        raw_bytes = content.encode("utf-8") if not is_dir else b""
+        if raw_bytes:
+            await asyncio.to_thread(ws.check_quota, len(raw_bytes))
+
+        def _create() -> FileEntry:
+            if is_dir:
+                target.mkdir(parents=True, exist_ok=False)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw_bytes)
+            st = target.stat()
+            return FileEntry(
+                path=target.relative_to(ws.root).as_posix(),
+                name=target.name,
+                is_dir=is_dir,
+                size_bytes=0 if is_dir else st.st_size,
+                modified_ms=int(st.st_mtime * 1000),
+            )
+
+        return await asyncio.to_thread(_create)
+
+    async def rename_path(
+        self, project_id: uuid.UUID, *, old_path: str, new_path: str
+    ) -> FileEntry:
+        root = self.workspace_dir(project_id)
+        src = contained_path(root, old_path)
+        dst = contained_path(root, new_path)
+        if src == root or dst == root:
+            raise ValidationError("Cannot rename workspace root directory")
+        if not src.exists():
+            raise NotFoundError(f"Path not found: {old_path}")
+        if dst.exists():
+            raise ConflictError(f"Target path already exists: {new_path}")
+
+        def _rename() -> FileEntry:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            st = dst.stat()
+            is_dir = dst.is_dir()
+            return FileEntry(
+                path=dst.relative_to(root).as_posix(),
+                name=dst.name,
+                is_dir=is_dir,
+                size_bytes=0 if is_dir else st.st_size,
+                modified_ms=int(st.st_mtime * 1000),
+            )
+
+        return await asyncio.to_thread(_rename)
 
     async def upload_file(
         self,
@@ -395,22 +546,3 @@ class ProjectService:
             await asyncio.to_thread(shutil.rmtree, target)
         else:
             await asyncio.to_thread(target.unlink)
-
-    async def build_zip_archive(self, project_id: uuid.UUID) -> bytes:
-        root = self.workspace_dir(project_id)
-
-        def _pack() -> bytes:
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
-                    for name in sorted(filenames):
-                        fp = Path(dirpath) / name
-                        if fp.is_symlink():
-                            continue
-                        resolved = fp.resolve()
-                        if not resolved.is_relative_to(root):
-                            continue
-                        zf.write(resolved, arcname=resolved.relative_to(root).as_posix())
-            return buf.getvalue()
-
-        return await asyncio.to_thread(_pack)

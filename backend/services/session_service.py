@@ -1,4 +1,4 @@
-"""Session lifecycle, lineage listing, Fork, Rollback, status reconciliation, and Prompt View."""
+"""Session lifecycle, project-session tree, pin/unread states, duplicate, status, and turn trace."""
 
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from backend.reverie_runtime.events import (
     TOOL_APPROVAL,
     TOOL_RESULT,
     TURN_END,
-    TURN_ROLLED_BACK,
     USER_MESSAGE,
     SessionEvent,
     now_ms,
@@ -36,29 +35,61 @@ from backend.reverie_runtime.session.compaction import compact_session as run_co
 from backend.reverie_runtime.session.projection import (
     _filter_rolled_back,
     build_structured_prompt_view,
+    build_turn_trace,
+    list_session_turns,
 )
 from backend.reverie_runtime.tools import build_default_registry
+from backend.schemas.auth import QuotaOut
 from backend.schemas.sessions import (
     CompactResponse,
+    ContextTelemetryOut,
     EventPageResponse,
     GoalProgressOut,
+    ProjectTreeResponse,
+    ProjectWithSessionsOut,
     PromptBlockOut,
-    RollbackResponse,
     SessionCreate,
     SessionDetailOut,
     SessionEventOut,
     SessionOut,
+    SessionStatusOut,
+    SessionTaskState,
+    SessionUpdate,
     SessionUsageSummary,
     StructuredPromptViewOut,
+    TurnSummaryOut,
+    TurnTraceBlockOut,
+    TurnTraceOut,
 )
 from backend.services.pg_event_store import PgEventStore
+from backend.services.project_service import ProjectService
+from backend.services.quota_service import PLATFORM_PROVIDER_ID, QuotaService
 
 if TYPE_CHECKING:
     from backend.services.turn_manager import TurnManager
 
+_DISALLOWED_USER_OVERRIDES = frozenset(
+    {"temperature", "max_tokens", "max_completion_tokens", "max_output_tokens"}
+)
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def sanitize_model_overrides(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Strip routine temperature/max_tokens overrides while preserving model/provider/effort."""
+    if not raw:
+        return {}
+    return {k: v for k, v in raw.items() if k not in _DISALLOWED_USER_OVERRIDES and v is not None}
+
+
+def _compute_task_state(sess: Session) -> SessionTaskState:
+    if sess.status in ("running", "awaiting_approval"):
+        return "running"
+    if sess.has_unread:
+        return "unread"
+    return "idle"
 
 
 def _derive_reconciled_status(log: list[SessionEvent]) -> str:
@@ -85,33 +116,55 @@ def _derive_reconciled_status(log: list[SessionEvent]) -> str:
 
 
 class SessionService:
-    """Session lineage CRUD, Fork, Rollback tombstone, and Inspector projections."""
+    """Session CRUD, project-session tree, pin/read/duplicate, status telemetry, and turn trace."""
 
     def __init__(self, event_store: PgEventStore, default_model: str = "deepseek-chat") -> None:
         self._store = event_store
         self._default_model = default_model
 
     async def create_session(
-        self, db: AsyncSession, user_id: uuid.UUID, payload: SessionCreate
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        payload: SessionCreate,
+        *,
+        project_service: ProjectService | None = None,
     ) -> SessionOut:
-        project = await db.get(Project, payload.project_id)
-        if project is None or project.owner_id != user_id:
-            raise NotFoundError("Project not found")
+        if payload.project_id is None:
+            if project_service is None:
+                raise ValidationError("project_id is required")
+            project = await project_service.ensure_default_project(db, user_id)
+        else:
+            project = await db.get(Project, payload.project_id)
+            if project is None or project.owner_id != user_id:
+                raise NotFoundError("Project not found")
+
+        overrides = sanitize_model_overrides(payload.model_overrides_json)
+        if payload.provider_id:
+            overrides["provider_id"] = payload.provider_id.strip()
+        if payload.model_id:
+            overrides["model"] = payload.model_id.strip()
+            overrides["model_id"] = payload.model_id.strip()
+        if payload.thinking_effort:
+            overrides["thinking_effort"] = payload.thinking_effort
 
         sess = Session(
-            project_id=payload.project_id,
+            project_id=project.id,
             user_id=user_id,
             title=payload.title.strip(),
             mode=payload.mode,
             status="idle",
+            is_pinned=False,
+            has_unread=False,
             preset_id=payload.preset_id,
             agent_role=payload.agent_role,
-            model_overrides_json=dict(payload.model_overrides_json),
+            model_overrides_json=overrides,
         )
         db.add(sess)
         await db.commit()
         await db.refresh(sess)
 
+        session_out = self._to_session_out(sess, step_count=0, total_tokens=0)
         await self._store.append(
             str(sess.id),
             SESSION_START,
@@ -119,9 +172,10 @@ class SessionService:
                 "mode": sess.mode,
                 "project_id": str(sess.project_id),
                 "parent_id": str(sess.parent_id) if sess.parent_id else None,
+                "title": sess.title,
             },
         )
-        return self._to_session_out(sess, step_count=0, total_tokens=0)
+        return session_out
 
     async def get_owned_session(
         self, db: AsyncSession, user_id: uuid.UUID, session_id: uuid.UUID
@@ -135,6 +189,12 @@ class SessionService:
     def _to_session_out(
         sess: Session, *, step_count: int, total_tokens: int
     ) -> SessionOut:
+        ov = dict(sess.model_overrides_json or {})
+        provider_id = ov.get("provider_id")
+        model_id = ov.get("model_id") or ov.get("model")
+        effort = ov.get("thinking_effort")
+        if effort not in ("off", "low", "medium", "high"):
+            effort = None
         return SessionOut(
             id=sess.id,
             project_id=sess.project_id,
@@ -145,11 +205,17 @@ class SessionService:
             title=sess.title,
             mode=sess.mode,
             status=sess.status,
+            task_state=_compute_task_state(sess),
+            is_pinned=bool(sess.is_pinned),
+            has_unread=bool(sess.has_unread),
             preset_id=sess.preset_id,
             agent_role=sess.agent_role,
+            provider_id=str(provider_id) if provider_id else None,
+            model_id=str(model_id) if model_id else None,
+            thinking_effort=effort,
             step_count=step_count,
             total_tokens=total_tokens,
-            model_overrides_json=dict(sess.model_overrides_json or {}),
+            model_overrides_json=ov,
             created_at=sess.created_at,
             updated_at=sess.updated_at,
         )
@@ -162,11 +228,11 @@ class SessionService:
         project_id: uuid.UUID | None = None,
         q: str | None = None,
     ) -> list[SessionOut]:
-        """Return complete session lineage (including parent_id children & forks) with metrics."""
+        """Return sessions ordered by pinned first, then most recently updated."""
         stmt = select(Session).where(Session.user_id == user_id)
         if project_id is not None:
             stmt = stmt.where(Session.project_id == project_id)
-        stmt = stmt.order_by(Session.updated_at.desc())
+        stmt = stmt.order_by(Session.is_pinned.desc(), Session.updated_at.desc())
         sessions = list((await db.execute(stmt)).scalars().all())
         if not sessions:
             return []
@@ -222,6 +288,90 @@ class SessionService:
             )
         return results
 
+    async def list_project_tree(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        *,
+        project_service: ProjectService,
+    ) -> ProjectTreeResponse:
+        """Return all user projects with their pinned-sorted child sessions in one payload."""
+        projects = await project_service.list_projects(db, user_id)
+        sessions = await self.list_sessions(db, user_id)
+        by_project: dict[uuid.UUID, list[SessionOut]] = defaultdict(list)
+        for s in sessions:
+            by_project[s.project_id].append(s)
+
+        nodes = [
+            ProjectWithSessionsOut(
+                id=p.id,
+                owner_id=p.owner_id,
+                name=p.name,
+                description=p.description,
+                is_default=bool(p.is_default),
+                rag_enabled=bool(p.rag_enabled),
+                default_mode=p.default_mode,
+                settings_json=dict(p.settings_json or {}),
+                created_at=p.created_at,
+                updated_at=p.updated_at,
+                sessions=by_project.get(p.id, []),
+            )
+            for p in projects
+        ]
+        return ProjectTreeResponse(projects=nodes)
+
+    async def update_session(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        session_id: uuid.UUID,
+        payload: SessionUpdate,
+    ) -> SessionOut:
+        sess = await self.get_owned_session(db, user_id, session_id)
+        if payload.title is not None:
+            sess.title = payload.title.strip()
+        if payload.is_pinned is not None:
+            sess.is_pinned = payload.is_pinned
+        if payload.has_unread is not None:
+            sess.has_unread = payload.has_unread
+        if payload.mode is not None:
+            sess.mode = payload.mode
+        if payload.preset_id is not None:
+            sess.preset_id = payload.preset_id
+
+        ov = sanitize_model_overrides(dict(sess.model_overrides_json or {}))
+        changed_ov = False
+        if payload.provider_id is not None:
+            ov["provider_id"] = payload.provider_id.strip()
+            changed_ov = True
+        if payload.model_id is not None:
+            ov["model"] = payload.model_id.strip()
+            ov["model_id"] = payload.model_id.strip()
+            changed_ov = True
+        if payload.thinking_effort is not None:
+            ov["thinking_effort"] = payload.thinking_effort
+            changed_ov = True
+        if changed_ov:
+            sess.model_overrides_json = ov
+
+        # Avoid bumping updated_at when only toggling read state or pin so recency stays accurate.
+        if payload.title is not None or payload.mode is not None or changed_ov:
+            sess.updated_at = _utcnow()
+
+        await db.commit()
+        await db.refresh(sess)
+        log = await self._store.read(str(sess.id))
+        steps = sum(1 for e in log if e.type == STEP_START)
+        tokens = sum(int(e.data.get("total_tokens") or 0) for e in log if e.type == LLM_USAGE)
+        return self._to_session_out(sess, step_count=steps, total_tokens=tokens)
+
+    async def mark_read(
+        self, db: AsyncSession, user_id: uuid.UUID, session_id: uuid.UUID
+    ) -> SessionOut:
+        return await self.update_session(
+            db, user_id, session_id, SessionUpdate(has_unread=False)
+        )
+
     async def reconcile_status(
         self,
         db: AsyncSession,
@@ -248,21 +398,12 @@ class SessionService:
         await db.refresh(sess)
         return sess
 
-    async def get_session_detail(
+    async def _collect_session_metrics(
         self,
         db: AsyncSession,
         user_id: uuid.UUID,
-        session_id: uuid.UUID,
-        *,
-        turn_manager: TurnManager,
-        coordinator: CoordinationBackend,
-    ) -> SessionDetailOut:
-        sess = await self.get_owned_session(db, user_id, session_id)
-        sess = await self.reconcile_status(
-            db, sess, turn_manager=turn_manager, coordinator=coordinator
-        )
-
-        # Aggregate usage across this session plus any direct child subagent sessions.
+        sess: Session,
+    ) -> tuple[SessionUsageSummary, int, int, int, int]:
         child_ids = list(
             (
                 await db.execute(
@@ -312,6 +453,36 @@ class SessionService:
                 if sid == sess.id:
                     own_tokens += tt
 
+        cache_rate = round(cached_t / prompt_t, 4) if prompt_t > 0 else 0.0
+        usage = SessionUsageSummary(
+            prompt_tokens=prompt_t,
+            completion_tokens=completion_t,
+            cached_tokens=cached_t,
+            total_tokens=total_t,
+            cache_hit_rate=cache_rate,
+            cost_usd=round(cost_usd, 8),
+            step_count=step_c,
+            child_session_count=len(child_ids),
+        )
+        return usage, own_steps, own_tokens, latest_seq, cached_t
+
+    async def get_session_detail(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        session_id: uuid.UUID,
+        *,
+        turn_manager: TurnManager,
+        coordinator: CoordinationBackend,
+    ) -> SessionDetailOut:
+        sess = await self.get_owned_session(db, user_id, session_id)
+        sess = await self.reconcile_status(
+            db, sess, turn_manager=turn_manager, coordinator=coordinator
+        )
+        usage, own_steps, own_tokens, latest_seq, _ = await self._collect_session_metrics(
+            db, user_id, sess
+        )
+
         goal_progress: GoalProgressOut | None = None
         if sess.mode == "goal":
             raw_contract = (sess.model_overrides_json or {}).get("goal_contract")
@@ -326,17 +497,82 @@ class SessionService:
 
         return SessionDetailOut(
             **self._to_session_out(sess, step_count=own_steps, total_tokens=own_tokens).model_dump(),
-            usage=SessionUsageSummary(
-                prompt_tokens=prompt_t,
-                completion_tokens=completion_t,
-                cached_tokens=cached_t,
-                total_tokens=total_t,
-                cost_usd=round(cost_usd, 8),
-                step_count=step_c,
-                child_session_count=len(child_ids),
-            ),
+            usage=usage,
             latest_seq=latest_seq,
             goal_progress=goal_progress,
+        )
+
+    async def get_session_status(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        session_id: uuid.UUID,
+        *,
+        turn_manager: TurnManager,
+        coordinator: CoordinationBackend,
+        quota_service: QuotaService,
+    ) -> SessionStatusOut:
+        """Real-time context occupancy, cache hit rate, session spend, and quota for status popover."""
+        sess = await self.get_owned_session(db, user_id, session_id)
+        sess = await self.reconcile_status(
+            db, sess, turn_manager=turn_manager, coordinator=coordinator
+        )
+        usage, _, _, _, _ = await self._collect_session_metrics(db, user_id, sess)
+        log = await self._store.read(str(sess.id))
+        registry = build_default_registry()
+        view = build_structured_prompt_view(log, tools_schema=registry.schemas())
+
+        ov = dict(sess.model_overrides_json or {})
+        model_id = str(ov.get("model_id") or ov.get("model") or self._default_model)
+        provider_id = str(ov.get("provider_id") or PLATFORM_PROVIDER_ID)
+        effort = ov.get("thinking_effort")
+        if effort not in ("off", "low", "medium", "high"):
+            effort = None
+        profile = match_model_profile(model_id)
+
+        # Prefer latest live prompt_tokens when available, else estimated projected tokens.
+        latest_prompt = 0
+        latest_cached = 0
+        for ev in reversed(log):
+            if ev.type == LLM_USAGE:
+                latest_prompt = int(ev.data.get("prompt_tokens") or 0)
+                latest_cached = int(ev.data.get("cached_tokens") or 0)
+                break
+
+        used_tokens = latest_prompt if latest_prompt > 0 else int(view["total_estimated_tokens"])
+        limit_tokens = profile.context_window
+        usage_ratio = round(min(1.0, used_tokens / limit_tokens), 4) if limit_tokens > 0 else 0.0
+        ctx_cache_rate = (
+            round(latest_cached / latest_prompt, 4)
+            if latest_prompt > 0
+            else usage.cache_hit_rate
+        )
+
+        q = await quota_service.get_quota(db, user_id)
+        q_limit = float(q.quota_usd_limit)
+        q_used = float(q.quota_usd_used)
+        return SessionStatusOut(
+            session_id=sess.id,
+            mode=sess.mode,
+            task_state=_compute_task_state(sess),
+            provider_id=provider_id,
+            model_id=model_id,
+            thinking_effort=effort,
+            context=ContextTelemetryOut(
+                used_tokens=used_tokens,
+                limit_tokens=limit_tokens,
+                usage_ratio=usage_ratio,
+                cached_tokens=latest_cached,
+                cache_hit_rate=ctx_cache_rate,
+                prefix_cached_tokens=int(view["cached_prefix_tokens"]),
+            ),
+            session_usage=usage,
+            quota=QuotaOut(
+                quota_usd_limit=q_limit,
+                quota_usd_used=q_used,
+                quota_usd_remaining=max(0.0, round(q_limit - q_used, 6)),
+                updated_at=q.updated_at,
+            ),
         )
 
     async def delete_session(
@@ -371,27 +607,71 @@ class SessionService:
                 f"Fork sequence {at_seq} must reference an active assistant/message event"
             )
 
-        forked = Session(
+        return await self._clone_events_into_new_session(
+            db,
+            user_id=user_id,
+            source=source,
+            copied_events=[ev for ev in log if ev.seq <= at_seq],
+            at_seq=at_seq,
+            title=f"{source.title} (Fork #{at_seq})",
+            kind="fork",
+        )
+
+    async def duplicate_session(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        session_id: uuid.UUID,
+        *,
+        title: str | None = None,
+    ) -> SessionOut:
+        """Duplicate a session within the same project preserving full context & runtime state."""
+        source = await self.get_owned_session(db, user_id, session_id)
+        log = await self._store.read(str(source.id))
+        last_seq = log[-1].seq if log else -1
+        new_title = (title or f"{source.title} (副本)").strip()
+        return await self._clone_events_into_new_session(
+            db,
+            user_id=user_id,
+            source=source,
+            copied_events=list(log),
+            at_seq=last_seq if last_seq >= 0 else None,
+            title=new_title,
+            kind="duplicate",
+        )
+
+    async def _clone_events_into_new_session(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        source: Session,
+        copied_events: list[SessionEvent],
+        at_seq: int | None,
+        title: str,
+        kind: str,
+    ) -> SessionOut:
+        cloned = Session(
             project_id=source.project_id,
             user_id=user_id,
             parent_id=source.parent_id,
             forked_from_id=source.id,
             forked_at_seq=at_seq,
-            title=f"{source.title} (Fork #{at_seq})",
+            title=title,
             mode=source.mode,
             status="idle",
+            is_pinned=False,
+            has_unread=False,
             preset_id=source.preset_id,
             agent_role=source.agent_role,
             model_overrides_json=dict(source.model_overrides_json or {}),
         )
-        db.add(forked)
+        db.add(cloned)
         await db.flush()
 
-        # Copy immutable history up to at_seq, then append session/forked boundary event.
-        copied_events = [ev for ev in log if ev.seq <= at_seq]
         records = [
             SessionEventRecord(
-                session_id=forked.id,
+                session_id=cloned.id,
                 seq=idx,
                 type=ev.type,
                 time_ms=ev.time_ms,
@@ -401,16 +681,16 @@ class SessionService:
         ]
         records.append(
             SessionEventRecord(
-                session_id=forked.id,
+                session_id=cloned.id,
                 seq=len(copied_events),
                 type=SESSION_FORKED,
                 time_ms=now_ms(),
-                data={"from_session_id": str(source.id), "at_seq": at_seq},
+                data={"from_session_id": str(source.id), "at_seq": at_seq, "kind": kind},
             )
         )
         db.add_all(records)
         await db.commit()
-        await db.refresh(forked)
+        await db.refresh(cloned)
 
         step_count = sum(1 for ev in copied_events if ev.type == STEP_START)
         total_tokens = sum(
@@ -418,46 +698,7 @@ class SessionService:
             for ev in copied_events
             if ev.type == LLM_USAGE
         )
-        return self._to_session_out(forked, step_count=step_count, total_tokens=total_tokens)
-
-    async def rollback_last_turn(
-        self,
-        db: AsyncSession,
-        user_id: uuid.UUID,
-        session_id: uuid.UUID,
-        *,
-        turn_manager: TurnManager,
-    ) -> RollbackResponse:
-        sess = await self.get_owned_session(db, user_id, session_id)
-        if sess.status == "running" or turn_manager.is_running_locally(str(sess.id)):
-            raise ConflictError("Cannot rollback while a turn is actively running; interrupt it first")
-
-        log = await self._store.read(str(sess.id))
-        active = _filter_rolled_back(log)
-
-        # Prefer rolling back the latest non-synthetic user message; fallback to latest user message.
-        user_events = [ev for ev in active if ev.type == USER_MESSAGE]
-        if not user_events:
-            raise ValidationError("No active user message available to rollback")
-        non_synthetic = [ev for ev in user_events if not ev.data.get("is_synthetic")]
-        target = non_synthetic[-1] if non_synthetic else user_events[-1]
-
-        reverted_to_seq = target.seq - 1
-        await self._store.append(
-            str(sess.id),
-            TURN_ROLLED_BACK,
-            {"target_user_seq": target.seq, "reverted_to_seq": reverted_to_seq},
-        )
-        sess.status = "idle"
-        sess.updated_at = _utcnow()
-        await db.commit()
-
-        return RollbackResponse(
-            session_id=sess.id,
-            rolled_back_user_seq=target.seq,
-            reverted_to_seq=reverted_to_seq,
-            restored_user_text=str(target.data.get("content") or ""),
-        )
+        return self._to_session_out(cloned, step_count=step_count, total_tokens=total_tokens)
 
     async def compact_session(
         self,
@@ -466,6 +707,8 @@ class SessionService:
         session_id: uuid.UUID,
         *,
         keep_hint: str = "",
+        provider_id: str | None = None,
+        model_id: str | None = None,
         api_key_id: uuid.UUID | None = None,
         turn_manager: TurnManager,
     ) -> CompactResponse:
@@ -473,12 +716,15 @@ class SessionService:
         if sess.status == "running" or turn_manager.is_running_locally(str(sess.id)):
             raise ConflictError("Cannot compact while a turn is actively running")
 
-        model_override = (sess.model_overrides_json or {}).get("model")
+        ov = sess.model_overrides_json or {}
+        eff_provider = provider_id or ov.get("provider_id")
+        eff_model = model_id or ov.get("model_id") or ov.get("model")
         adapter = await turn_manager.build_model_adapter(
             db,
             user_id,
+            provider_id=str(eff_provider) if eff_provider else None,
+            model_id=str(eff_model) if eff_model else None,
             api_key_id=api_key_id,
-            model_override=str(model_override) if model_override else None,
         )
         ctx = RuntimeContext(
             session_id=str(sess.id),
@@ -513,7 +759,7 @@ class SessionService:
         before: int | None = None,
         after: int | None = None,
         limit: int = 50,
-        conversation_only: bool = False,
+        conversation_only: bool = True,
     ) -> EventPageResponse:
         await self.get_owned_session(db, user_id, session_id)
         events, has_more, total_count = await self._store.read_page(
@@ -537,6 +783,40 @@ class SessionService:
             total_count=total_count,
         )
 
+    async def list_turns(
+        self, db: AsyncSession, user_id: uuid.UUID, session_id: uuid.UUID
+    ) -> list[TurnSummaryOut]:
+        sess = await self.get_owned_session(db, user_id, session_id)
+        log = await self._store.read(str(sess.id))
+        return [TurnSummaryOut(**t) for t in list_session_turns(log)]
+
+    async def get_turn_trace(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        session_id: uuid.UUID,
+        turn_index: int,
+    ) -> TurnTraceOut:
+        sess = await self.get_owned_session(db, user_id, session_id)
+        log = await self._store.read(str(sess.id))
+        registry = build_default_registry()
+        trace = build_turn_trace(log, turn_index, tools_schema=registry.schemas())
+        if trace is None:
+            raise NotFoundError(f"Turn {turn_index} not found in session")
+        return TurnTraceOut(
+            session_id=sess.id,
+            turn_index=trace["turn_index"],
+            user_seq=trace["user_seq"],
+            model_id=trace["model_id"],
+            prompt_tokens=trace["prompt_tokens"],
+            completion_tokens=trace["completion_tokens"],
+            cached_tokens=trace["cached_tokens"],
+            total_tokens=trace["total_tokens"],
+            cache_hit_rate=trace["cache_hit_rate"],
+            cost_usd=trace["cost_usd"],
+            blocks=[TurnTraceBlockOut(**b) for b in trace["blocks"]],
+        )
+
     async def get_prompt_view(
         self,
         db: AsyncSession,
@@ -548,7 +828,8 @@ class SessionService:
         registry = build_default_registry()
         view = build_structured_prompt_view(log, tools_schema=registry.schemas())
 
-        model_id = str((sess.model_overrides_json or {}).get("model") or self._default_model)
+        ov = sess.model_overrides_json or {}
+        model_id = str(ov.get("model_id") or ov.get("model") or self._default_model)
         profile = match_model_profile(model_id)
         return StructuredPromptViewOut(
             session_id=sess.id,

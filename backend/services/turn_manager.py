@@ -1,9 +1,10 @@
-"""Background asyncio.Task turn runner with bounded SSE broadcast queues and full M2 assembly."""
+"""Background asyncio.Task turn runner with dual-protocol adapters, mode sync, and fine-grained extensions."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
@@ -17,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from backend.core.config import Settings
 from backend.core.errors import ConflictError, NotFoundError
 from backend.core.redis import CoordinationBackend
-from backend.models import Project, RuntimeConfig, Session
+from backend.models import Project, RuntimeConfig, Session, User
 from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
 from backend.reverie_runtime.context_engine import (
     DEFAULT_SKILLS_DIR,
@@ -25,19 +26,18 @@ from backend.reverie_runtime.context_engine import (
     LorebookEntry,
     build_l1_catalogue,
     parse_character_card_v2,
-    parse_lorebook_entries,
     parse_prompt_preset,
-    scan_skills,
 )
 from backend.reverie_runtime.events import (
     AGENT_ERROR,
     LLM_USAGE,
+    MODE_CHANGED,
     SESSION_START,
     TOOL_APPROVAL,
     TURN_END,
     SessionEvent,
 )
-from backend.reverie_runtime.llm import OpenAICompatibleAdapter
+from backend.reverie_runtime.llm import AnthropicCompatibleAdapter, OpenAICompatibleAdapter
 from backend.reverie_runtime.loop import (
     GoalContract,
     InterruptController,
@@ -56,19 +56,42 @@ from backend.reverie_runtime.tools import (
     MCPServerConfig,
     build_runtime_registry,
 )
+from backend.services.extension_service import ExtensionService
 from backend.services.pg_event_store import PgEventStore
 from backend.services.project_service import ProjectService
 from backend.services.quota_service import QuotaService, ResolvedLLMCredentials
+from backend.services.session_service import sanitize_model_overrides
 
 if TYPE_CHECKING:
     from backend.services.rag_service import RAGService
 
 ModelFactory = Callable[[ResolvedLLMCredentials, httpx.AsyncClient | None], ModelAdapter]
 
+_SLASH_MODE_RE = re.compile(r"^\s*/(plan|goal|standard)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+
+
+def _parse_slash_mode(content: str, explicit_mode: str | None) -> tuple[str | None, str]:
+    """Recognize leading /plan, /goal, or /standard commands when mode wasn't explicitly set."""
+    if explicit_mode:
+        return explicit_mode, content
+    match = _SLASH_MODE_RE.match(content)
+    if not match:
+        return None, content
+    mode = match.group(1).lower()
+    remainder = (match.group(2) or "").strip()
+    return mode, remainder or content
+
 
 def _default_model_factory(
     creds: ResolvedLLMCredentials, client: httpx.AsyncClient | None
 ) -> ModelAdapter:
+    if creds.protocol == "anthropic":
+        return AnthropicCompatibleAdapter(
+            base_url=creds.base_url,
+            api_key=creds.api_key,
+            model_id=creds.model_id,
+            client=client,
+        )
     return OpenAICompatibleAdapter(
         base_url=creds.base_url,
         api_key=creds.api_key,
@@ -87,7 +110,7 @@ def _format_sse(ev: SessionEvent) -> str:
 
 
 class TurnManager:
-    """Decouples Agent execution lifetime from HTTP SSE connections and wires M2 capabilities."""
+    """Decouples Agent execution lifetime from HTTP SSE connections and wires runtime capabilities."""
 
     def __init__(
         self,
@@ -98,6 +121,7 @@ class TurnManager:
         coordinator: CoordinationBackend,
         quota_service: QuotaService,
         project_service: ProjectService,
+        extension_service: ExtensionService | None = None,
         rag_service: RAGService | None = None,
         http_client: httpx.AsyncClient | None = None,
         model_factory: ModelFactory | None = None,
@@ -109,6 +133,7 @@ class TurnManager:
         self._coordinator = coordinator
         self._quota = quota_service
         self._projects = project_service
+        self._extensions = extension_service or ExtensionService(settings)
         self._rag = rag_service
         self._http_client = http_client
         self._model_factory = model_factory or _default_model_factory
@@ -131,14 +156,21 @@ class TurnManager:
         db: AsyncSession,
         user_id: uuid.UUID,
         *,
+        provider_id: str | None = None,
+        model_id: str | None = None,
         api_key_id: uuid.UUID | None = None,
         model_override: str | None = None,
     ) -> ModelAdapter:
+        user = await db.get(User, user_id)
+        prefs = dict(user.preferences_json or {}) if user is not None else None
         creds = await self._quota.resolve_llm_credentials(
             db,
             user_id,
+            provider_id=provider_id,
+            model_id=model_id,
             api_key_id=api_key_id,
             model_override=model_override,
+            user_preferences=prefs,
         )
         return self._model_factory(creds, self._http_client)
 
@@ -211,15 +243,19 @@ class TurnManager:
         user_id: uuid.UUID,
         session_id: uuid.UUID,
         mode_override: str | None = None,
+        provider_id: str | None = None,
+        model_id: str | None = None,
+        thinking_effort: str | None = None,
         model_overrides: dict[str, Any] | None = None,
         api_key_id: uuid.UUID | None = None,
         goal_contract: dict[str, Any] | None = None,
-    ) -> tuple[RuntimeContext, ResolvedLLMCredentials, MCPBridge]:
+    ) -> tuple[RuntimeContext, ResolvedLLMCredentials, MCPBridge, dict[str, Any] | None]:
         await self._coordinator.check_rate_limit(
             str(user_id), limit=self._settings.rate_limit_per_min, window_s=60
         )
 
         sid_str = str(session_id)
+        user_mode_switch_ev: dict[str, Any] | None = None
         async with self._session_factory() as db:
             sess = await db.get(Session, session_id)
             if sess is None or sess.user_id != user_id:
@@ -229,16 +265,42 @@ class TurnManager:
             if project is None:
                 raise NotFoundError("Project not found")
 
-            merged_overrides = {**(sess.model_overrides_json or {}), **(model_overrides or {})}
+            user = await db.get(User, user_id)
+            user_prefs = dict(user.preferences_json or {}) if user is not None else {}
+
+            base_ov = sanitize_model_overrides(sess.model_overrides_json or {})
+            req_ov = sanitize_model_overrides(model_overrides or {})
+            merged_overrides = {**base_ov, **req_ov}
             if goal_contract is not None:
                 merged_overrides["goal_contract"] = dict(goal_contract)
-            requested_model = merged_overrides.get("model")
+
+            eff_provider = (
+                (provider_id or "").strip()
+                or (str(api_key_id) if api_key_id else "")
+                or str(merged_overrides.get("provider_id") or "").strip()
+                or None
+            )
+            eff_model = (
+                (model_id or "").strip()
+                or str(merged_overrides.get("model_id") or merged_overrides.get("model") or "").strip()
+                or None
+            )
+            eff_effort = (
+                (thinking_effort or "").strip().lower()
+                or str(merged_overrides.get("thinking_effort") or "").strip().lower()
+                or str(user_prefs.get("default_thinking_effort") or "").strip().lower()
+                or None
+            )
+            if eff_effort not in ("off", "low", "medium", "high"):
+                eff_effort = None
 
             creds = await self._quota.resolve_llm_credentials(
                 db,
                 user_id,
+                provider_id=eff_provider,
+                model_id=eff_model,
                 api_key_id=api_key_id,
-                model_override=str(requested_model) if requested_model else None,
+                user_preferences=user_prefs,
             )
 
             acquired = await self._coordinator.acquire_turn_lock(
@@ -247,11 +309,27 @@ class TurnManager:
             if not acquired:
                 raise ConflictError("Session already has an active running turn")
 
-            if mode_override:
+            prev_mode = sess.mode
+            if mode_override and mode_override != prev_mode:
                 sess.mode = mode_override
-            if model_overrides or goal_contract is not None:
-                sess.model_overrides_json = merged_overrides
+                user_mode_switch_ev = {
+                    "from_mode": prev_mode,
+                    "to_mode": mode_override,
+                    "trigger": "user",
+                    "reason": "User switched execution mode",
+                    "goal_contract": dict(goal_contract) if goal_contract else None,
+                }
+            elif mode_override:
+                sess.mode = mode_override
+
+            merged_overrides["provider_id"] = creds.provider_id
+            merged_overrides["model_id"] = creds.model_id
+            merged_overrides["model"] = creds.model_id
+            if eff_effort is not None:
+                merged_overrides["thinking_effort"] = eff_effort
+            sess.model_overrides_json = merged_overrides
             sess.status = "running"
+            sess.has_unread = False
             sess.updated_at = _utcnow()
             await db.commit()
 
@@ -262,12 +340,17 @@ class TurnManager:
             sess_title = sess.title
             preset_id = sess.preset_id
 
-            # Load user-enabled RuntimeConfigs (preset/character, lorebooks, MCP servers).
+            # Resolve latest per-item fine-grained extensions (Skills, Lorebooks, Presets, MCPs).
+            resolved_skills = await self._extensions.resolve_enabled_runtime_skills(db, user_id)
+            lore_entries: list[LorebookEntry] = list(
+                await self._extensions.resolve_enabled_lorebook_entries(db, user_id)
+            )
             cfg_rows = list(
                 (
                     await db.execute(
                         select(RuntimeConfig).where(
                             RuntimeConfig.enabled.is_(True),
+                            RuntimeConfig.kind.in_(("character", "preset", "mcp_server")),
                             or_(
                                 RuntimeConfig.owner_id == user_id,
                                 RuntimeConfig.is_public.is_(True),
@@ -285,17 +368,14 @@ class TurnManager:
         )
         self._interrupts[sid_str] = interrupt_ctrl
 
-        # Assemble static prefix (base prompt + L1 skills catalogue + optional preset/character + mode).
+        # Assemble static prefix from base prompt + enabled skills L1 catalogue + optional preset.
         skills_dir = self._settings.skills_dir or DEFAULT_SKILLS_DIR
-        scan = await asyncio.to_thread(scan_skills, skills_dir)
         sys_parts = [load_default_system_prompt()]
-        l1_cat = build_l1_catalogue(scan.skills)
+        l1_cat = build_l1_catalogue(resolved_skills)
         if l1_cat:
             sys_parts.append(l1_cat)
 
-        lore_entries: list[LorebookEntry] = []
         mcp_configs: list[MCPServerConfig] = []
-
         for cfg_row in cfg_rows:
             if preset_id is not None and cfg_row.id == preset_id:
                 if cfg_row.kind == "character":
@@ -307,8 +387,6 @@ class TurnManager:
                     if preset.system_prefix:
                         sys_parts.append(preset.system_prefix)
                     lore_entries.extend(preset.lorebook_entries)
-            if cfg_row.kind == "lorebook":
-                lore_entries.extend(parse_lorebook_entries(cfg_row.payload or {}))
             elif cfg_row.kind == "mcp_server":
                 try:
                     mcp_configs.append(MCPServerConfig.from_dict(cfg_row.name, cfg_row.payload or {}))
@@ -330,7 +408,6 @@ class TurnManager:
             goal_contract=active_goal_contract,
         )
 
-        # Build tool registry (dynamically expose kb_search only when project.rag_enabled is True).
         include_rag = bool(project_rag_enabled and self._rag is not None)
         registry = build_runtime_registry(
             include_sandbox=True,
@@ -345,31 +422,45 @@ class TurnManager:
             try:
                 await mcp_bridge.connect_and_register(mcp_cfg, registry)
             except Exception:
-                # Unavailable external MCP server should not take down the entire session turn.
                 continue
 
-        # Wire HookBus: L3 offload + ContextInjectionEngine + mode policy + ApprovalPolicy.
         hooks = make_default_hook_bus()
         hooks.on_pre_turn(
             ContextInjectionEngine(
-                skills_dir=skills_dir,
+                skills_dir=None,
+                skills=resolved_skills,
                 lorebook_entries=lore_entries,
             )
         )
         attach_mode_hooks(hooks, exec_mode, goal_contract=active_goal_contract)
+        auto_writes = bool(
+            project_settings.get(
+                "auto_approve_writes", user_prefs.get("auto_approve_writes", True)
+            )
+        )
+        auto_exec = bool(
+            project_settings.get(
+                "auto_approve_exec", user_prefs.get("auto_approve_exec", False)
+            )
+        )
         hooks.on_pre_execute(
             ApprovalPolicy(
-                auto_approve_writes=bool(project_settings.get("auto_approve_writes", True)),
-                auto_approve_exec=bool(project_settings.get("auto_approve_exec", False)),
+                auto_approve_writes=auto_writes,
+                auto_approve_exec=auto_exec,
             )
         )
 
         adapter = self._model_factory(creds, self._http_client)
-        param_overrides = {
-            k: v for k, v in merged_overrides.items() if k not in ("model", "goal_contract")
-        }
+        # Only forward thinking_effort and non-routine overrides to adapter; temp/max_tokens stripped.
+        param_overrides: dict[str, Any] = {}
+        if eff_effort is not None:
+            param_overrides["thinking_effort"] = eff_effort
+
+        pref_max_steps = int(user_prefs.get("max_steps") or 20)
         metadata: dict[str, Any] = {
             "skills_dir": str(skills_dir),
+            "resolved_skills": resolved_skills,
+            "auto_compact": bool(user_prefs.get("auto_compact", True)),
             "tavily_api_key": self._settings.tavily_api_key,
             "searxng_url": self._settings.searxng_url,
             "child_session_creator": self._make_child_session_creator(
@@ -389,7 +480,7 @@ class TurnManager:
             system_prompt=system_prompt,
             execution_mode=exec_mode,
             runtime_mode=RuntimeMode.LIVE,
-            max_steps=active_goal_contract.max_steps if active_goal_contract else 20,
+            max_steps=active_goal_contract.max_steps if active_goal_contract else pref_max_steps,
             model_overrides=param_overrides,
             sandbox=self._build_sandbox(project_id),
             retriever=self._rag if include_rag else None,
@@ -397,7 +488,7 @@ class TurnManager:
             hooks=hooks,
             metadata=metadata,
         )
-        return ctx, creds, mcp_bridge
+        return ctx, creds, mcp_bridge, user_mode_switch_ev
 
     async def _run_background(
         self,
@@ -407,12 +498,15 @@ class TurnManager:
         creds: ResolvedLLMCredentials,
         event_stream: AsyncIterator[SessionEvent],
         mcp_bridge: MCPBridge,
+        pre_events: list[tuple[str, dict[str, Any]]] | None = None,
     ) -> None:
         sid_str = str(session_id)
         final_status = "idle"
         saw_turn_end = False
         saw_approval = False
         saw_error = False
+        latest_mode: str | None = None
+        latest_goal_contract: dict[str, Any] | None = None
 
         async def _lock_heartbeat() -> None:
             while True:
@@ -423,12 +517,22 @@ class TurnManager:
 
         hb_task = asyncio.create_task(_lock_heartbeat())
         try:
+            for ev_type, ev_data in pre_events or []:
+                ev_pre = await self._store.append(sid_str, ev_type, ev_data)
+                self._broadcast(sid_str, ev_pre)
+
             async for ev in event_stream:
                 if ev.type == LLM_USAGE and not creds.is_byok:
                     cost = float(ev.data.get("cost_usd") or 0.0)
                     if cost > 0:
                         async with self._session_factory() as db:
                             await self._quota.charge_usage(db, user_id, cost)
+                elif ev.type == MODE_CHANGED:
+                    to_mode = str(ev.data.get("to_mode") or "")
+                    if to_mode in ("standard", "plan", "goal"):
+                        latest_mode = to_mode
+                        if isinstance(ev.data.get("goal_contract"), dict):
+                            latest_goal_contract = dict(ev.data["goal_contract"])
                 elif ev.type == TOOL_APPROVAL:
                     saw_approval = True
                 elif ev.type == AGENT_ERROR:
@@ -466,6 +570,15 @@ class TurnManager:
                 sess = await db.get(Session, session_id)
                 if sess is not None:
                     sess.status = final_status
+                    if latest_mode is not None:
+                        sess.mode = latest_mode
+                    if latest_goal_contract is not None:
+                        ov = dict(sess.model_overrides_json or {})
+                        ov["goal_contract"] = latest_goal_contract
+                        sess.model_overrides_json = ov
+                    # Mark completed background turns as unread until the user opens/acknowledges.
+                    if final_status in ("idle", "error"):
+                        sess.has_unread = True
                     sess.updated_at = _utcnow()
                     await db.commit()
 
@@ -482,24 +595,32 @@ class TurnManager:
         content: str,
         attachments: list[dict[str, Any]] | None = None,
         mode: str | None = None,
+        provider_id: str | None = None,
+        model_id: str | None = None,
+        thinking_effort: str | None = None,
         model_overrides: dict[str, Any] | None = None,
         api_key_id: uuid.UUID | None = None,
         goal_contract: dict[str, Any] | None = None,
     ) -> int:
         """Spawn detached background turn task and return pre-turn latest seq for SSE cursor."""
+        parsed_mode, clean_content = _parse_slash_mode(content, mode)
         existing = await self._store.read(str(session_id))
         cursor_seq = existing[-1].seq if existing else -1
 
-        ctx, creds, mcp_bridge = await self._prepare_turn(
+        ctx, creds, mcp_bridge, mode_ev = await self._prepare_turn(
             user_id=user_id,
             session_id=session_id,
-            mode_override=mode,
+            mode_override=parsed_mode,
+            provider_id=provider_id,
+            model_id=model_id,
+            thinking_effort=thinking_effort,
             model_overrides=model_overrides,
             api_key_id=api_key_id,
             goal_contract=goal_contract,
         )
         sid_str = str(session_id)
-        gen = run_turn(ctx, content, attachments=attachments)
+        gen = run_turn(ctx, clean_content, attachments=attachments)
+        pre_events = [(MODE_CHANGED, mode_ev)] if mode_ev is not None else None
         task = asyncio.create_task(
             self._run_background(
                 user_id=user_id,
@@ -507,6 +628,7 @@ class TurnManager:
                 creds=creds,
                 event_stream=gen,
                 mcp_bridge=mcp_bridge,
+                pre_events=pre_events,
             )
         )
         self._tasks[sid_str] = task
@@ -524,7 +646,7 @@ class TurnManager:
         existing = await self._store.read(str(session_id))
         cursor_seq = existing[-1].seq if existing else -1
 
-        ctx, creds, mcp_bridge = await self._prepare_turn(
+        ctx, creds, mcp_bridge, _ = await self._prepare_turn(
             user_id=user_id,
             session_id=session_id,
         )

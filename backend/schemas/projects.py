@@ -1,4 +1,4 @@
-"""Project workspace and document upload/preview schemas."""
+"""Project workspace, hierarchical file tree, and file CRUD schemas."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ class ProjectCreate(BaseModel):
     default_mode: Literal["standard", "plan", "goal"] = "standard"
     settings_json: dict[str, Any] = Field(default_factory=dict)
     seed_demo_paper: bool = False
+    is_default: bool = False
 
 
 class ProjectUpdate(BaseModel):
@@ -32,6 +33,7 @@ class ProjectOut(BaseModel):
     owner_id: uuid.UUID
     name: str
     description: str
+    is_default: bool = False
     rag_enabled: bool
     default_mode: str
     settings_json: dict[str, Any]
@@ -47,9 +49,30 @@ class FileEntry(BaseModel):
     modified_ms: int
 
 
+class FileTreeNode(BaseModel):
+    path: str
+    name: str
+    is_dir: bool
+    size_bytes: int = 0
+    modified_ms: int = 0
+    children: list[FileTreeNode] = Field(default_factory=list)
+
+
 class FileTreeResponse(BaseModel):
     project_id: uuid.UUID
-    entries: list[FileEntry]
+    tree: list[FileTreeNode] = Field(default_factory=list)
+    entries: list[FileEntry] = Field(default_factory=list)
+
+
+class FileCreateRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=512)
+    is_dir: bool = False
+    content: str = ""
+
+
+class FileRenameRequest(BaseModel):
+    old_path: str = Field(min_length=1, max_length=512)
+    new_path: str = Field(min_length=1, max_length=512)
 
 
 class FilePreviewResponse(BaseModel):

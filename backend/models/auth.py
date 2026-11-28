@@ -20,7 +20,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.core.database import Base
-from backend.models.types import GUID
+from backend.models.types import GUID, JSONBType
 
 
 def _utcnow() -> datetime:
@@ -32,11 +32,16 @@ class User(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(GUID(), primary_key=True, default=uuid.uuid4)
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    avatar_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(String(16), nullable=False, default="user")
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
     is_demo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    preferences_json: Mapped[dict[str, object]] = mapped_column(
+        JSONBType, nullable=False, default=dict
+    )
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
@@ -97,10 +102,14 @@ class UserApiKey(Base):
         GUID(), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    protocol: Mapped[str] = mapped_column(String(24), nullable=False, default="openai")
     label: Mapped[str] = mapped_column(String(128), nullable=False)
     base_url: Mapped[str] = mapped_column(String(512), nullable=False)
     encrypted_key: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
-    default_model: Mapped[str] = mapped_column(String(128), nullable=False)
+    default_model: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    enabled_models_json: Mapped[list[str]] = mapped_column(
+        JSONBType, nullable=False, default=list
+    )
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow

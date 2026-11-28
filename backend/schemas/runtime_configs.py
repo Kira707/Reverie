@@ -30,7 +30,7 @@ class SkillsScanResponse(BaseModel):
     diagnostics: list[SkillDiagnosticOut]
 
 
-RuntimeConfigKind = Literal["character", "preset", "lorebook", "mcp_server"]
+RuntimeConfigKind = Literal["skill", "character", "preset", "lorebook", "mcp_server"]
 
 
 class RuntimeConfigCreate(BaseModel):

@@ -1,13 +1,18 @@
-"""Invite redemption, trial quota accounting, and encrypted BYOK key resolution."""
+"""Auth, profile/settings persistence, quota billing, and two-level model provider resolution."""
 
 from __future__ import annotations
 
+import ipaddress
 import secrets
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from typing import Any, Literal
+from urllib.parse import urlparse
 
+import httpx
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,7 +33,26 @@ from backend.core.security import (
     verify_password,
 )
 from backend.models import InviteCode, User, UserApiKey, UserQuota
-from backend.schemas.auth import ApiKeyCreate, ApiKeyOut, ApiKeyUpdate, InviteCodeCreate
+from backend.reverie_runtime.tools.builtin.web import SSRFSafeAsyncHTTPTransport
+from backend.schemas.auth import (
+    ApiKeyCreate,
+    ApiKeyOut,
+    ApiKeyUpdate,
+    DiscoveredModelOut,
+    DiscoverModelsRequest,
+    DiscoverModelsResponse,
+    InviteCodeCreate,
+    ProfileUpdate,
+    ProviderCreate,
+    ProviderOut,
+    ProviderProtocol,
+    ProviderUpdate,
+    UserPreferencesOut,
+    UserSettingsUpdate,
+)
+
+PLATFORM_PROVIDER_ID = "platform"
+_ANTHROPIC_VERSION = "2023-06-01"
 
 
 def _utcnow() -> datetime:
@@ -41,16 +65,47 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
+def _clean_models(models: list[str] | None, fallback: str = "") -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in models or []:
+        m = str(raw or "").strip()
+        if m and m not in seen:
+            seen.add(m)
+            out.append(m)
+    fb = fallback.strip()
+    if fb and fb not in seen:
+        out.append(fb)
+    return out
+
+
+def _validate_provider_url(url: str) -> str:
+    clean = url.strip().rstrip("/")
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValidationError("Invalid provider base URL; must use http:// or https://")
+    # Always block cloud metadata endpoints.
+    try:
+        ip = ipaddress.ip_address(parsed.hostname)
+        if ip.is_link_local:
+            raise ValidationError("Provider URL cannot target link-local metadata addresses")
+    except ValueError:
+        pass
+    return clean
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedLLMCredentials:
     base_url: str
     api_key: str
     model_id: str
     is_byok: bool
+    protocol: Literal["openai", "anthropic"] = "openai"
+    provider_id: str = PLATFORM_PROVIDER_ID
 
 
 class QuotaService:
-    """Auth registration, invite redemption, atomic quota billing, and BYOK management."""
+    """Auth, user profile/settings, invite redemption, quota accounting, and Provider management."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -88,6 +143,7 @@ class QuotaService:
         db: AsyncSession,
         *,
         username: str,
+        display_name: str | None = None,
         email: str,
         password: str,
         invite_code: str,
@@ -110,7 +166,6 @@ class QuotaService:
         if existing.scalar_one_or_none() is not None:
             raise ConflictError("Username or email is already registered")
 
-        # Atomic conditional increment prevents invite over-redemption under concurrency.
         res = await db.execute(
             update(InviteCode)
             .where(
@@ -122,12 +177,16 @@ class QuotaService:
         if res.rowcount != 1:
             raise AuthError("Invite code has already been exhausted")
 
+        clean_username = username.strip()
+        clean_display = (display_name or "").strip() or clean_username
         user = User(
-            username=username.strip(),
+            username=clean_username,
+            display_name=clean_display,
             email=email.strip().lower(),
             password_hash=hash_password(password),
             role=role,
             status="active",
+            preferences_json=UserPreferencesOut().model_dump(),
         )
         db.add(user)
         await db.flush()
@@ -159,6 +218,32 @@ class QuotaService:
             raise AuthError("Demo account has expired")
         return user
 
+    async def update_profile(
+        self, db: AsyncSession, user: User, payload: ProfileUpdate
+    ) -> User:
+        if payload.display_name is not None:
+            user.display_name = payload.display_name.strip()
+        if payload.avatar_url is not None:
+            user.avatar_url = payload.avatar_url.strip() or None
+        await db.commit()
+        await db.refresh(user)
+        return user
+
+    def get_user_settings(self, user: User) -> UserPreferencesOut:
+        return UserPreferencesOut.model_validate(user.preferences_json or {})
+
+    async def update_user_settings(
+        self, db: AsyncSession, user: User, payload: UserSettingsUpdate
+    ) -> UserPreferencesOut:
+        current = UserPreferencesOut.model_validate(user.preferences_json or {}).model_dump()
+        updates = payload.model_dump(exclude_unset=True)
+        current.update({k: v for k, v in updates.items() if v is not None})
+        validated = UserPreferencesOut.model_validate(current)
+        user.preferences_json = validated.model_dump()
+        await db.commit()
+        await db.refresh(user)
+        return validated
+
     async def get_quota(self, db: AsyncSession, user_id: uuid.UUID) -> UserQuota:
         quota = await db.get(UserQuota, user_id)
         if quota is None:
@@ -176,7 +261,7 @@ class QuotaService:
         quota = await self.get_quota(db, user_id)
         if quota.quota_usd_used >= quota.quota_usd_limit:
             raise QuotaError(
-                "Trial quota exhausted. Please configure a personal BYOK API key to continue."
+                "体验额度已用尽，请在模型设置中配置自定义模型服务后继续使用。"
             )
 
     async def charge_usage(self, db: AsyncSession, user_id: uuid.UUID, cost_usd: float) -> None:
@@ -196,19 +281,254 @@ class QuotaService:
     def _aad(self, user_id: uuid.UUID) -> bytes:
         return f"reverie:byok:{user_id}".encode("utf-8")
 
-    def _to_api_key_out(self, record: UserApiKey) -> ApiKeyOut:
-        plaintext = decrypt_api_key(
+    def _decrypt(self, record: UserApiKey) -> str:
+        return decrypt_api_key(
             record.encrypted_key,
             self._settings.byok_master_key,
             aad=self._aad(record.user_id),
         )
+
+    def _to_provider_out(self, record: UserApiKey) -> ProviderOut:
+        plaintext = self._decrypt(record)
+        models = _clean_models(list(record.enabled_models_json or []), fallback=record.default_model)
+        proto: ProviderProtocol = (
+            "anthropic" if record.protocol == "anthropic" else "openai"
+        )
+        return ProviderOut(
+            id=str(record.id),
+            name=record.label,
+            protocol=proto,
+            base_url=record.base_url,
+            masked_key=mask_api_key(plaintext),
+            enabled_models=models,
+            is_active=record.is_active,
+            is_builtin=False,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+        )
+
+    def _builtin_provider_out(self) -> ProviderOut:
+        available = bool(
+            self._settings.default_llm_base_url and self._settings.default_llm_api_key
+        )
+        return ProviderOut(
+            id=PLATFORM_PROVIDER_ID,
+            name="内置体验模型",
+            protocol=self._settings.default_llm_protocol,
+            base_url="",
+            masked_key=None,
+            enabled_models=self._settings.platform_models if available else [],
+            is_active=available,
+            is_builtin=True,
+        )
+
+    async def list_providers(self, db: AsyncSession, user_id: uuid.UUID) -> list[ProviderOut]:
+        rows = (
+            await db.execute(
+                select(UserApiKey)
+                .where(UserApiKey.user_id == user_id)
+                .order_by(UserApiKey.created_at.desc())
+            )
+        ).scalars().all()
+        return [self._builtin_provider_out(), *(self._to_provider_out(r) for r in rows)]
+
+    async def create_provider(
+        self, db: AsyncSession, user_id: uuid.UUID, payload: ProviderCreate
+    ) -> ProviderOut:
+        base_url = _validate_provider_url(payload.base_url)
+        models = _clean_models(payload.enabled_models)
+        encrypted = encrypt_api_key(
+            payload.api_key,
+            self._settings.byok_master_key,
+            aad=self._aad(user_id),
+        )
+        record = UserApiKey(
+            user_id=user_id,
+            provider=payload.protocol,
+            protocol=payload.protocol,
+            label=payload.name.strip(),
+            base_url=base_url,
+            encrypted_key=encrypted,
+            default_model=models[0] if models else "",
+            enabled_models_json=models,
+            is_active=payload.is_active,
+        )
+        db.add(record)
+        await db.commit()
+        await db.refresh(record)
+        return self._to_provider_out(record)
+
+    async def update_provider(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        provider_id: uuid.UUID,
+        payload: ProviderUpdate,
+    ) -> ProviderOut:
+        record = await db.get(UserApiKey, provider_id)
+        if record is None or record.user_id != user_id:
+            raise NotFoundError("Model provider not found")
+        if payload.name is not None:
+            record.label = payload.name.strip()
+        if payload.protocol is not None:
+            record.protocol = payload.protocol
+            record.provider = payload.protocol
+        if payload.base_url is not None:
+            record.base_url = _validate_provider_url(payload.base_url)
+        if payload.enabled_models is not None:
+            models = _clean_models(payload.enabled_models)
+            record.enabled_models_json = models
+            record.default_model = models[0] if models else ""
+        if payload.is_active is not None:
+            record.is_active = payload.is_active
+        if payload.api_key is not None:
+            record.encrypted_key = encrypt_api_key(
+                payload.api_key,
+                self._settings.byok_master_key,
+                aad=self._aad(user_id),
+            )
+        await db.commit()
+        await db.refresh(record)
+        return self._to_provider_out(record)
+
+    async def delete_provider(
+        self, db: AsyncSession, user_id: uuid.UUID, provider_id: uuid.UUID
+    ) -> None:
+        record = await db.get(UserApiKey, provider_id)
+        if record is None or record.user_id != user_id:
+            raise NotFoundError("Model provider not found")
+        await db.delete(record)
+        await db.commit()
+
+    async def discover_provider_models(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        payload: DiscoverModelsRequest,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> DiscoverModelsResponse:
+        """Proxy model-list & reachability probe from backend so API keys never leak to browsers."""
+        protocol: ProviderProtocol
+        base_url: str
+        api_key: str
+
+        if payload.provider_id:
+            if payload.provider_id == PLATFORM_PROVIDER_ID:
+                models = [DiscoveredModelOut(id=m, owned_by="builtin") for m in self._settings.platform_models]
+                reachable = bool(self._settings.default_llm_base_url and self._settings.default_llm_api_key)
+                return DiscoverModelsResponse(
+                    reachable=reachable,
+                    protocol=self._settings.default_llm_protocol,
+                    latency_ms=0,
+                    models=models,
+                    error=None if reachable else "内置体验服务未配置",
+                )
+            try:
+                pid = uuid.UUID(payload.provider_id)
+            except ValueError as exc:
+                raise ValidationError("Invalid provider_id") from exc
+            record = await db.get(UserApiKey, pid)
+            if record is None or record.user_id != user_id:
+                raise NotFoundError("Model provider not found")
+            protocol = payload.protocol or ("anthropic" if record.protocol == "anthropic" else "openai")
+            base_url = _validate_provider_url(payload.base_url or record.base_url)
+            api_key = payload.api_key or self._decrypt(record)
+        else:
+            if not payload.base_url or not payload.api_key:
+                raise ValidationError("Either provider_id or (base_url + api_key) must be provided")
+            protocol = payload.protocol or "openai"
+            base_url = _validate_provider_url(payload.base_url)
+            api_key = payload.api_key
+
+        if protocol == "anthropic":
+            url = base_url if base_url.endswith("/models") else (
+                f"{base_url}/models" if base_url.endswith("/v1") else f"{base_url}/v1/models"
+            )
+            headers = {
+                "x-api-key": api_key,
+                "anthropic-version": _ANTHROPIC_VERSION,
+                "Accept": "application/json",
+            }
+        else:
+            url = base_url if base_url.endswith("/models") else f"{base_url}/models"
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Accept": "application/json",
+            }
+
+        started = time.monotonic()
+        owns_client = http_client is None
+        if owns_client:
+            transport = SSRFSafeAsyncHTTPTransport() if self._settings.env == "prod" else None
+            client = httpx.AsyncClient(timeout=20.0, transport=transport)
+        else:
+            client = http_client
+
+        try:
+            resp = await client.get(url, headers=headers)
+            latency_ms = int((time.monotonic() - started) * 1000)
+            if resp.status_code >= 400:
+                return DiscoverModelsResponse(
+                    reachable=False,
+                    protocol=protocol,
+                    latency_ms=latency_ms,
+                    models=[],
+                    error=f"Upstream HTTP {resp.status_code}: {resp.text[:240]}",
+                )
+            data = resp.json()
+            raw_list = data.get("data") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            discovered: list[DiscoveredModelOut] = []
+            seen: set[str] = set()
+            for item in raw_list or []:
+                if isinstance(item, dict) and item.get("id"):
+                    mid = str(item["id"]).strip()
+                    if mid and mid not in seen:
+                        seen.add(mid)
+                        discovered.append(
+                            DiscoveredModelOut(
+                                id=mid,
+                                owned_by=str(item.get("owned_by") or item.get("type") or ""),
+                            )
+                        )
+            discovered.sort(key=lambda m: m.id.lower())
+            return DiscoverModelsResponse(
+                reachable=True,
+                protocol=protocol,
+                latency_ms=latency_ms,
+                models=discovered,
+            )
+        except Exception as exc:
+            latency_ms = int((time.monotonic() - started) * 1000)
+            return DiscoverModelsResponse(
+                reachable=False,
+                protocol=protocol,
+                latency_ms=latency_ms,
+                models=[],
+                error=str(exc)[:240],
+            )
+        finally:
+            if owns_client:
+                await client.aclose()
+
+    # ------------------------------------------------------------------
+    # Legacy /api/account/api-keys wrappers (delegating to same table)
+    # ------------------------------------------------------------------
+    def _to_api_key_out(self, record: UserApiKey) -> ApiKeyOut:
+        plaintext = self._decrypt(record)
+        models = _clean_models(list(record.enabled_models_json or []), fallback=record.default_model)
+        proto: ProviderProtocol = (
+            "anthropic" if record.protocol == "anthropic" else "openai"
+        )
         return ApiKeyOut(
             id=record.id,
             provider=record.provider,
+            protocol=proto,
             label=record.label,
             base_url=record.base_url,
             masked_key=mask_api_key(plaintext),
-            default_model=record.default_model,
+            default_model=record.default_model or (models[0] if models else ""),
+            enabled_models=models,
             is_active=record.is_active,
             created_at=record.created_at,
             updated_at=record.updated_at,
@@ -227,6 +547,8 @@ class QuotaService:
     async def create_api_key(
         self, db: AsyncSession, user_id: uuid.UUID, payload: ApiKeyCreate
     ) -> ApiKeyOut:
+        base_url = _validate_provider_url(payload.base_url)
+        models = _clean_models(payload.enabled_models, fallback=payload.default_model)
         encrypted = encrypt_api_key(
             payload.api_key,
             self._settings.byok_master_key,
@@ -235,10 +557,12 @@ class QuotaService:
         record = UserApiKey(
             user_id=user_id,
             provider=payload.provider.strip(),
+            protocol=payload.protocol,
             label=payload.label.strip(),
-            base_url=payload.base_url.strip().rstrip("/"),
+            base_url=base_url,
             encrypted_key=encrypted,
-            default_model=payload.default_model.strip(),
+            default_model=payload.default_model.strip() or (models[0] if models else ""),
+            enabled_models_json=models,
             is_active=payload.is_active,
         )
         db.add(record)
@@ -251,13 +575,23 @@ class QuotaService:
     ) -> ApiKeyOut:
         record = await db.get(UserApiKey, key_id)
         if record is None or record.user_id != user_id:
-            raise NotFoundError("API key not found")
+            raise NotFoundError("Model provider not found")
         if payload.label is not None:
             record.label = payload.label.strip()
+        if payload.protocol is not None:
+            record.protocol = payload.protocol
         if payload.base_url is not None:
-            record.base_url = payload.base_url.strip().rstrip("/")
+            record.base_url = _validate_provider_url(payload.base_url)
+        if payload.enabled_models is not None:
+            models = _clean_models(payload.enabled_models, fallback=payload.default_model or "")
+            record.enabled_models_json = models
+            if payload.default_model is None and models:
+                record.default_model = models[0]
         if payload.default_model is not None:
             record.default_model = payload.default_model.strip()
+            record.enabled_models_json = _clean_models(
+                list(record.enabled_models_json or []), fallback=record.default_model
+            )
         if payload.is_active is not None:
             record.is_active = payload.is_active
         if payload.api_key is not None:
@@ -273,56 +607,106 @@ class QuotaService:
     async def delete_api_key(
         self, db: AsyncSession, user_id: uuid.UUID, key_id: uuid.UUID
     ) -> None:
-        record = await db.get(UserApiKey, key_id)
-        if record is None or record.user_id != user_id:
-            raise NotFoundError("API key not found")
-        await db.delete(record)
-        await db.commit()
+        await self.delete_provider(db, user_id, key_id)
 
+    # ------------------------------------------------------------------
+    # Explicit, transparent Provider + Model resolution (zero black-box routing)
+    # ------------------------------------------------------------------
     async def resolve_llm_credentials(
         self,
         db: AsyncSession,
         user_id: uuid.UUID,
         *,
+        provider_id: str | None = None,
+        model_id: str | None = None,
         api_key_id: uuid.UUID | None = None,
         model_override: str | None = None,
+        user_preferences: dict[str, Any] | None = None,
     ) -> ResolvedLLMCredentials:
-        """Select user's BYOK key if configured, otherwise enforce platform trial quota."""
-        key_record: UserApiKey | None = None
-        if api_key_id is not None:
-            key_record = await db.get(UserApiKey, api_key_id)
-            if key_record is None or key_record.user_id != user_id:
-                raise NotFoundError("Requested BYOK API key not found")
-        else:
-            stmt = (
-                select(UserApiKey)
-                .where(UserApiKey.user_id == user_id, UserApiKey.is_active.is_(True))
-                .order_by(UserApiKey.updated_at.desc())
-                .limit(1)
-            )
-            key_record = (await db.execute(stmt)).scalar_one_or_none()
+        """Resolve exact (provider, model_id, protocol) deterministically without hidden routing."""
+        chosen_model = (model_id or model_override or "").strip()
+        chosen_provider = (provider_id or "").strip()
+        if not chosen_provider and api_key_id is not None:
+            chosen_provider = str(api_key_id)
 
-        if key_record is not None:
-            secret = decrypt_api_key(
-                key_record.encrypted_key,
-                self._settings.byok_master_key,
-                aad=self._aad(user_id),
-            )
-            return ResolvedLLMCredentials(
-                base_url=key_record.base_url,
-                api_key=secret,
-                model_id=model_override or key_record.default_model,
-                is_byok=True,
-            )
+        # Fallback to explicit user default preference when omitted by caller.
+        if not chosen_provider and isinstance(user_preferences, dict):
+            pref_pid = str(user_preferences.get("default_provider_id") or "").strip()
+            if pref_pid:
+                chosen_provider = pref_pid
+            if not chosen_model:
+                chosen_model = str(user_preferences.get("default_model_id") or "").strip()
 
+        # 1. Explicit platform built-in experience provider.
+        if chosen_provider == PLATFORM_PROVIDER_ID:
+            return await self._resolve_platform_credentials(db, user_id, chosen_model)
+
+        # 2. Explicit custom provider UUID.
+        if chosen_provider:
+            try:
+                pid = uuid.UUID(chosen_provider)
+            except ValueError as exc:
+                raise ValidationError(f"Invalid provider_id: {chosen_provider!r}") from exc
+            record = await db.get(UserApiKey, pid)
+            if record is None or record.user_id != user_id:
+                raise NotFoundError("Requested model provider not found")
+            if not record.is_active:
+                raise ValidationError(f"Model provider '{record.label}' is disabled")
+            return self._creds_from_provider(record, chosen_model)
+
+        # 3. No provider specified anywhere: prefer built-in platform if configured;
+        # otherwise use user's active custom provider if available.
+        if self._settings.default_llm_base_url and self._settings.default_llm_api_key:
+            return await self._resolve_platform_credentials(db, user_id, chosen_model)
+
+        stmt = (
+            select(UserApiKey)
+            .where(UserApiKey.user_id == user_id, UserApiKey.is_active.is_(True))
+            .order_by(UserApiKey.updated_at.desc())
+            .limit(1)
+        )
+        fallback_rec = (await db.execute(stmt)).scalar_one_or_none()
+        if fallback_rec is not None:
+            return self._creds_from_provider(fallback_rec, chosen_model)
+
+        raise ValidationError(
+            "未配置可用模型服务，请先在模型设置中添加自定义服务商或启用内置体验模型。"
+        )
+
+    def _creds_from_provider(
+        self, record: UserApiKey, requested_model: str
+    ) -> ResolvedLLMCredentials:
+        models = _clean_models(list(record.enabled_models_json or []), fallback=record.default_model)
+        final_model = requested_model or (models[0] if models else record.default_model)
+        if not final_model:
+            raise ValidationError(
+                f"模型服务 '{record.label}' 未启用任何模型，请先拉取或手动添加模型 ID。"
+            )
+        proto: ProviderProtocol = (
+            "anthropic" if record.protocol == "anthropic" else "openai"
+        )
+        return ResolvedLLMCredentials(
+            base_url=record.base_url,
+            api_key=self._decrypt(record),
+            model_id=final_model,
+            is_byok=True,
+            protocol=proto,
+            provider_id=str(record.id),
+        )
+
+    async def _resolve_platform_credentials(
+        self, db: AsyncSession, user_id: uuid.UUID, requested_model: str
+    ) -> ResolvedLLMCredentials:
         await self.check_trial_quota(db, user_id)
         if not self._settings.default_llm_base_url or not self._settings.default_llm_api_key:
-            raise ValidationError(
-                "No personal BYOK API key is active and no platform default LLM credentials are configured."
-            )
+            raise ValidationError("当前未配置内置体验模型服务，请在设置中添加自定义模型服务。")
+        allowed = self._settings.platform_models
+        final_model = requested_model or (allowed[0] if allowed else self._settings.default_llm_model)
         return ResolvedLLMCredentials(
             base_url=self._settings.default_llm_base_url,
             api_key=self._settings.default_llm_api_key,
-            model_id=model_override or self._settings.default_llm_model,
+            model_id=final_model,
             is_byok=False,
+            protocol=self._settings.default_llm_protocol,
+            provider_id=PLATFORM_PROVIDER_ID,
         )

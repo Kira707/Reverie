@@ -37,6 +37,7 @@ class Project(Base):
     )
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     rag_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     default_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="standard")
     settings_json: Mapped[dict[str, Any]] = mapped_column(
@@ -79,6 +80,8 @@ class Session(Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False, default="New Session")
     mode: Mapped[str] = mapped_column(String(16), nullable=False, default="standard")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="idle")
+    is_pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    has_unread: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     preset_id: Mapped[uuid.UUID | None] = mapped_column(GUID(), nullable=True)
     agent_role: Mapped[str | None] = mapped_column(String(64), nullable=True)
     model_overrides_json: Mapped[dict[str, Any]] = mapped_column(
