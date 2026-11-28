@@ -9,10 +9,15 @@ import type {
   ApiKeyOut,
   ApiKeyUpdate,
   AuthResponse,
+  CompactRequest,
+  CompactResponse,
   EventPageResponse,
   FilePreviewResponse,
   FileTreeResponse,
   InterruptResponse,
+  KBIndexResponse,
+  KBSearchRequest,
+  KBSearchResponse,
   LoginRequest,
   ProjectCreate,
   ProjectOut,
@@ -20,9 +25,14 @@ import type {
   QuotaOut,
   RegisterRequest,
   RollbackResponse,
+  RuntimeConfigCreate,
+  RuntimeConfigKind,
+  RuntimeConfigOut,
+  RuntimeConfigUpdate,
   SessionCreate,
   SessionDetailOut,
   SessionOut,
+  SkillsScanResponse,
   StructuredPromptViewOut,
   UploadResponse,
   UserOut,
@@ -217,7 +227,7 @@ export function deleteApiKeyApi(keyId: string): Promise<void> {
   });
 }
 
-/* --- Projects & Files API --- */
+/* --- Projects, Files & Hybrid RAG KB API --- */
 
 export function listProjectsApi(): Promise<ProjectOut[]> {
   return apiFetch<ProjectOut[]>('/api/projects');
@@ -251,16 +261,21 @@ export function uploadProjectFileApi(
   projectId: string,
   file: File,
   relPath?: string,
+  awaitParse = false,
 ): Promise<UploadResponse> {
   const form = new FormData();
   form.append('file', file);
   if (relPath) {
     form.append('path', relPath);
   }
-  return apiFetch<UploadResponse>(`/api/projects/${encodeURIComponent(projectId)}/files`, {
-    method: 'POST',
-    body: form,
-  });
+  const suffix = awaitParse ? '?await_parse=true' : '';
+  return apiFetch<UploadResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/files${suffix}`,
+    {
+      method: 'POST',
+      body: form,
+    },
+  );
 }
 
 export function previewProjectFileApi(
@@ -271,6 +286,77 @@ export function previewProjectFileApi(
   return apiFetch<FilePreviewResponse>(
     `/api/projects/${encodeURIComponent(projectId)}/files/preview?${qs.toString()}`,
   );
+}
+
+export function deleteProjectFileApi(projectId: string, filePath: string): Promise<void> {
+  const qs = new URLSearchParams({ path: filePath });
+  return apiFetch<void>(
+    `/api/projects/${encodeURIComponent(projectId)}/files?${qs.toString()}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function getProjectFileDownloadUrl(projectId: string, filePath: string): string {
+  const qs = new URLSearchParams({ path: filePath });
+  return `/api/projects/${encodeURIComponent(projectId)}/files/download?${qs.toString()}`;
+}
+
+export function getProjectArchiveUrl(projectId: string): string {
+  return `/api/projects/${encodeURIComponent(projectId)}/files/archive`;
+}
+
+export function indexProjectKbApi(projectId: string): Promise<KBIndexResponse> {
+  return apiFetch<KBIndexResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/kb/index`,
+    { method: 'POST' },
+  );
+}
+
+export function searchProjectKbApi(
+  projectId: string,
+  payload: KBSearchRequest,
+): Promise<KBSearchResponse> {
+  return apiFetch<KBSearchResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/kb/search`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+/* --- Runtime Skills & Configs API --- */
+
+export function listRuntimeSkillsApi(): Promise<SkillsScanResponse> {
+  return apiFetch<SkillsScanResponse>('/api/runtime/skills');
+}
+
+export function listRuntimeConfigsApi(kind?: RuntimeConfigKind): Promise<RuntimeConfigOut[]> {
+  const qs = kind ? `?kind=${encodeURIComponent(kind)}` : '';
+  return apiFetch<RuntimeConfigOut[]>(`/api/runtime/configs${qs}`);
+}
+
+export function createRuntimeConfigApi(payload: RuntimeConfigCreate): Promise<RuntimeConfigOut> {
+  return apiFetch<RuntimeConfigOut>('/api/runtime/configs', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateRuntimeConfigApi(
+  configId: string,
+  payload: RuntimeConfigUpdate,
+): Promise<RuntimeConfigOut> {
+  return apiFetch<RuntimeConfigOut>(`/api/runtime/configs/${encodeURIComponent(configId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteRuntimeConfigApi(configId: string): Promise<void> {
+  return apiFetch<void>(`/api/runtime/configs/${encodeURIComponent(configId)}`, {
+    method: 'DELETE',
+  });
 }
 
 /* --- Sessions & Inspector API --- */
@@ -322,6 +408,19 @@ export function rollbackSessionApi(sessionId: string): Promise<RollbackResponse>
   return apiFetch<RollbackResponse>(
     `/api/sessions/${encodeURIComponent(sessionId)}/rollback`,
     { method: 'POST' },
+  );
+}
+
+export function compactSessionApi(
+  sessionId: string,
+  payload: CompactRequest = {},
+): Promise<CompactResponse> {
+  return apiFetch<CompactResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/compact`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
   );
 }
 

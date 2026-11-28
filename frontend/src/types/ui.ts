@@ -3,13 +3,45 @@
  */
 
 import type { SessionStatus } from './api';
-import type { EventFilterCategory, SessionEvent, ToolArtifact, UserAttachment } from './events';
+import type {
+  EventFilterCategory,
+  GoalProgressSnapshot,
+  RagCitation,
+  SessionEvent,
+  ToolArtifact,
+  UserAttachment,
+} from './events';
 
 export type ThemeMode = 'dark' | 'light';
 export type InspectorTab = 'prompt' | 'events' | 'files' | 'skills';
 export type ReasoningEffort = 'low' | 'medium' | 'high';
+export type EdgeAuraState = 'none' | 'awaiting_approval' | 'error' | 'goal_completed';
 
 export type ToolPermissionBadge = 'READ' | 'WRITE' | 'EXEC' | 'MCP' | 'SUBAGENT';
+
+export interface PreviewAnchor {
+  path: string;
+  startLine?: number;
+  endLine?: number;
+  token: number;
+}
+
+export interface ParsedPlanProposal {
+  title: string;
+  steps: string[];
+  risks: string[];
+}
+
+export interface ModelParamOverrides {
+  temperature?: number;
+  max_tokens?: number;
+}
+
+export interface ParameterCleanWarning {
+  param: string;
+  action: 'stripped' | 'renamed';
+  detail: string;
+}
 
 export interface ToolCallItem {
   id: string;
@@ -26,8 +58,14 @@ export interface ToolCallItem {
   isError: boolean;
   artifacts: ToolArtifact[];
   uiDiff: string | null;
+  citations: RagCitation[];
   approvalReason: string | null;
   approvalPermission: string | null;
+  childSessionId: string | null;
+  subagentAgent: string | null;
+  subagentSteps: number | null;
+  subagentTokens: number | null;
+  planProposal: ParsedPlanProposal | null;
 }
 
 export interface AssistantStepBlock {
@@ -133,6 +171,12 @@ export interface ProjectedSessionState {
   latestSeq: number;
   canRollback: boolean;
   pendingApprovalCallId: string | null;
+  pendingApprovalItem: ToolCallItem | null;
+  isPlanPendingApproval: boolean;
+  planApproved: boolean;
+  goalProgress: GoalProgressSnapshot | null;
+  goalCompleted: boolean;
+  citationsByChunkId: Record<string, RagCitation>;
   activeModel: string;
   stepCount: number;
 }

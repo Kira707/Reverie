@@ -1,6 +1,7 @@
 /**
  * Strict discriminated union for all 21 canonical Reverie SessionEvent types.
- * Strictly aligned with backend/reverie_runtime/events.py and loop/runner.py.
+ * Strictly aligned with backend/reverie_runtime/events.py, loop/runner.py,
+ * loop/modes.py, tools/builtin/rag_search.py, and tools/builtin/subagent.py.
  */
 
 export const EVENT_TYPES = {
@@ -67,6 +68,31 @@ export interface ToolArtifact {
   [key: string]: unknown;
 }
 
+export interface RagCitation {
+  chunk_id: string;
+  doc_name: string;
+  page_no: number | null;
+  parsed_path: string;
+  start_line: number;
+  end_line: number;
+  snippet: string;
+  vector_score: number;
+  fts_score: number;
+  rrf_score: number;
+  rerank_score: number;
+}
+
+export interface GoalProgressSnapshot {
+  steps_used: number;
+  max_steps: number;
+  cost_usd: number;
+  max_cost_usd: number;
+  consecutive_errors: number;
+  max_consecutive_errors: number;
+  completed: boolean;
+  tripped_breaker: string | null;
+}
+
 export interface SessionEventBase<T extends EventType, D> {
   seq: number;
   type: T;
@@ -80,6 +106,7 @@ export type SessionStartEvent = SessionEventBase<
     mode?: string;
     project_id?: string;
     parent_id?: string | null;
+    agent_role?: string | null;
   }
 >;
 
@@ -113,6 +140,7 @@ export type TurnEndEvent = SessionEventBase<
   {
     turn_id: string;
     stop_reason: string;
+    goal_progress?: GoalProgressSnapshot;
   }
 >;
 
@@ -136,6 +164,7 @@ export type StepEndEvent = SessionEventBase<
   {
     step: number;
     stopped: boolean;
+    goal_progress?: GoalProgressSnapshot;
   }
 >;
 
@@ -208,13 +237,16 @@ export type ToolResultEvent = SessionEventBase<
     artifacts?: ToolArtifact[];
     stops_turn?: boolean;
     ui_diff?: string;
+    citations?: RagCitation[];
   }
 >;
 
 export type SubagentStartEvent = SessionEventBase<
   typeof EVENT_TYPES.SUBAGENT_START,
   {
+    child_session_id?: string;
     subagent_session_id?: string;
+    agent?: string;
     agent_role?: string;
     task?: string;
     [key: string]: unknown;
@@ -224,7 +256,18 @@ export type SubagentStartEvent = SessionEventBase<
 export type SubagentEndEvent = SessionEventBase<
   typeof EVENT_TYPES.SUBAGENT_END,
   {
+    child_session_id?: string;
     subagent_session_id?: string;
+    agent?: string;
+    steps?: number;
+    timed_out?: boolean;
+    usage?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      cached_tokens?: number;
+      total_tokens?: number;
+      cost_usd?: number;
+    };
     summary?: string;
     [key: string]: unknown;
   }

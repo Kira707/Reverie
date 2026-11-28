@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import {
+  compactSessionApi,
   createSessionApi,
   deleteSessionApi,
   forkSessionApi,
@@ -15,19 +16,30 @@ import {
   streamSendMessage,
   streamSubmitApproval,
 } from '@/api/sse';
-import { mergeSortedEvents } from '@/core/eventProjector';
+import { inferModelProfile, mergeSortedEvents } from '@/core/eventProjector';
 import { StreamBatcher } from '@/core/streamBatcher';
 import type {
+  CompactResponse,
   ExecutionMode,
+  GoalContractPayload,
   SessionCreate,
   SessionDetailOut,
   SessionOut,
   StructuredPromptViewOut,
 } from '@/types/api';
 import type { SessionEvent, UserAttachment } from '@/types/events';
-import type { ReasoningEffort } from '@/types/ui';
+import type { ModelParamOverrides, ReasoningEffort } from '@/types/ui';
 import { useAuthStore } from './authStore';
+import { useProjectStore } from './projectStore';
 import { useUiStore } from './uiStore';
+
+const DEFAULT_GOAL_CONTRACT: GoalContractPayload = {
+  objective: '',
+  acceptance_criteria: [],
+  max_steps: 25,
+  max_cost_usd: 1.0,
+  max_consecutive_errors: 3,
+};
 
 interface SessionState {
   sessions: SessionOut[];
@@ -46,6 +58,7 @@ interface SessionState {
   loadingPromptView: boolean;
 
   isStreaming: boolean;
+  compacting: boolean;
   reconnectingAttempt: number;
   streamError: string | null;
 
@@ -53,6 +66,8 @@ interface SessionState {
   pendingAttachments: UserAttachment[];
   selectedApiKeyId: string | null;
   reasoningEffort: ReasoningEffort;
+  modelOverrides: ModelParamOverrides;
+  goalContract: GoalContractPayload;
 
   setSearchQuery: (q: string) => void;
   setComposerDraft: (text: string) => void;
@@ -60,6 +75,9 @@ interface SessionState {
   removePendingAttachment: (pathOrName: string) => void;
   setSelectedApiKeyId: (id: string | null) => void;
   setReasoningEffort: (effort: ReasoningEffort) => void;
+  setModelOverrides: (patch: Partial<ModelParamOverrides>) => void;
+  resetModelOverrides: () => void;
+  setGoalContract: (patch: Partial<GoalContractPayload>) => void;
 
   fetchSessions: (projectId: string, q?: string) => Promise<SessionOut[]>;
   selectSession: (sessionId: string | null) => Promise<void>;
@@ -71,6 +89,7 @@ interface SessionState {
   submitApproval: (callId: string, approved: boolean, reason?: string) => Promise<void>;
   forkAtSeq: (atSeq: number) => Promise<SessionOut | null>;
   rollbackLastTurn: () => Promise<void>;
+  compactSession: (keepHint?: string) => Promise<CompactResponse | null>;
   loadOlderEvents: () => Promise<void>;
   refreshPromptView: (sessionId?: string) => Promise<void>;
   abortActiveStream: () => void;
@@ -100,13 +119,24 @@ export const useSessionStore = create<SessionState>((set, get) => {
     activeBatcher = new StreamBatcher<SessionEvent>((batch) => {
       if (get().activeSessionId !== sessionId) return;
       let shouldPulseInspector = false;
+      let goalJustCompleted = false;
       for (const ev of batch) {
         if (ev.type === 'context/injected' || ev.type === 'compaction/summary') {
           shouldPulseInspector = true;
         }
+        if (
+          ev.type === 'tool/result' &&
+          ev.data.name === 'complete_goal' &&
+          !ev.data.is_error
+        ) {
+          goalJustCompleted = true;
+        }
       }
       if (shouldPulseInspector) {
         useUiStore.getState().triggerInspectorPulse();
+      }
+      if (goalJustCompleted) {
+        useUiStore.getState().triggerGoalCompletedAura();
       }
       set((s) => ({
         events: mergeSortedEvents(s.events, batch),
@@ -132,6 +162,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     if (detail && get().activeSessionId === sessionId) {
       set({ activeSessionDetail: detail });
       void get().fetchSessions(detail.project_id, get().searchQuery || undefined);
+      void useProjectStore.getState().fetchFiles(detail.project_id);
     }
     void get().refreshPromptView(sessionId);
     void useAuthStore.getState().refreshQuota();
@@ -154,6 +185,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     loadingPromptView: false,
 
     isStreaming: false,
+    compacting: false,
     reconnectingAttempt: 0,
     streamError: null,
 
@@ -161,6 +193,8 @@ export const useSessionStore = create<SessionState>((set, get) => {
     pendingAttachments: [],
     selectedApiKeyId: null,
     reasoningEffort: 'medium',
+    modelOverrides: {},
+    goalContract: { ...DEFAULT_GOAL_CONTRACT },
 
     setSearchQuery: (q) => set({ searchQuery: q }),
     setComposerDraft: (text) => set({ composerDraft: text }),
@@ -176,6 +210,11 @@ export const useSessionStore = create<SessionState>((set, get) => {
       })),
     setSelectedApiKeyId: (id) => set({ selectedApiKeyId: id }),
     setReasoningEffort: (effort) => set({ reasoningEffort: effort }),
+    setModelOverrides: (patch) =>
+      set((s) => ({ modelOverrides: { ...s.modelOverrides, ...patch } })),
+    resetModelOverrides: () => set({ modelOverrides: {} }),
+    setGoalContract: (patch) =>
+      set((s) => ({ goalContract: { ...s.goalContract, ...patch } })),
 
     fetchSessions: async (projectId, q) => {
       set({ loadingSessions: true });
@@ -229,12 +268,31 @@ export const useSessionStore = create<SessionState>((set, get) => {
         const mode = (detail.mode as ExecutionMode) || 'standard';
         useUiStore.getState().setMode(mode);
 
+        // Restore persisted goal_contract and model overrides if present on session.
+        const rawOverrides = detail.model_overrides_json ?? {};
+        const restoredContract =
+          typeof rawOverrides.goal_contract === 'object' && rawOverrides.goal_contract !== null
+            ? {
+                ...DEFAULT_GOAL_CONTRACT,
+                ...(rawOverrides.goal_contract as Partial<GoalContractPayload>),
+              }
+            : { ...DEFAULT_GOAL_CONTRACT };
+        const restoredModelOverrides: ModelParamOverrides = {};
+        if (typeof rawOverrides.temperature === 'number') {
+          restoredModelOverrides.temperature = rawOverrides.temperature;
+        }
+        if (typeof rawOverrides.max_tokens === 'number') {
+          restoredModelOverrides.max_tokens = rawOverrides.max_tokens;
+        }
+
         set({
           activeSessionDetail: detail,
           events: mergeSortedEvents([], page.events),
           eventsHasMore: page.has_more,
           eventsNextBefore: page.next_before,
           eventsTotalCount: page.total_count,
+          goalContract: restoredContract,
+          modelOverrides: restoredModelOverrides,
           loadingSession: false,
         });
 
@@ -315,6 +373,31 @@ export const useSessionStore = create<SessionState>((set, get) => {
       const attachments = get().pendingAttachments;
       const selectedApiKeyId = get().selectedApiKeyId;
       const activeMode = useUiStore.getState().mode;
+      const { modelOverrides, reasoningEffort, goalContract } = get();
+
+      // Build clean model_overrides payload
+      const overridesPayload: Record<string, unknown> = {};
+      if (modelOverrides.temperature !== undefined) {
+        overridesPayload.temperature = modelOverrides.temperature;
+      }
+      if (modelOverrides.max_tokens !== undefined) {
+        overridesPayload.max_tokens = modelOverrides.max_tokens;
+      }
+      const activeApiKeys = useAuthStore.getState().apiKeys;
+      const resolvedKey =
+        activeApiKeys.find((k) => k.id === selectedApiKeyId) ??
+        activeApiKeys.find((k) => k.is_active);
+      if (inferModelProfile(resolvedKey?.default_model).supportsReasoning) {
+        overridesPayload.reasoning_effort = reasoningEffort;
+      }
+
+      const goalContractPayload: GoalContractPayload | undefined =
+        activeMode === 'goal'
+          ? {
+              ...goalContract,
+              objective: goalContract.objective.trim() || trimmed.slice(0, 200),
+            }
+          : undefined;
 
       set({
         isStreaming: true,
@@ -331,7 +414,10 @@ export const useSessionStore = create<SessionState>((set, get) => {
             content: trimmed,
             attachments: attachments.length > 0 ? attachments : undefined,
             mode: activeMode,
+            model_overrides:
+              Object.keys(overridesPayload).length > 0 ? overridesPayload : undefined,
             api_key_id: selectedApiKeyId ?? undefined,
+            goal_contract: goalContractPayload,
           },
           afterSeq,
           {
@@ -439,6 +525,48 @@ export const useSessionStore = create<SessionState>((set, get) => {
       }
     },
 
+    compactSession: async (keepHint = '') => {
+      const sessionId = get().activeSessionId;
+      if (!sessionId || get().isStreaming || get().compacting) return null;
+      set({ compacting: true });
+      try {
+        const res = await compactSessionApi(sessionId, {
+          keep_hint: keepHint.trim(),
+          api_key_id: get().selectedApiKeyId ?? undefined,
+        });
+        const [detail, page] = await Promise.all([
+          getSessionDetailApi(sessionId),
+          getEventsPageApi(sessionId, { limit: 200 }),
+        ]);
+        set({
+          compacting: false,
+          activeSessionDetail: detail,
+          events: mergeSortedEvents([], page.events),
+          eventsHasMore: page.has_more,
+          eventsNextBefore: page.next_before,
+          eventsTotalCount: page.total_count,
+        });
+        void get().refreshPromptView(sessionId);
+        if (res.compacted) {
+          useUiStore.getState().triggerInspectorPulse();
+          useUiStore
+            .getState()
+            .showToast(
+              `上下文已压缩（${res.tier.toUpperCase()}，预计节省 ${res.estimated_saved_tokens} tok）`,
+              'success',
+            );
+        } else {
+          useUiStore.getState().showToast('当前历史较短，暂无需触发压缩', 'info');
+        }
+        return res;
+      } catch (err) {
+        set({ compacting: false });
+        const msg = err instanceof Error ? err.message : '手动压缩失败';
+        useUiStore.getState().showToast(msg, 'error');
+        return null;
+      }
+    },
+
     loadOlderEvents: async () => {
       const { activeSessionId, eventsNextBefore, eventsHasMore, loadingOlderEvents } = get();
       if (!activeSessionId || !eventsHasMore || eventsNextBefore === null || loadingOlderEvents) {
@@ -497,10 +625,13 @@ export const useSessionStore = create<SessionState>((set, get) => {
         eventsTotalCount: 0,
         promptView: null,
         isStreaming: false,
+        compacting: false,
         reconnectingAttempt: 0,
         streamError: null,
         composerDraft: '',
         pendingAttachments: [],
+        modelOverrides: {},
+        goalContract: { ...DEFAULT_GOAL_CONTRACT },
       });
     },
   };

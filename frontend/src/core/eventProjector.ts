@@ -3,7 +3,8 @@
  * Single-pass deterministic projection: SessionEvent[] -> ProjectedSessionState.
  *
  * Guarantees identical projection across live SSE streaming, after_seq reconnect,
- * Fork branches, Rollback tombstones, and offline Eval trajectory replay.
+ * Fork branches, Rollback tombstones, Plan/Goal autonomous modes, Subagent spawns,
+ * RAG citations, and offline Eval trajectory replay.
  */
 
 import type { SessionStatus } from '@/types/api';
@@ -11,6 +12,8 @@ import {
   EVENT_CATEGORY_MAP,
   EVENT_TYPES,
   MODEL_PROJECTION_EVENT_TYPES,
+  type GoalProgressSnapshot,
+  type RagCitation,
   type SessionEvent,
 } from '@/types/events';
 import type {
@@ -18,7 +21,11 @@ import type {
   AssistantStepBlock,
   CompactionDividerItem,
   ContextWaterline,
+  ModelParamOverrides,
+  ParameterCleanWarning,
+  ParsedPlanProposal,
   ProjectedSessionState,
+  ReasoningEffort,
   RenderTurn,
   RolledBackRange,
   StreamItem,
@@ -28,19 +35,102 @@ import type {
 
 export interface ModelProfileHint {
   contextWindow: number;
+  maxOutputTokens: number;
   supportsReasoning: boolean;
+  tokenLimitKey: 'max_tokens' | 'max_completion_tokens';
+  unsupportedParams: readonly string[];
 }
 
 const MODEL_PROFILE_HINTS: Array<{ pattern: string; profile: ModelProfileHint }> = [
-  { pattern: 'deepseek-reasoner', profile: { contextWindow: 128_000, supportsReasoning: true } },
-  { pattern: 'deepseek-chat', profile: { contextWindow: 128_000, supportsReasoning: false } },
-  { pattern: 'gpt-4o', profile: { contextWindow: 128_000, supportsReasoning: false } },
-  { pattern: 'o1', profile: { contextWindow: 200_000, supportsReasoning: true } },
-  { pattern: 'o3', profile: { contextWindow: 200_000, supportsReasoning: true } },
-  { pattern: 'ark-code', profile: { contextWindow: 256_000, supportsReasoning: true } },
-  { pattern: 'doubao', profile: { contextWindow: 128_000, supportsReasoning: true } },
-  { pattern: 'qwen', profile: { contextWindow: 131_072, supportsReasoning: false } },
+  {
+    pattern: 'deepseek-reasoner',
+    profile: {
+      contextWindow: 128_000,
+      maxOutputTokens: 16_384,
+      supportsReasoning: true,
+      tokenLimitKey: 'max_tokens',
+      unsupportedParams: ['temperature', 'top_p', 'presence_penalty', 'frequency_penalty'],
+    },
+  },
+  {
+    pattern: 'deepseek-chat',
+    profile: {
+      contextWindow: 128_000,
+      maxOutputTokens: 8_192,
+      supportsReasoning: false,
+      tokenLimitKey: 'max_tokens',
+      unsupportedParams: ['reasoning_effort'],
+    },
+  },
+  {
+    pattern: 'gpt-4o',
+    profile: {
+      contextWindow: 128_000,
+      maxOutputTokens: 16_384,
+      supportsReasoning: false,
+      tokenLimitKey: 'max_tokens',
+      unsupportedParams: ['reasoning_effort'],
+    },
+  },
+  {
+    pattern: 'o1',
+    profile: {
+      contextWindow: 200_000,
+      maxOutputTokens: 32_768,
+      supportsReasoning: true,
+      tokenLimitKey: 'max_completion_tokens',
+      unsupportedParams: ['temperature', 'top_p'],
+    },
+  },
+  {
+    pattern: 'o3',
+    profile: {
+      contextWindow: 200_000,
+      maxOutputTokens: 32_768,
+      supportsReasoning: true,
+      tokenLimitKey: 'max_completion_tokens',
+      unsupportedParams: ['temperature', 'top_p'],
+    },
+  },
+  {
+    pattern: 'ark-code',
+    profile: {
+      contextWindow: 256_000,
+      maxOutputTokens: 16_384,
+      supportsReasoning: true,
+      tokenLimitKey: 'max_tokens',
+      unsupportedParams: [],
+    },
+  },
+  {
+    pattern: 'doubao',
+    profile: {
+      contextWindow: 128_000,
+      maxOutputTokens: 16_384,
+      supportsReasoning: true,
+      tokenLimitKey: 'max_tokens',
+      unsupportedParams: [],
+    },
+  },
+  {
+    pattern: 'qwen',
+    profile: {
+      contextWindow: 131_072,
+      maxOutputTokens: 8_192,
+      supportsReasoning: false,
+      tokenLimitKey: 'max_tokens',
+      unsupportedParams: ['reasoning_effort'],
+    },
+  },
 ];
+
+const DEFAULT_MODEL_PROFILE: ModelProfileHint = {
+  contextWindow: 128_000,
+  maxOutputTokens: 8_192,
+  supportsReasoning: false,
+  tokenLimitKey: 'max_tokens',
+  unsupportedParams: [],
+};
 
 export function inferModelProfile(modelId: string | null | undefined): ModelProfileHint {
   const normalized = (modelId ?? '').toLowerCase();
@@ -49,16 +139,67 @@ export function inferModelProfile(modelId: string | null | undefined): ModelProf
       return item.profile;
     }
   }
-  return { contextWindow: 128_000, supportsReasoning: false };
+  return DEFAULT_MODEL_PROFILE;
+}
+
+/**
+ * Mirrors backend ParameterResolver.resolve() so ModelParamsPopover can surface
+ * amber warnings when a parameter will be stripped or renamed for the active model.
+ */
+export function resolveModelParamWarnings(
+  modelId: string | null | undefined,
+  overrides: ModelParamOverrides,
+  reasoningEffort?: ReasoningEffort,
+): ParameterCleanWarning[] {
+  const profile = inferModelProfile(modelId);
+  const warnings: ParameterCleanWarning[] = [];
+
+  if (
+    overrides.temperature !== undefined &&
+    profile.unsupportedParams.includes('temperature')
+  ) {
+    warnings.push({
+      param: 'temperature',
+      action: 'stripped',
+      detail: `${modelId || '当前推理模型'} 不支持 temperature，后端 ParameterResolver 将自动剥离`,
+    });
+  }
+
+  if (
+    overrides.max_tokens !== undefined &&
+    profile.tokenLimitKey === 'max_completion_tokens'
+  ) {
+    warnings.push({
+      param: 'max_tokens',
+      action: 'renamed',
+      detail: `${modelId || '当前模型'} 要求使用 max_completion_tokens，后端将自动重命名映射`,
+    });
+  }
+
+  if (
+    reasoningEffort !== undefined &&
+    profile.unsupportedParams.includes('reasoning_effort')
+  ) {
+    warnings.push({
+      param: 'reasoning_effort',
+      action: 'stripped',
+      detail: `${modelId || '当前模型'} 不支持 reasoning_effort，后端将自动忽略`,
+    });
+  }
+
+  return warnings;
 }
 
 export function inferToolPermission(toolName: string): ToolPermissionBadge {
   const lower = toolName.toLowerCase();
   if (lower.startsWith('mcp:') || lower.includes(':')) return 'MCP';
-  if (lower.includes('subagent') || lower.includes('delegate')) return 'SUBAGENT';
+  if (lower === 'subagent' || lower.includes('subagent') || lower.includes('delegate')) {
+    return 'SUBAGENT';
+  }
   if (
     lower === 'write' ||
     lower === 'edit' ||
+    lower === 'todo_write' ||
     lower.includes('write') ||
     lower.includes('edit') ||
     lower.includes('delete')
@@ -66,16 +207,41 @@ export function inferToolPermission(toolName: string): ToolPermissionBadge {
     return 'WRITE';
   }
   if (
+    lower === 'run_command' ||
+    lower === 'run_python' ||
     lower === 'bash' ||
     lower === 'exec' ||
     lower === 'shell' ||
     lower === 'python' ||
-    lower.includes('run') ||
+    lower.includes('run_') ||
     lower.includes('exec')
   ) {
     return 'EXEC';
   }
   return 'READ';
+}
+
+export function parsePlanProposal(rawArgs: string): ParsedPlanProposal | null {
+  try {
+    const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+    const title = typeof parsed.title === 'string' ? parsed.title.trim() : '';
+    const rawSteps = Array.isArray(parsed.steps) ? parsed.steps : [];
+    const steps = rawSteps
+      .map((s) => (typeof s === 'string' ? s.trim() : String(s ?? '').trim()))
+      .filter(Boolean);
+    const rawRisks = Array.isArray(parsed.risks) ? parsed.risks : [];
+    const risks = rawRisks
+      .map((r) => (typeof r === 'string' ? r.trim() : String(r ?? '').trim()))
+      .filter(Boolean);
+    if (!title && steps.length === 0) return null;
+    return {
+      title: title || '执行方案审批',
+      steps,
+      risks,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function summarizeToolArgs(toolName: string, rawArgs: string): string {
@@ -87,7 +253,23 @@ export function summarizeToolArgs(toolName: string, rawArgs: string): string {
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       return `${toolName}  ${trimmed.slice(0, 96)}`;
     }
-    const preferredKeys = ['pattern', 'query', 'path', 'file_path', 'glob', 'command', 'url'];
+    if (Array.isArray(parsed.argv) && parsed.argv.length > 0) {
+      const cmd = parsed.argv.map((x) => String(x)).join(' ');
+      return `${toolName}  ${cmd.length > 72 ? `${cmd.slice(0, 72)}…` : cmd}`;
+    }
+    const preferredKeys = [
+      'title',
+      'agent_role',
+      'pattern',
+      'query',
+      'path',
+      'file_path',
+      'glob',
+      'command',
+      'url',
+      'name',
+      'task',
+    ];
     const parts: string[] = [];
     for (const key of preferredKeys) {
       const val = parsed[key];
@@ -142,9 +324,12 @@ export function mergeSortedEvents(
   return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
 }
 
+const CHILD_SESSION_REGEX = /child_session_id=([0-9a-fA-F-]{8,64})/;
+
 export interface ProjectOptions {
   contextWindow?: number;
   defaultModel?: string;
+  initialGoalProgress?: GoalProgressSnapshot | null;
 }
 
 export function projectSessionUiState(
@@ -194,21 +379,21 @@ export function projectSessionUiState(
     }
   }
 
-  // Pass 2: fold active events into RenderTurn[], CompactionDivider[], and waterline metrics.
+  // Pass 2: fold active events into RenderTurn[], CompactionDivider[], citations, and Goal/Plan state.
   const streamItems: StreamItem[] = [];
   const turns: RenderTurn[] = [];
   const toolIndex = new Map<string, ToolCallItem>();
+  const citationsByChunkId: Record<string, RagCitation> = {};
+  let lastActiveSubagentCall: ToolCallItem | null = null;
 
   let currentTurn: RenderTurn | null = null;
   let currentStep: AssistantStepBlock | null = null;
   let currentMode = 'standard';
   let stepCounter = 0;
 
-  // Reasoning timing tracking for the active streaming step
   let reasoningStartMs: number | null = null;
   let reasoningEndMs: number | null = null;
 
-  // Waterline / Usage tracking
   let latestPromptTokens = 0;
   let latestCachedTokens = 0;
   let latestCompletionTokens = 0;
@@ -219,11 +404,13 @@ export function projectSessionUiState(
   let hasUsage = false;
   let isWaterlineEstimated = false;
 
-  // Status tracking
   let turnActive = false;
   let sawErrorInTurn = false;
   let lastTurnStoppedReason: string | null = null;
   const unresolvedApprovals = new Set<string>();
+  let planApproved = false;
+  let goalCompleted = Boolean(options.initialGoalProgress?.completed);
+  let goalProgress: GoalProgressSnapshot | null = options.initialGoalProgress ?? null;
 
   const stopCurrentStepStreaming = (): void => {
     if (currentStep) {
@@ -434,11 +621,20 @@ export function projectSessionUiState(
           isError: false,
           artifacts: [],
           uiDiff: null,
+          citations: [],
           approvalReason: null,
           approvalPermission: null,
+          childSessionId: null,
+          subagentAgent: null,
+          subagentSteps: null,
+          subagentTokens: null,
+          planProposal: toolName === 'submit_plan' ? parsePlanProposal(argsRaw) : null,
         };
         step.toolCalls.push(item);
         toolIndex.set(callId, item);
+        if (toolName === 'subagent') {
+          lastActiveSubagentCall = item;
+        }
         break;
       }
 
@@ -464,8 +660,14 @@ export function projectSessionUiState(
             isError: false,
             artifacts: [],
             uiDiff: null,
+            citations: [],
             approvalReason: ev.data.reason ?? null,
             approvalPermission: ev.data.permission ?? null,
+            childSessionId: null,
+            subagentAgent: null,
+            subagentSteps: null,
+            subagentTokens: null,
+            planProposal: toolName === 'submit_plan' ? parsePlanProposal(argsRaw) : null,
           };
           step.toolCalls.push(item);
           toolIndex.set(callId, item);
@@ -473,6 +675,9 @@ export function projectSessionUiState(
           item.status = 'awaiting_approval';
           item.approvalReason = ev.data.reason ?? null;
           item.approvalPermission = ev.data.permission ?? null;
+          if (item.name === 'submit_plan' && !item.planProposal) {
+            item.planProposal = parsePlanProposal(item.argumentsRaw);
+          }
         }
         unresolvedApprovals.add(callId);
         turnActive = false;
@@ -482,10 +687,58 @@ export function projectSessionUiState(
         break;
       }
 
+      case EVENT_TYPES.SUBAGENT_START: {
+        const childId = ev.data.child_session_id ?? ev.data.subagent_session_id ?? null;
+        const agent = ev.data.agent ?? ev.data.agent_role ?? null;
+        if (lastActiveSubagentCall && childId) {
+          lastActiveSubagentCall.childSessionId = childId;
+          lastActiveSubagentCall.subagentAgent = agent;
+        }
+        break;
+      }
+
+      case EVENT_TYPES.SUBAGENT_END: {
+        const childId = ev.data.child_session_id ?? ev.data.subagent_session_id ?? null;
+        const agent = ev.data.agent ?? null;
+        const steps = typeof ev.data.steps === 'number' ? ev.data.steps : null;
+        const tokens =
+          typeof ev.data.usage?.total_tokens === 'number' ? ev.data.usage.total_tokens : null;
+        const target =
+          (childId
+            ? Array.from(toolIndex.values()).find((t) => t.childSessionId === childId)
+            : null) ?? lastActiveSubagentCall;
+        if (target) {
+          if (childId) target.childSessionId = childId;
+          if (agent) target.subagentAgent = agent;
+          if (steps !== null) target.subagentSteps = steps;
+          if (tokens !== null) target.subagentTokens = tokens;
+        }
+        break;
+      }
+
       case EVENT_TYPES.TOOL_RESULT: {
         const callId = ev.data.tool_call_id;
         unresolvedApprovals.delete(callId);
+        const citations = Array.isArray(ev.data.citations) ? ev.data.citations : [];
+        for (const c of citations) {
+          if (c && typeof c.chunk_id === 'string' && c.chunk_id) {
+            citationsByChunkId[c.chunk_id] = c;
+          }
+        }
+
+        if (ev.data.name === 'submit_plan' && !ev.data.is_error) {
+          planApproved = true;
+        }
+        if (ev.data.name === 'complete_goal' && !ev.data.is_error) {
+          goalCompleted = true;
+        }
+
         let item = toolIndex.get(callId);
+        const resultContent = ev.data.content ?? '';
+        const regexChildMatch =
+          ev.data.name === 'subagent' ? CHILD_SESSION_REGEX.exec(resultContent) : null;
+        const fallbackChildId = regexChildMatch?.[1] ?? null;
+
         if (!item) {
           const step = ensureStep();
           item = {
@@ -499,12 +752,18 @@ export function projectSessionUiState(
             startedAtMs: ev.time_ms,
             endedAtMs: ev.time_ms,
             durationMs: 0,
-            resultContent: ev.data.content ?? '',
+            resultContent,
             isError: Boolean(ev.data.is_error),
             artifacts: Array.isArray(ev.data.artifacts) ? ev.data.artifacts : [],
             uiDiff: ev.data.ui_diff ?? null,
+            citations,
             approvalReason: null,
             approvalPermission: null,
+            childSessionId: fallbackChildId,
+            subagentAgent: null,
+            subagentSteps: null,
+            subagentTokens: null,
+            planProposal: null,
           };
           step.toolCalls.push(item);
           toolIndex.set(callId, item);
@@ -512,16 +771,26 @@ export function projectSessionUiState(
           item.status = ev.data.is_error ? 'error' : 'success';
           item.endedAtMs = ev.time_ms;
           item.durationMs = Math.max(0, ev.time_ms - item.startedAtMs);
-          item.resultContent = ev.data.content ?? '';
+          item.resultContent = resultContent;
           item.isError = Boolean(ev.data.is_error);
           item.artifacts = Array.isArray(ev.data.artifacts) ? ev.data.artifacts : [];
           item.uiDiff = ev.data.ui_diff ?? null;
+          item.citations = citations;
+          if (!item.childSessionId && fallbackChildId) {
+            item.childSessionId = fallbackChildId;
+          }
         }
         break;
       }
 
       case EVENT_TYPES.STEP_END: {
         stopCurrentStepStreaming();
+        if (ev.data.goal_progress) {
+          goalProgress = ev.data.goal_progress;
+          if (ev.data.goal_progress.completed) {
+            goalCompleted = true;
+          }
+        }
         break;
       }
 
@@ -560,7 +829,6 @@ export function projectSessionUiState(
           timeMs: ev.time_ms,
         };
         streamItems.push({ kind: 'compaction', compaction: divider });
-        // Estimate compacted waterline until the next llm/usage arrives.
         const estimatedSummaryTokens = Math.max(256, Math.ceil(summary.length / 4) + 512);
         latestPromptTokens =
           latestPromptTokens > 0
@@ -603,6 +871,12 @@ export function projectSessionUiState(
         if (lastTurnStoppedReason === 'error') {
           sawErrorInTurn = true;
         }
+        if (ev.data.goal_progress) {
+          goalProgress = ev.data.goal_progress;
+          if (ev.data.goal_progress.completed) {
+            goalCompleted = true;
+          }
+        }
         stopCurrentStepStreaming();
         if (currentTurn) {
           currentTurn.isRunning = false;
@@ -616,10 +890,12 @@ export function projectSessionUiState(
     }
   }
 
-  // Derive terminal session status strictly from the event log.
   let derivedStatus: SessionStatus = 'idle';
   const pendingApprovalCallId =
-    unresolvedApprovals.size > 0 ? Array.from(unresolvedApprovals)[0] ?? null : null;
+    unresolvedApprovals.size > 0 ? (Array.from(unresolvedApprovals)[0] ?? null) : null;
+  const pendingApprovalItem =
+    pendingApprovalCallId !== null ? (toolIndex.get(pendingApprovalCallId) ?? null) : null;
+  const isPlanPendingApproval = pendingApprovalItem?.name === 'submit_plan';
 
   if (pendingApprovalCallId !== null) {
     derivedStatus = 'awaiting_approval';
@@ -669,6 +945,12 @@ export function projectSessionUiState(
     latestSeq,
     canRollback,
     pendingApprovalCallId,
+    pendingApprovalItem,
+    isPlanPendingApproval,
+    planApproved,
+    goalProgress,
+    goalCompleted,
+    citationsByChunkId,
     activeModel,
     stepCount: stepCounter,
   };

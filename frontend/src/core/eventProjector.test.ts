@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionEvent } from '@/types/events';
-import { projectSessionUiState } from './eventProjector';
+import { projectSessionUiState, resolveModelParamWarnings } from './eventProjector';
 
 function ev<T extends SessionEvent['type']>(
   seq: number,
@@ -171,5 +171,149 @@ describe('eventProjector (pure deterministic projection)', () => {
     expect(state.derivedStatus).toBe('idle');
     expect(state.turns[0]?.isRunning).toBe(false);
     expect(state.canRollback).toBe(true);
+  });
+
+  it('projects Plan approval proposals, Goal progress, Subagent links, and RAG citations', () => {
+    const events: SessionEvent[] = [
+      ev(0, 'session/start', { mode: 'plan' }),
+      ev(1, 'user/message', { content: 'Design experiment' }),
+      ev(2, 'turn/start', { turn_id: 't1', mode: 'plan' }),
+      ev(3, 'step/start', { step: 0 }),
+      ev(4, 'tool/call', {
+        tool_call_id: 'plan-1',
+        name: 'submit_plan',
+        arguments: JSON.stringify({
+          title: 'Benchmark Pipeline',
+          steps: ['Index corpus', 'Run eval'],
+          risks: ['High latency'],
+        }),
+      }),
+      ev(5, 'tool/approval', {
+        tool_call_id: 'plan-1',
+        name: 'submit_plan',
+        arguments: JSON.stringify({
+          title: 'Benchmark Pipeline',
+          steps: ['Index corpus', 'Run eval'],
+          risks: ['High latency'],
+        }),
+        reason: 'Approve plan to unlock write/exec',
+      }),
+    ];
+
+    const pendingPlan = projectSessionUiState(events);
+    expect(pendingPlan.isPlanPendingApproval).toBe(true);
+    expect(pendingPlan.pendingApprovalItem?.planProposal?.title).toBe('Benchmark Pipeline');
+    expect(pendingPlan.pendingApprovalItem?.planProposal?.steps).toEqual(['Index corpus', 'Run eval']);
+    expect(pendingPlan.planApproved).toBe(false);
+
+    const completed = projectSessionUiState([
+      ...events,
+      ev(6, 'tool/result', {
+        tool_call_id: 'plan-1',
+        name: 'submit_plan',
+        content: 'Plan approved',
+        is_error: false,
+      }),
+      ev(7, 'tool/call', {
+        tool_call_id: 'kb-1',
+        name: 'kb_search',
+        arguments: '{"query":"RRF"}',
+      }),
+      ev(8, 'tool/result', {
+        tool_call_id: 'kb-1',
+        name: 'kb_search',
+        content: '[ref:chk_01 | paper.md | p.2 | L10-L20]',
+        is_error: false,
+        citations: [
+          {
+            chunk_id: 'chk_01',
+            doc_name: 'paper.md',
+            page_no: 2,
+            parsed_path: '.parsed/paper.md',
+            start_line: 10,
+            end_line: 20,
+            snippet: 'Hybrid RAG combines BM25 and vector recall via RRF.',
+            vector_score: 0.88,
+            fts_score: 0.72,
+            rrf_score: 0.032,
+            rerank_score: 0.94,
+          },
+        ],
+      }),
+      ev(9, 'tool/call', {
+        tool_call_id: 'sub-1',
+        name: 'subagent',
+        arguments: '{"agent_role":"analyst","task":"check table"}',
+      }),
+      ev(10, 'subagent/start', {
+        child_session_id: 'child-uuid-1234',
+        agent: 'analyst',
+        task: 'check table',
+      }),
+      ev(11, 'subagent/end', {
+        child_session_id: 'child-uuid-1234',
+        agent: 'analyst',
+        steps: 3,
+        timed_out: false,
+        usage: { total_tokens: 1800 },
+      }),
+      ev(12, 'tool/result', {
+        tool_call_id: 'sub-1',
+        name: 'subagent',
+        content: 'Subagent finished',
+        is_error: false,
+      }),
+      ev(13, 'tool/call', {
+        tool_call_id: 'goal-1',
+        name: 'complete_goal',
+        arguments: '{"summary":"All verified"}',
+      }),
+      ev(14, 'tool/result', {
+        tool_call_id: 'goal-1',
+        name: 'complete_goal',
+        content: 'Goal completed: All verified',
+        is_error: false,
+        stops_turn: true,
+      }),
+      ev(15, 'turn/end', {
+        turn_id: 't1',
+        stop_reason: 'tool_stop',
+        goal_progress: {
+          steps_used: 4,
+          max_steps: 25,
+          cost_usd: 0.04,
+          max_cost_usd: 1.0,
+          consecutive_errors: 0,
+          max_consecutive_errors: 3,
+          completed: true,
+          tripped_breaker: null,
+        },
+      }),
+    ]);
+
+    expect(completed.planApproved).toBe(true);
+    expect(completed.goalCompleted).toBe(true);
+    expect(completed.goalProgress?.steps_used).toBe(4);
+    expect(completed.citationsByChunkId['chk_01']?.parsed_path).toBe('.parsed/paper.md');
+    const subCall = completed.turns[0]?.steps[0]?.toolCalls.find((t) => t.id === 'sub-1');
+    expect(subCall?.childSessionId).toBe('child-uuid-1234');
+    expect(subCall?.subagentSteps).toBe(3);
+    expect(subCall?.subagentTokens).toBe(1800);
+  });
+
+  it('surfaces ParameterResolver warnings for incompatible model parameters', () => {
+    const o3Warnings = resolveModelParamWarnings('o3-mini', {
+      temperature: 0.7,
+      max_tokens: 4096,
+    });
+    expect(o3Warnings.map((w) => `${w.param}:${w.action}`)).toEqual([
+      'temperature:stripped',
+      'max_tokens:renamed',
+    ]);
+
+    const dsWarnings = resolveModelParamWarnings('deepseek-chat', {}, 'high');
+    expect(dsWarnings.map((w) => `${w.param}:${w.action}`)).toEqual([
+      'reasoning_effort:stripped',
+    ]);
   });
 });

@@ -1,12 +1,15 @@
 /**
  * Backend REST & Inspector API contract types.
- * Strictly aligned with backend/schemas/{auth,projects,sessions}.py.
+ * Strictly aligned with backend/schemas/{auth,projects,sessions,kb,runtime_configs}.py.
  */
 
-import type { SessionEvent, UserAttachment } from './events';
+import type { GoalProgressSnapshot, RagCitation, SessionEvent, UserAttachment } from './events';
 
 export type ExecutionMode = 'standard' | 'plan' | 'goal';
 export type SessionStatus = 'idle' | 'running' | 'awaiting_approval' | 'error';
+
+export type CitationOut = RagCitation;
+export type GoalProgressOut = GoalProgressSnapshot;
 
 /* --- Auth & Account (backend/schemas/auth.py) --- */
 
@@ -132,7 +135,87 @@ export interface UploadResponse {
   parsed_path: string | null;
 }
 
+/* --- Hybrid RAG KB (backend/schemas/kb.py) --- */
+
+export interface KBIndexResponse {
+  project_id: string;
+  docs_indexed: number;
+  chunks_indexed: number;
+  rag_enabled: boolean;
+}
+
+export interface KBSearchRequest {
+  query: string;
+  top_k?: number;
+}
+
+export interface KBSearchResponse {
+  project_id: string;
+  query: string;
+  citations: CitationOut[];
+}
+
+/* --- Runtime Skills & Configs (backend/schemas/runtime_configs.py) --- */
+
+export interface SkillItemOut {
+  name: string;
+  description: string;
+  mode: string;
+  triggers: string[];
+  source_path: string;
+  scripts: string[];
+  references: string[];
+}
+
+export interface SkillDiagnosticOut {
+  path: string;
+  line_no: number;
+  message: string;
+}
+
+export interface SkillsScanResponse {
+  skills: SkillItemOut[];
+  diagnostics: SkillDiagnosticOut[];
+}
+
+export type RuntimeConfigKind = 'character' | 'preset' | 'lorebook' | 'mcp_server';
+
+export interface RuntimeConfigCreate {
+  kind: RuntimeConfigKind;
+  name: string;
+  is_public?: boolean;
+  enabled?: boolean;
+  payload?: Record<string, unknown>;
+}
+
+export interface RuntimeConfigUpdate {
+  name?: string;
+  is_public?: boolean;
+  enabled?: boolean;
+  payload?: Record<string, unknown>;
+}
+
+export interface RuntimeConfigOut {
+  id: string;
+  owner_id: string;
+  kind: RuntimeConfigKind | string;
+  name: string;
+  is_public: boolean;
+  enabled: boolean;
+  payload: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
 /* --- Sessions & Inspector (backend/schemas/sessions.py) --- */
+
+export interface GoalContractPayload {
+  objective: string;
+  acceptance_criteria: string[];
+  max_steps: number;
+  max_cost_usd: number;
+  max_consecutive_errors: number;
+}
 
 export interface SessionCreate {
   project_id: string;
@@ -175,6 +258,7 @@ export interface SessionOut {
 export interface SessionDetailOut extends SessionOut {
   usage: SessionUsageSummary;
   latest_seq: number;
+  goal_progress: GoalProgressOut | null;
 }
 
 export interface SendMessageRequest {
@@ -183,6 +267,22 @@ export interface SendMessageRequest {
   mode?: ExecutionMode;
   model_overrides?: Record<string, unknown>;
   api_key_id?: string;
+  goal_contract?: GoalContractPayload;
+}
+
+export interface CompactRequest {
+  keep_hint?: string;
+  api_key_id?: string;
+}
+
+export interface CompactResponse {
+  session_id: string;
+  compacted: boolean;
+  tier: 'none' | 'l1' | 'l2';
+  covers_to_seq: number;
+  pruned_count: number;
+  estimated_saved_tokens: number;
+  summary: string;
 }
 
 export interface ApprovalRequest {

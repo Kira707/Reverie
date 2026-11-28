@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { ExecutionMode } from '@/types/api';
-import type { InspectorTab, ThemeMode } from '@/types/ui';
+import type { InspectorTab, PreviewAnchor, ThemeMode } from '@/types/ui';
 
 const THEME_STORAGE_KEY = 'reverie-theme';
 
@@ -42,6 +42,11 @@ interface UiState {
   inspectorPulse: boolean;
   byokModalOpen: boolean;
   newProjectModalOpen: boolean;
+  kbModalOpen: boolean;
+  previewAnchor: PreviewAnchor | null;
+  dismissedErrorAuraSeq: number;
+  goalCompletedAuraActive: boolean;
+  composerFocusNonce: number;
   toast: ToastNotice | null;
 
   setTheme: (theme: ThemeMode) => void;
@@ -56,15 +61,22 @@ interface UiState {
   toggleRight: () => void;
   setInspectorTab: (tab: InspectorTab) => void;
   openInspectorTab: (tab: InspectorTab) => void;
+  openFilePreview: (path: string, startLine?: number, endLine?: number) => void;
+  clearPreviewAnchor: () => void;
   triggerInspectorPulse: () => void;
   setByokModalOpen: (open: boolean) => void;
   setNewProjectModalOpen: (open: boolean) => void;
+  setKbModalOpen: (open: boolean) => void;
+  dismissErrorAura: (seq: number) => void;
+  triggerGoalCompletedAura: () => void;
+  requestComposerFocus: () => void;
   showToast: (text: string, tone?: 'info' | 'success' | 'error') => void;
   clearToast: () => void;
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let pulseTimer: ReturnType<typeof setTimeout> | null = null;
+let goalAuraTimer: ReturnType<typeof setTimeout> | null = null;
 
 export const useUiStore = create<UiState>((set, get) => ({
   theme: readInitialTheme(),
@@ -77,6 +89,11 @@ export const useUiStore = create<UiState>((set, get) => ({
   inspectorPulse: false,
   byokModalOpen: false,
   newProjectModalOpen: false,
+  kbModalOpen: false,
+  previewAnchor: null,
+  dismissedErrorAuraSeq: -1,
+  goalCompletedAuraActive: false,
+  composerFocusNonce: 0,
   toast: null,
 
   setTheme: (theme) => {
@@ -129,6 +146,20 @@ export const useUiStore = create<UiState>((set, get) => ({
 
   openInspectorTab: (tab) => set({ rightOpen: true, inspectorTab: tab }),
 
+  openFilePreview: (path, startLine, endLine) =>
+    set({
+      rightOpen: true,
+      inspectorTab: 'files',
+      previewAnchor: {
+        path,
+        startLine,
+        endLine,
+        token: Date.now(),
+      },
+    }),
+
+  clearPreviewAnchor: () => set({ previewAnchor: null }),
+
   triggerInspectorPulse: () => {
     if (pulseTimer) clearTimeout(pulseTimer);
     set({ inspectorPulse: true });
@@ -137,6 +168,17 @@ export const useUiStore = create<UiState>((set, get) => ({
 
   setByokModalOpen: (open) => set({ byokModalOpen: open }),
   setNewProjectModalOpen: (open) => set({ newProjectModalOpen: open }),
+  setKbModalOpen: (open) => set({ kbModalOpen: open }),
+
+  dismissErrorAura: (seq) => set({ dismissedErrorAuraSeq: seq }),
+
+  triggerGoalCompletedAura: () => {
+    if (goalAuraTimer) clearTimeout(goalAuraTimer);
+    set({ goalCompletedAuraActive: true });
+    goalAuraTimer = setTimeout(() => set({ goalCompletedAuraActive: false }), 4000);
+  },
+
+  requestComposerFocus: () => set((s) => ({ composerFocusNonce: s.composerFocusNonce + 1 })),
 
   showToast: (text, tone = 'info') => {
     if (toastTimer) clearTimeout(toastTimer);
