@@ -181,8 +181,9 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
             assert r_skills.status_code == 200
             sk_body = r_skills.json()
             assert {s["name"] for s in sk_body["skills"]} >= {
-                "academic-literature-review",
-                "scientific-plotting",
+                "codebase-architecture-audit",
+                "structured-research-synthesis",
+                "data-analysis-report",
             }
             assert any(d["path"] == "malformed.md" and d["line_no"] >= 2 for d in sk_body["diagnostics"])
 
@@ -221,11 +222,11 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
             r_p1 = await client.post(
                 f"/api/sessions/{plan_sid}/messages",
                 headers=headers,
-                json={"content": "Plan how to build a chart"},
+                json={"content": "Plan data analysis to build a chart"},
             )
             evs_p1 = _parse_sse(r_p1.text)
             assert any(e["type"] == "context/injected" and e["data"]["key"] == "Color Palette" for e in evs_p1)
-            assert any(e["type"] == "context/injected" and e["data"]["key"] == "scientific-plotting" for e in evs_p1)
+            assert any(e["type"] == "context/injected" and e["data"]["key"] == "data-analysis-report" for e in evs_p1)
             assert any(e["type"] == "tool/result" and e["data"]["tool_call_id"] == "p_bad_w" and e["data"]["is_error"] for e in evs_p1)
             assert any(e["type"] == "tool/approval" and e["data"]["tool_call_id"] == "p_submit" for e in evs_p1)
             assert (await client.get(f"/api/sessions/{plan_sid}")).json()["status"] == "awaiting_approval"
@@ -251,8 +252,13 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
             assert [a["path"] for a in py_res["data"]["artifacts"]] == [".artifacts/m2_plot.svg"]
             assert (await client.get(f"/api/sessions/{plan_sid}")).json()["status"] == "idle"
 
-            # 4. Enable Hybrid RAG on project via /kb/index, then run Scenario B (Goal + kb_search + subagent).
-            assert (await client.post(f"/api/projects/{project_id}/kb/index", headers=headers)).status_code == 200
+            # 4. Silently index Hybrid RAG infrastructure via RAGService, then run Scenario B (Goal + kb_search + subagent).
+            import uuid
+
+            async with db.session_factory() as db_sess:
+                await app.state.rag_service.index_project(
+                    db_sess, uuid.UUID(r_reg.json()["user"]["id"]), uuid.UUID(project_id)
+                )
 
             goal_sid = (
                 await client.post(

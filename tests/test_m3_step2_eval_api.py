@@ -117,11 +117,29 @@ async def test_eval_dashboard_api_endpoints_and_security(tmp_path: Path) -> None
         s.add(InviteCode(code_hash=hash_invite_code("INV-EVAL"), initial_quota_usd=5, max_uses=2))
         await s.commit()
 
+    # Default user-facing app keeps eval API disabled (404).
+    default_app = create_app(
+        settings=Settings(
+            env="test",
+            data_dir=tmp_path / "ws_default",
+            eval_runs_dirs=[runs_root],
+        ),
+        db=db,
+        coordinator=InMemoryCoordinator(),
+        enable_process_pool=False,
+    )
+    async with default_app.router.lifespan_context(default_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=default_app), base_url="http://testserver"
+        ) as default_client:
+            assert (await default_client.get("/api/eval/runs")).status_code == 404
+
     app = create_app(
         settings=Settings(
             env="test",
             data_dir=tmp_path / "ws",
             eval_runs_dirs=[runs_root],
+            enable_eval_api=True,
         ),
         db=db,
         coordinator=InMemoryCoordinator(),

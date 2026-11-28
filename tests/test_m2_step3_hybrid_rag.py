@@ -90,25 +90,32 @@ async def test_hybrid_rag_index_search_citations_and_kb_tool(tmp_path: Path) -> 
             assert r_reg.status_code == 201
             headers = {"X-CSRF-Token": r_reg.json()["csrf_token"]}
             project_id = (await client.get("/api/projects")).json()[0]["id"]
+            user_id = r_reg.json()["user"]["id"]
 
-            # 1. Index the pre-seeded Reverie paper workspace via /kb/index.
-            r_idx = await client.post(
-                f"/api/projects/{project_id}/kb/index", headers=headers
-            )
-            assert r_idx.status_code == 200, r_idx.text
-            idx_body = r_idx.json()
-            assert idx_body["docs_indexed"] >= 1
-            assert idx_body["chunks_indexed"] >= 1
-            assert idx_body["rag_enabled"] is True
+            # 0. Verify RAG debug HTTP endpoints are no longer exposed to frontend.
+            assert (await client.post(f"/api/projects/{project_id}/kb/index", headers=headers)).status_code == 404
+            assert (
+                await client.post(
+                    f"/api/projects/{project_id}/kb/search",
+                    headers=headers,
+                    json={"query": "prefix cache", "top_k": 3},
+                )
+            ).status_code == 404
 
-            # 2. Query /kb/search debug endpoint and verify full 11-field citation contract.
-            r_search = await client.post(
-                f"/api/projects/{project_id}/kb/search",
-                headers=headers,
-                json={"query": "prefix cache hit rate 94.2%", "top_k": 3},
-            )
-            assert r_search.status_code == 200, r_search.text
-            citations = r_search.json()["citations"]
+            # 1. Silently index the pre-seeded workspace via backend RAGService infrastructure.
+            import uuid
+
+            async with db.session_factory() as db_sess:
+                docs_indexed, chunks_indexed, rag_enabled = await app.state.rag_service.index_project(
+                    db_sess, uuid.UUID(user_id), uuid.UUID(project_id)
+                )
+            assert docs_indexed >= 1
+            assert chunks_indexed >= 1
+            assert rag_enabled is True
+
+            # 2. Query backend RAGService and verify full 11-field citation contract.
+            chunks = await app.state.rag_service.search(project_id, "prefix cache hit rate 94.2%", 3)
+            citations = [c.to_citation_dict() for c in chunks]
             assert len(citations) >= 1
             top = citations[0]
             assert _REQUIRED_CITATION_KEYS <= set(top.keys())
@@ -144,26 +151,5 @@ async def test_hybrid_rag_index_search_citations_and_kb_tool(tmp_path: Path) -> 
             assert not out.is_error
             assert f"[ref:{out.citations[0]['chunk_id']}" in out.content
             assert _REQUIRED_CITATION_KEYS <= set(out.citations[0].keys())
-
-            # 4. Verify another user cannot query this project's KB (404 isolation).
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
-            ) as other_client:
-                r_other = await other_client.post(
-                    "/api/auth/register",
-                    json={
-                        "username": "otheruser",
-                        "email": "other@reverie.dev",
-                        "password": "StrongPassword123!",
-                        "invite_code": "INV-RAG",
-                    },
-                )
-                other_headers = {"X-CSRF-Token": r_other.json()["csrf_token"]}
-                r_forbid = await other_client.post(
-                    f"/api/projects/{project_id}/kb/search",
-                    headers=other_headers,
-                    json={"query": "prefix cache"},
-                )
-                assert r_forbid.status_code == 404
 
     await db.dispose()

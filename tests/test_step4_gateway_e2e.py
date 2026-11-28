@@ -185,13 +185,13 @@ async def test_full_m1_backend_gateway_flow(tmp_path: Path) -> None:
 
             headers = {"X-CSRF-Token": csrf_token}
 
-            # 2. Verify pre-seeded demo paper project exists out of the box.
+            # 2. Verify pre-seeded default project exists out of the box.
             r_projs = await client.get("/api/projects")
             assert r_projs.status_code == 200
             projects = r_projs.json()
             assert len(projects) == 1
             project_id = projects[0]["id"]
-            assert projects[0]["name"] == "Reverie Paper Demo"
+            assert projects[0]["is_default"] is True
 
             # 3. Upload a real PDF and verify companion Markdown + catalog.json generation.
             pdf_bytes = _make_sample_pdf_bytes("Reverie Companion PDF Test Content 2026")
@@ -219,12 +219,9 @@ async def test_full_m1_backend_gateway_flow(tmp_path: Path) -> None:
             )
             assert r_bad_path.status_code == 400
 
-            # Project ZIP archive export.
+            # One-click ZIP archive endpoint has been intentionally removed (404).
             r_zip = await client.get(f"/api/projects/{project_id}/files/archive")
-            assert r_zip.status_code == 200
-            with zipfile.ZipFile(io.BytesIO(r_zip.content)) as zf:
-                assert ".parsed/catalog.json" in zf.namelist()
-                assert ".parsed/sample_study.md" in zf.namelist()
+            assert r_zip.status_code == 404
 
             # 4. Create session and run multi-step autonomous retrieval over SSE.
             r_sess = await client.post(
@@ -335,30 +332,32 @@ async def test_full_m1_backend_gateway_flow(tmp_path: Path) -> None:
             assert usage["child_session_count"] == 1
             assert usage["total_tokens"] == (340 + 660 + 830) + 150
 
-            # 8. Send second turn, then Rollback via tombstone and verify prompt-view + event immutability.
+            # 8. Send second turn, verify rollback endpoint is removed (404) & duplicate preserves full context.
             r_sse2 = await client.post(
                 f"/api/sessions/{session_id}/messages",
                 headers=headers,
-                json={"content": "Wrong follow-up question"},
+                json={"content": "Follow-up question"},
             )
             assert r_sse2.status_code == 200
-            r_page_before = await client.get(f"/api/sessions/{session_id}/events/page", params={"limit": 200})
-            count_before = r_page_before.json()["total_count"]
-
             r_rb = await client.post(f"/api/sessions/{session_id}/rollback", headers=headers)
-            assert r_rb.status_code == 200
-            assert r_rb.json()["restored_user_text"] == "Wrong follow-up question"
+            assert r_rb.status_code == 404
 
-            # Event log is append-only (count strictly grew by 1 tombstone event).
-            r_page_after = await client.get(f"/api/sessions/{session_id}/events/page", params={"limit": 200})
-            assert r_page_after.json()["total_count"] == count_before + 1
+            r_dup = await client.post(f"/api/sessions/{session_id}/duplicate", headers=headers)
+            assert r_dup.status_code == 201
+            dup_id = r_dup.json()["id"]
+            assert r_dup.json()["project_id"] == project_id
 
-            # Prompt view excludes rolled-back turn and preserves frozen static prefix block.
+            # Prompt view preserves static system block.
             r_pv = await client.get(f"/api/sessions/{session_id}/prompt-view")
             assert r_pv.status_code == 200
             pv = r_pv.json()
             assert pv["blocks"][0]["category"] == "system_core"
-            assert all("Wrong follow-up" not in str(m.get("content") or "") for m in pv["messages"])
+            assert any("Follow-up question" in str(m.get("content") or "") for m in pv["messages"])
+
+            # Duplicated session retains complete context including turn 2.
+            r_dup_pv = await client.get(f"/api/sessions/{dup_id}/prompt-view")
+            assert r_dup_pv.status_code == 200
+            assert any("Follow-up question" in str(m.get("content") or "") for m in r_dup_pv.json()["messages"])
 
             # 9. Reconnect replay via after_seq and status reconciliation after simulated crash.
             r_replay = await client.get(f"/api/sessions/{session_id}/stream", params={"after_seq": fork_seq})

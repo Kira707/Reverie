@@ -71,13 +71,16 @@ class _ScriptedModel:
 
 
 async def test_skills_hot_scan_diagnostics_load_skill_and_tail_injection(tmp_path: Path) -> None:
-    # Builtin preset skills (>=2 high-quality skills) must scan cleanly with 0 diagnostics.
+    # Builtin preset skills (3 general-purpose skills) must scan cleanly with 0 diagnostics.
     builtin_scan = scan_skills()
     names = [s.name for s in builtin_scan.skills]
-    assert "academic-literature-review" in names
-    assert "scientific-plotting" in names
+    assert "codebase-architecture-audit" in names
+    assert "structured-research-synthesis" in names
+    assert "data-analysis-report" in names
+    assert "academic-literature-review" not in names
+    assert "scientific-plotting" not in names
     assert builtin_scan.diagnostics == ()
-    assert "academic-literature-review" in build_l1_catalogue(builtin_scan.skills)
+    assert "codebase-architecture-audit" in build_l1_catalogue(builtin_scan.skills)
 
     # Hot-scan reports exact file path & line number for broken YAML frontmatter.
     bad_dir = tmp_path / "skills"
@@ -96,11 +99,11 @@ async def test_skills_hot_scan_diagnostics_load_skill_and_tail_injection(tmp_pat
     reg = build_runtime_registry(include_sandbox=False, include_workflow=True)
     out = await reg.execute(
         "load_skill",
-        json.dumps({"name": "scientific-plotting"}),
+        json.dumps({"name": "data-analysis-report"}),
         ToolContext("s", "p", ws, "c_skill"),
     )
     assert not out.is_error
-    assert (ws / ".skills" / "scientific-plotting" / "scripts" / "plot_template.py").exists()
+    assert (ws / ".skills" / "data-analysis-report" / "scripts" / "profile_csv.py").exists()
 
     # Auto-Inject mode + Character Card V2 Lorebook: injected strictly at tail, never mutating static prefix!
     card = parse_character_card_v2(
@@ -137,10 +140,10 @@ async def test_skills_hot_scan_diagnostics_load_skill_and_tail_injection(tmp_pat
         system_prompt="FROZEN_HEAD",
         hooks=bus,
     )
-    evs = [e async for e in run_turn(ctx, "Please plot a chart of prefix cache hit rate")]
+    evs = [e async for e in run_turn(ctx, "Please run data analysis on prefix cache hit rate")]
     inj_events = [e for e in evs if e.type == CONTEXT_INJECTED]
     sources_keys = {(e.data["source"], e.data["key"]) for e in inj_events}
-    assert ("skill", "scientific-plotting") in sources_keys
+    assert ("skill", "data-analysis-report") in sources_keys
     assert ("lorebook", "Reverie Lore") in sources_keys
 
     msgs = derive_messages(await store.read("sess-inj"))
@@ -224,8 +227,8 @@ async def test_subagent_delegation_gates_and_strict_approval(tmp_path: Path) -> 
     reg = build_runtime_registry(
         include_sandbox=True, include_workflow=True, include_rag=True, include_web=True, include_subagent=True
     )
-    # Full 15 builtin tool contracts loaded in deterministic order!
-    assert len(reg.schemas()) == 15
+    # Full 16 builtin tool contracts (including switch_mode) loaded in deterministic order!
+    assert len(reg.schemas()) == 16
 
     # Script: parent delegates -> child tries run_python (StrictApprovalPolicy DENYs!), reads data.txt, replies -> parent finishes.
     model = _ScriptedModel(
