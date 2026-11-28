@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { isNearBottom } from '@/core/streamBatcher';
 import type { FileEntry, ProjectOut } from '@/types/api';
-import type { GoalProgressSnapshot } from '@/types/events';
+import type { GoalProgressSnapshot, RagCitation } from '@/types/events';
 import type { CompactionDividerItem, RenderTurn, StreamItem } from '@/types/ui';
 import { GoalBanner } from './GoalBanner';
 import { HitlApprovalCard } from './HitlApprovalCard';
@@ -89,18 +89,24 @@ interface TurnViewProps {
   turn: RenderTurn;
   primaryPendingApprovalId: string | null;
   isStreaming: boolean;
+  citationsByChunkId: Record<string, RagCitation>;
   onForkAtSeq: (seq: number) => void;
   onSubmitApproval: (callId: string, approved: boolean, reason?: string) => void;
   onPlanRequestModify: (callId: string, feedback: string) => void;
+  onOpenSubagentSession: (childSessionId: string) => void;
+  onOpenFilePreview: (path: string, startLine?: number, endLine?: number) => void;
 }
 
 function TurnView({
   turn,
   primaryPendingApprovalId,
   isStreaming,
+  citationsByChunkId,
   onForkAtSeq,
   onSubmitApproval,
   onPlanRequestModify,
+  onOpenSubagentSession,
+  onOpenFilePreview,
 }: TurnViewProps) {
   const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
 
@@ -192,6 +198,8 @@ function TurnView({
                         key={tc.id}
                         item={tc}
                         onSubmitApproval={onSubmitApproval}
+                        onOpenSubagentSession={onOpenSubagentSession}
+                        onOpenFilePreview={onOpenFilePreview}
                       />
                     );
                   })}
@@ -200,7 +208,11 @@ function TurnView({
 
               {hasText && (
                 <div className="group/msg">
-                  <SafeMarkdown content={step.content} />
+                  <SafeMarkdown
+                    content={step.content}
+                    citationsByChunkId={citationsByChunkId}
+                    onJumpToCitation={onOpenFilePreview}
+                  />
 
                   {canForkStep && (
                     <div className="mt-1.5 flex items-center gap-1.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
@@ -310,6 +322,7 @@ interface MessageStreamProps {
   project: ProjectOut | null;
   projectFiles: FileEntry[];
   streamItems: StreamItem[];
+  citationsByChunkId: Record<string, RagCitation>;
   goalProgress: GoalProgressSnapshot | null;
   showGoalBanner: boolean;
   primaryPendingApprovalId: string | null;
@@ -324,12 +337,15 @@ interface MessageStreamProps {
   onForkAtSeq: (seq: number) => void;
   onSubmitApproval: (callId: string, approved: boolean, reason?: string) => void;
   onPlanRequestModify: (callId: string, feedback: string) => void;
+  onOpenSubagentSession: (childSessionId: string) => void;
+  onOpenFilePreview: (path: string, startLine?: number, endLine?: number) => void;
 }
 
 export function MessageStream({
   project,
   projectFiles,
   streamItems,
+  citationsByChunkId,
   goalProgress,
   showGoalBanner,
   primaryPendingApprovalId,
@@ -344,6 +360,8 @@ export function MessageStream({
   onForkAtSeq,
   onSubmitApproval,
   onPlanRequestModify,
+  onOpenSubagentSession,
+  onOpenFilePreview,
 }: MessageStreamProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
@@ -531,9 +549,12 @@ export function MessageStream({
                     turn={item.turn}
                     primaryPendingApprovalId={primaryPendingApprovalId}
                     isStreaming={isStreaming}
+                    citationsByChunkId={citationsByChunkId}
                     onForkAtSeq={onForkAtSeq}
                     onSubmitApproval={onSubmitApproval}
                     onPlanRequestModify={onPlanRequestModify}
+                    onOpenSubagentSession={onOpenSubagentSession}
+                    onOpenFilePreview={onOpenFilePreview}
                   />
                 ),
               )}

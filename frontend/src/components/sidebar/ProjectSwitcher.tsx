@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, FolderKanban, Plus } from 'lucide-react';
+import { Check, ChevronDown, Database, FolderKanban, Plus } from 'lucide-react';
 import { useProjectStore } from '@/stores/projectStore';
 import { useUiStore } from '@/stores/uiStore';
 
@@ -8,8 +8,8 @@ interface ProjectSwitcherProps {
 }
 
 export function ProjectSwitcher({ onSelectProject }: ProjectSwitcherProps) {
-  const { projects, activeProjectId, filesByProject } = useProjectStore();
-  const { setNewProjectModalOpen } = useUiStore();
+  const { projects, activeProjectId, filesByProject, indexingKb } = useProjectStore();
+  const { setNewProjectModalOpen, setKbModalOpen } = useUiStore();
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -27,12 +27,14 @@ export function ProjectSwitcher({ onSelectProject }: ProjectSwitcherProps) {
   }, [open]);
 
   const ragEnabled = Boolean(activeProject?.rag_enabled);
-  const fileCount = activeProject ? (filesByProject[activeProject.id]?.filter((f) => !f.is_dir).length ?? 0) : 0;
+  const fileCount = activeProject
+    ? (filesByProject[activeProject.id]?.filter((f) => !f.is_dir).length ?? 0)
+    : 0;
 
   return (
     <div
       ref={containerRef}
-      className="relative flex h-[48px] shrink-0 items-center justify-between gap-2 px-3"
+      className="relative flex h-[48px] shrink-0 items-center justify-between gap-1.5 px-2.5"
       style={{ borderBottom: '1px solid var(--border-subtle)' }}
     >
       <button
@@ -54,33 +56,51 @@ export function ProjectSwitcher({ onSelectProject }: ProjectSwitcherProps) {
         />
       </button>
 
-      {/* 8px RAG Status Indicator Dot */}
+      {/* 8px RAG Status Indicator Dot (§4.1 #1) */}
       <span
-        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px]"
+        data-testid="rag-status-dot"
+        data-rag-state={indexingKb ? 'indexing' : ragEnabled ? 'ready' : 'basic'}
+        className="flex h-6 w-5 shrink-0 items-center justify-center"
         title={
-          ragEnabled
-            ? `Hybrid RAG 知识库索引已就绪 · ${fileCount} 个文件`
-            : `基础自主检索模式 (glob + grep + read) · ${fileCount} 个文件`
+          indexingKb
+            ? '知识库正在增量解析与向量化构建中…'
+            : ragEnabled
+              ? `Hybrid RAG 知识库索引已就绪 · ${fileCount} 个文件`
+              : `基础自主检索模式 (glob + grep + read) · ${fileCount} 个文件`
         }
       >
         <span
-          className="h-2 w-2 rounded-full"
+          className={`h-2 w-2 rounded-full ${indexingKb ? 'animate-rev-pulse' : ''}`}
           style={
-            ragEnabled
-              ? { backgroundColor: 'var(--accent-emerald-solid)' }
-              : {
-                  backgroundColor: 'transparent',
-                  border: '1.5px solid var(--fg-muted)',
-                }
+            indexingKb
+              ? { backgroundColor: 'var(--accent-cobalt-solid)' }
+              : ragEnabled
+                ? { backgroundColor: 'var(--accent-emerald-solid)' }
+                : {
+                    backgroundColor: 'transparent',
+                    border: '1.5px solid var(--fg-muted)',
+                  }
           }
         />
       </span>
 
+      {/* Knowledge Base & RAG Debugger Modal Trigger */}
+      <button
+        type="button"
+        disabled={!activeProjectId}
+        onClick={() => setKbModalOpen(true)}
+        data-testid="open-kb-modal-btn"
+        title="打开项目知识库与 Hybrid RAG 检索调试台"
+        aria-label="打开项目知识库"
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)] disabled:opacity-40"
+        style={{ color: ragEnabled ? 'var(--accent-emerald-solid)' : 'var(--fg-secondary)' }}
+      >
+        <Database size={14} />
+      </button>
+
       {/* Dropdown Popover */}
       {open && (
-        <div
-          className="optical-popover absolute left-2.5 right-2.5 top-[44px] z-40 rounded-[10px] p-1.5"
-        >
+        <div className="optical-popover absolute left-2.5 right-2.5 top-[44px] z-40 rounded-[10px] p-1.5">
           <div className="px-2 py-1 text-[11px] font-medium" style={{ color: 'var(--fg-muted)' }}>
             项目工作区 ({projects.length})
           </div>
@@ -121,10 +141,7 @@ export function ProjectSwitcher({ onSelectProject }: ProjectSwitcherProps) {
               })
             )}
           </div>
-          <div
-            className="mt-1 pt-1"
-            style={{ borderTop: '1px solid var(--border-subtle)' }}
-          >
+          <div className="mt-1 pt-1" style={{ borderTop: '1px solid var(--border-subtle)' }}>
             <button
               type="button"
               onClick={() => {

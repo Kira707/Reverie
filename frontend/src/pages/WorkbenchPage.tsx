@@ -8,6 +8,7 @@ import { EdgeAuraOverlay } from '@/components/layout/EdgeAuraOverlay';
 import { ThreePaneShell } from '@/components/layout/ThreePaneShell';
 import { ApiKeysByokModal } from '@/components/settings/ApiKeysByokModal';
 import { NewProjectModal } from '@/components/settings/NewProjectModal';
+import { KbModal } from '@/components/sidebar/KbModal';
 import { ProjectSwitcher } from '@/components/sidebar/ProjectSwitcher';
 import { QuotaFooter } from '@/components/sidebar/QuotaFooter';
 import { SessionLineageTree } from '@/components/sidebar/SessionLineageTree';
@@ -32,11 +33,13 @@ export function WorkbenchPage() {
     goalCompletedAuraActive,
     dismissErrorAura,
     requestComposerFocus,
+    openFilePreview,
   } = useUiStore();
   const {
     projects,
     activeProjectId,
     filesByProject,
+    kbCitationsCache,
     fetchProjects,
     selectProject,
     reset: resetProjects,
@@ -207,6 +210,11 @@ export function WorkbenchPage() {
     ? (sessions.find((s) => s.id === activeSessionDetail.parent_id)?.title ?? null)
     : null;
 
+  const mergedCitations = useMemo(
+    () => ({ ...kbCitationsCache, ...projected.citationsByChunkId }),
+    [kbCitationsCache, projected.citationsByChunkId],
+  );
+
   const effectiveGoalProgress =
     projected.goalProgress ??
     (mode === 'goal' && projected.turns.length > 0
@@ -260,6 +268,7 @@ export function WorkbenchPage() {
               project={activeProject}
               projectFiles={projectFiles}
               streamItems={projected.streamItems}
+              citationsByChunkId={mergedCitations}
               goalProgress={effectiveGoalProgress}
               showGoalBanner={mode === 'goal' || Boolean(projected.goalProgress)}
               primaryPendingApprovalId={projected.pendingApprovalCallId}
@@ -276,6 +285,8 @@ export function WorkbenchPage() {
                 void submitApproval(callId, approved, reason)
               }
               onPlanRequestModify={handlePlanRequestModify}
+              onOpenSubagentSession={handleSelectSession}
+              onOpenFilePreview={openFilePreview}
             />
 
             <Composer
@@ -307,6 +318,7 @@ export function WorkbenchPage() {
       />
       <ApiKeysByokModal />
       <NewProjectModal />
+      <KbModal />
     </>
   );
 }
