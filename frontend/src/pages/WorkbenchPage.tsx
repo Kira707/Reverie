@@ -6,8 +6,8 @@ import { SlimHeader } from '@/components/chat/SlimHeader';
 import { EdgeAuraOverlay } from '@/components/layout/EdgeAuraOverlay';
 import { ThreePaneShell } from '@/components/layout/ThreePaneShell';
 import { RightSidebar } from '@/components/right/RightSidebar';
-import { ApiKeysByokModal } from '@/components/settings/ApiKeysByokModal';
 import { NewProjectModal } from '@/components/settings/NewProjectModal';
+import { SystemSettingsModal } from '@/components/settings/SystemSettingsModal';
 import { GlobalSearchModal } from '@/components/sidebar/GlobalSearchModal';
 import { LeftSidebar } from '@/components/sidebar/LeftSidebar';
 import { projectSessionUiState } from '@/core/eventProjector';
@@ -277,7 +277,7 @@ export function WorkbenchPage() {
         onSelectSession={handleSelectSessionObj}
         onSelectProject={selectProject}
       />
-      <ApiKeysByokModal />
+      <SystemSettingsModal />
       <NewProjectModal />
     </>
   );
