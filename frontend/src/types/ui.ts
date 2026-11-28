@@ -1,8 +1,8 @@
 /**
- * UI projection types produced by pure core/eventProjector.ts.
+ * UI projection & dynamic workspace panel types.
  */
 
-import type { SessionStatus } from './api';
+import type { ExecutionMode, SessionStatus, ThemePreference, ThinkingEffort } from './api';
 import type {
   EventFilterCategory,
   GoalProgressSnapshot,
@@ -13,9 +13,26 @@ import type {
 } from './events';
 
 export type ThemeMode = 'dark' | 'light';
+export type { ThemePreference, ThinkingEffort };
 export type InspectorTab = 'prompt' | 'events' | 'files' | 'skills';
 export type ReasoningEffort = 'low' | 'medium' | 'high';
 export type EdgeAuraState = 'none' | 'awaiting_approval' | 'error' | 'goal_completed';
+export type SettingsSection = 'general' | 'agent' | 'providers' | 'account';
+
+export type RightPaneTabKind = 'file' | 'extensions' | 'trace';
+
+export interface RightPaneTab {
+  id: string;
+  kind: RightPaneTabKind;
+  title: string;
+  /** File path when kind === 'file' */
+  filePath?: string;
+  /** Optional line span highlight when jumping from citation */
+  startLine?: number;
+  endLine?: number;
+  /** Optional turn index when kind === 'trace' */
+  turnIndex?: number;
+}
 
 export type ToolPermissionBadge = 'READ' | 'WRITE' | 'EXEC' | 'MCP' | 'SUBAGENT';
 
@@ -88,6 +105,15 @@ export interface ContextInjectionNotice {
   content: string;
 }
 
+export interface ModeChangeNotice {
+  seq: number;
+  fromMode: string;
+  toMode: string;
+  trigger: 'user' | 'agent' | string;
+  reason: string;
+  timeMs: number;
+}
+
 export interface TurnErrorNotice {
   seq: number;
   stage: string;
@@ -111,6 +137,7 @@ export interface RenderTurn {
   mode: string;
   steps: AssistantStepBlock[];
   injections: ContextInjectionNotice[];
+  modeChanges: ModeChangeNotice[];
   errors: TurnErrorNotice[];
   interrupts: TurnInterruptNotice[];
   isRunning: boolean;
@@ -168,6 +195,7 @@ export interface ProjectedSessionState {
   rolledBackRanges: RolledBackRange[];
   waterline: ContextWaterline;
   derivedStatus: SessionStatus;
+  activeMode: ExecutionMode;
   latestSeq: number;
   canRollback: boolean;
   pendingApprovalCallId: string | null;

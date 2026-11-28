@@ -1,20 +1,55 @@
 /**
- * Backend REST & Inspector API contract types.
- * Strictly aligned with backend/schemas/{auth,projects,sessions,kb,runtime_configs}.py.
+ * Backend V2 REST & Telemetry API contract types.
+ * Strictly aligned with backend/schemas/{auth,projects,sessions,extensions,eval}.py.
  */
 
 import type { GoalProgressSnapshot, RagCitation, SessionEvent, UserAttachment } from './events';
 
 export type ExecutionMode = 'standard' | 'plan' | 'goal';
 export type SessionStatus = 'idle' | 'running' | 'awaiting_approval' | 'error';
+export type SessionTaskState = 'running' | 'unread' | 'idle';
+export type ProviderProtocol = 'openai' | 'anthropic';
+export type ThinkingEffort = 'off' | 'low' | 'medium' | 'high';
+export type ThemePreference = 'system' | 'light' | 'dark';
+export type InjectionMode = 'pull' | 'auto';
 
 export type CitationOut = RagCitation;
 export type GoalProgressOut = GoalProgressSnapshot;
 
-/* --- Auth & Account (backend/schemas/auth.py) --- */
+/* --- Auth, Profile, Settings & Quota (backend/schemas/auth.py) --- */
+
+export interface UserPreferencesOut {
+  theme: ThemePreference;
+  language: string;
+  default_provider_id: string;
+  default_model_id: string;
+  default_thinking_effort: ThinkingEffort;
+  auto_approve_writes: boolean;
+  auto_approve_exec: boolean;
+  auto_compact: boolean;
+  max_steps: number;
+}
+
+export interface UserSettingsUpdate {
+  theme?: ThemePreference;
+  language?: string;
+  default_provider_id?: string;
+  default_model_id?: string;
+  default_thinking_effort?: ThinkingEffort;
+  auto_approve_writes?: boolean;
+  auto_approve_exec?: boolean;
+  auto_compact?: boolean;
+  max_steps?: number;
+}
+
+export interface ProfileUpdate {
+  display_name?: string;
+  avatar_url?: string | null;
+}
 
 export interface RegisterRequest {
   username: string;
+  display_name?: string;
   email: string;
   password: string;
   invite_code: string;
@@ -28,10 +63,13 @@ export interface LoginRequest {
 export interface UserOut {
   id: string;
   username: string;
+  display_name: string;
+  avatar_url: string | null;
   email: string;
   role: string;
   status: string;
   is_demo: boolean;
+  preferences: UserPreferencesOut;
   expires_at: string | null;
   created_at: string;
 }
@@ -48,36 +86,100 @@ export interface QuotaOut {
   updated_at: string;
 }
 
+/* --- Two-Level Model Providers (backend/schemas/auth.py) --- */
+
+export interface ProviderCreate {
+  name: string;
+  protocol: ProviderProtocol;
+  base_url: string;
+  api_key: string;
+  enabled_models: string[];
+  is_active?: boolean;
+}
+
+export interface ProviderUpdate {
+  name?: string;
+  protocol?: ProviderProtocol;
+  base_url?: string;
+  api_key?: string;
+  enabled_models?: string[];
+  is_active?: boolean;
+}
+
+export interface ProviderOut {
+  id: string;
+  name: string;
+  protocol: ProviderProtocol;
+  base_url: string;
+  masked_key: string | null;
+  enabled_models: string[];
+  is_active: boolean;
+  is_builtin: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ProvidersListResponse {
+  providers: ProviderOut[];
+}
+
+export interface DiscoverModelsRequest {
+  provider_id?: string;
+  protocol?: ProviderProtocol;
+  base_url?: string;
+  api_key?: string;
+}
+
+export interface DiscoveredModelOut {
+  id: string;
+  owned_by: string;
+}
+
+export interface DiscoverModelsResponse {
+  reachable: boolean;
+  protocol: ProviderProtocol;
+  latency_ms: number;
+  models: DiscoveredModelOut[];
+  error: string | null;
+}
+
+/* Legacy API key types kept temporarily for transitional compilation */
 export interface ApiKeyCreate {
   provider: string;
+  protocol?: ProviderProtocol;
   label: string;
   base_url: string;
   api_key: string;
   default_model: string;
+  enabled_models?: string[];
   is_active?: boolean;
 }
 
 export interface ApiKeyUpdate {
   label?: string;
+  protocol?: ProviderProtocol;
   base_url?: string;
   api_key?: string;
   default_model?: string;
+  enabled_models?: string[];
   is_active?: boolean;
 }
 
 export interface ApiKeyOut {
   id: string;
   provider: string;
+  protocol?: ProviderProtocol;
   label: string;
   base_url: string;
   masked_key: string;
   default_model: string;
+  enabled_models?: string[];
   is_active: boolean;
   created_at: string;
   updated_at: string;
 }
 
-/* --- Projects & Files (backend/schemas/projects.py) --- */
+/* --- Projects & Hierarchical File Tree (backend/schemas/projects.py) --- */
 
 export interface ProjectCreate {
   name: string;
@@ -85,6 +187,7 @@ export interface ProjectCreate {
   default_mode?: ExecutionMode;
   settings_json?: Record<string, unknown>;
   seed_demo_paper?: boolean;
+  is_default?: boolean;
 }
 
 export interface ProjectUpdate {
@@ -100,6 +203,7 @@ export interface ProjectOut {
   owner_id: string;
   name: string;
   description: string;
+  is_default: boolean;
   rag_enabled: boolean;
   default_mode: string;
   settings_json: Record<string, unknown>;
@@ -115,9 +219,30 @@ export interface FileEntry {
   modified_ms: number;
 }
 
+export interface FileTreeNode {
+  path: string;
+  name: string;
+  is_dir: boolean;
+  size_bytes: number;
+  modified_ms: number;
+  children: FileTreeNode[];
+}
+
 export interface FileTreeResponse {
   project_id: string;
+  tree: FileTreeNode[];
   entries: FileEntry[];
+}
+
+export interface FileCreateRequest {
+  path: string;
+  is_dir: boolean;
+  content?: string;
+}
+
+export interface FileRenameRequest {
+  old_path: string;
+  new_path: string;
 }
 
 export interface FilePreviewResponse {
@@ -135,28 +260,192 @@ export interface UploadResponse {
   parsed_path: string | null;
 }
 
-/* --- Hybrid RAG KB (backend/schemas/kb.py) --- */
+/* --- Unified Extensions (backend/schemas/extensions.py) --- */
 
+export interface SkillExtensionCreate {
+  name: string;
+  description?: string;
+  content: string;
+  enabled?: boolean;
+  injection_mode?: InjectionMode;
+  triggers?: string[];
+}
+
+export interface SkillExtensionUpdate {
+  name?: string;
+  description?: string;
+  content?: string;
+  enabled?: boolean;
+  injection_mode?: InjectionMode;
+  triggers?: string[];
+}
+
+export interface SkillExtensionOut {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+  enabled: boolean;
+  injection_mode: InjectionMode;
+  triggers: string[];
+  is_builtin: boolean;
+  is_overridden: boolean;
+  scripts: string[];
+  references: string[];
+  estimated_tokens: number;
+  updated_at: string | null;
+}
+
+export interface McpExtensionCreate {
+  name: string;
+  enabled?: boolean;
+  transport: 'sse' | 'stdio';
+  url?: string | null;
+  command?: string[];
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+}
+
+export interface McpExtensionUpdate {
+  name?: string;
+  enabled?: boolean;
+  transport?: 'sse' | 'stdio';
+  url?: string | null;
+  command?: string[];
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+}
+
+export interface McpExtensionOut {
+  id: string;
+  name: string;
+  enabled: boolean;
+  transport: string;
+  url: string | null;
+  command: string[];
+  headers: Record<string, string>;
+  env: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PresetExtensionCreate {
+  name: string;
+  kind: 'preset' | 'character';
+  enabled?: boolean;
+  system_prompt?: string;
+  description?: string;
+  personality?: string;
+  scenario?: string;
+  first_message?: string;
+  extra?: Record<string, unknown>;
+}
+
+export interface PresetExtensionUpdate {
+  name?: string;
+  enabled?: boolean;
+  system_prompt?: string;
+  description?: string;
+  personality?: string;
+  scenario?: string;
+  first_message?: string;
+  extra?: Record<string, unknown>;
+}
+
+export interface PresetExtensionOut {
+  id: string;
+  name: string;
+  kind: 'preset' | 'character';
+  enabled: boolean;
+  system_prompt: string;
+  description: string;
+  personality: string;
+  scenario: string;
+  first_message: string;
+  estimated_tokens: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LorebookExtensionCreate {
+  name: string;
+  content: string;
+  enabled?: boolean;
+  injection_mode?: InjectionMode;
+  always_inject?: boolean;
+  keywords?: string[];
+  priority?: number;
+  case_sensitive?: boolean;
+  is_regex?: boolean;
+}
+
+export interface LorebookExtensionUpdate {
+  name?: string;
+  content?: string;
+  enabled?: boolean;
+  injection_mode?: InjectionMode;
+  always_inject?: boolean;
+  keywords?: string[];
+  priority?: number;
+  case_sensitive?: boolean;
+  is_regex?: boolean;
+}
+
+export interface LorebookExtensionOut {
+  id: string;
+  name: string;
+  content: string;
+  enabled: boolean;
+  injection_mode: InjectionMode;
+  always_inject: boolean;
+  keywords: string[];
+  priority: number;
+  case_sensitive: boolean;
+  is_regex: boolean;
+  estimated_tokens: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TokenBudgetItemOut {
+  id: string;
+  category: 'skill' | 'lorebook' | 'preset';
+  name: string;
+  injection_mode: string;
+  estimated_tokens: number;
+}
+
+export interface ExtensionTokenEstimateOut {
+  total_auto_injected_tokens: number;
+  skill_auto_tokens: number;
+  lorebook_auto_tokens: number;
+  items: TokenBudgetItemOut[];
+}
+
+export interface ExtensionsOverviewOut {
+  skills: SkillExtensionOut[];
+  mcps: McpExtensionOut[];
+  presets: PresetExtensionOut[];
+  lorebooks: LorebookExtensionOut[];
+  token_estimate: ExtensionTokenEstimateOut;
+}
+
+/* Legacy runtime config & KB types retained temporarily until Step 4 cleanup */
 export interface KBIndexResponse {
   project_id: string;
   docs_indexed: number;
   chunks_indexed: number;
   rag_enabled: boolean;
 }
-
 export interface KBSearchRequest {
   query: string;
   top_k?: number;
 }
-
 export interface KBSearchResponse {
   project_id: string;
   query: string;
   citations: CitationOut[];
 }
-
-/* --- Runtime Skills & Configs (backend/schemas/runtime_configs.py) --- */
-
 export interface SkillItemOut {
   name: string;
   description: string;
@@ -166,20 +455,16 @@ export interface SkillItemOut {
   scripts: string[];
   references: string[];
 }
-
 export interface SkillDiagnosticOut {
   path: string;
   line_no: number;
   message: string;
 }
-
 export interface SkillsScanResponse {
   skills: SkillItemOut[];
   diagnostics: SkillDiagnosticOut[];
 }
-
 export type RuntimeConfigKind = 'character' | 'preset' | 'lorebook' | 'mcp_server';
-
 export interface RuntimeConfigCreate {
   kind: RuntimeConfigKind;
   name: string;
@@ -187,14 +472,12 @@ export interface RuntimeConfigCreate {
   enabled?: boolean;
   payload?: Record<string, unknown>;
 }
-
 export interface RuntimeConfigUpdate {
   name?: string;
   is_public?: boolean;
   enabled?: boolean;
   payload?: Record<string, unknown>;
 }
-
 export interface RuntimeConfigOut {
   id: string;
   owner_id: string;
@@ -207,7 +490,7 @@ export interface RuntimeConfigOut {
   updated_at: string;
 }
 
-/* --- Sessions & Inspector (backend/schemas/sessions.py) --- */
+/* --- Sessions, Telemetry Status & Turn Trace (backend/schemas/sessions.py) --- */
 
 export interface GoalContractPayload {
   objective: string;
@@ -218,12 +501,30 @@ export interface GoalContractPayload {
 }
 
 export interface SessionCreate {
-  project_id: string;
+  project_id?: string | null;
   title?: string;
   mode?: ExecutionMode;
   preset_id?: string | null;
   agent_role?: string | null;
+  provider_id?: string | null;
+  model_id?: string | null;
+  thinking_effort?: ThinkingEffort | null;
   model_overrides_json?: Record<string, unknown>;
+}
+
+export interface SessionUpdate {
+  title?: string;
+  is_pinned?: boolean;
+  has_unread?: boolean;
+  mode?: ExecutionMode;
+  preset_id?: string | null;
+  provider_id?: string | null;
+  model_id?: string | null;
+  thinking_effort?: ThinkingEffort | null;
+}
+
+export interface DuplicateSessionRequest {
+  title?: string;
 }
 
 export interface SessionUsageSummary {
@@ -231,6 +532,7 @@ export interface SessionUsageSummary {
   completion_tokens: number;
   cached_tokens: number;
   total_tokens: number;
+  cache_hit_rate: number;
   cost_usd: number;
   step_count: number;
   child_session_count: number;
@@ -246,13 +548,27 @@ export interface SessionOut {
   title: string;
   mode: string;
   status: string;
+  task_state: SessionTaskState;
+  is_pinned: boolean;
+  has_unread: boolean;
   preset_id: string | null;
   agent_role: string | null;
+  provider_id: string | null;
+  model_id: string | null;
+  thinking_effort: ThinkingEffort | null;
   step_count: number;
   total_tokens: number;
   model_overrides_json: Record<string, unknown>;
   created_at: string;
   updated_at: string;
+}
+
+export interface ProjectWithSessionsOut extends ProjectOut {
+  sessions: SessionOut[];
+}
+
+export interface ProjectTreeResponse {
+  projects: ProjectWithSessionsOut[];
 }
 
 export interface SessionDetailOut extends SessionOut {
@@ -265,13 +581,24 @@ export interface SendMessageRequest {
   content: string;
   attachments?: UserAttachment[];
   mode?: ExecutionMode;
+  provider_id?: string;
+  model_id?: string;
+  thinking_effort?: ThinkingEffort;
   model_overrides?: Record<string, unknown>;
   api_key_id?: string;
   goal_contract?: GoalContractPayload;
 }
 
+export interface QuickStartRequest extends SendMessageRequest {
+  project_id?: string;
+  title?: string;
+  preset_id?: string;
+}
+
 export interface CompactRequest {
   keep_hint?: string;
+  provider_id?: string;
+  model_id?: string;
   api_key_id?: string;
 }
 
@@ -312,6 +639,65 @@ export interface EventPageResponse {
   total_count: number;
 }
 
+export interface ContextTelemetryOut {
+  used_tokens: number;
+  limit_tokens: number;
+  usage_ratio: number;
+  cached_tokens: number;
+  cache_hit_rate: number;
+  prefix_cached_tokens: number;
+}
+
+export interface SessionStatusOut {
+  session_id: string;
+  mode: string;
+  task_state: SessionTaskState;
+  provider_id: string | null;
+  model_id: string | null;
+  thinking_effort: ThinkingEffort | null;
+  context: ContextTelemetryOut;
+  session_usage: SessionUsageSummary;
+  quota: QuotaOut;
+}
+
+export interface TurnSummaryOut {
+  turn_index: number;
+  user_seq: number;
+  end_seq: number;
+  user_preview: string;
+  model_id: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+  cost_usd: number;
+}
+
+export interface TurnTraceBlockOut {
+  id: string;
+  role: string;
+  kind: string;
+  title: string;
+  content: string;
+  estimated_tokens: number;
+  cache_hit: boolean;
+}
+
+export interface TurnTraceOut {
+  session_id: string;
+  turn_index: number;
+  user_seq: number;
+  model_id: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+  cost_usd: number;
+  blocks: TurnTraceBlockOut[];
+}
+
 export type PromptBlockCategory =
   | 'system_core'
   | 'tools_schema'
@@ -349,7 +735,7 @@ export interface ApiErrorEnvelope {
   detail?: unknown;
 }
 
-/* --- Offline Benchmark Eval Dashboard (backend/schemas/eval.py) --- */
+/* --- Offline Eval Dashboard Types (kept for optional /eval route compatibility) --- */
 
 export interface EvalEnvStampOut {
   mode: string;

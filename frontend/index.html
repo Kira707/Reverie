@@ -1,19 +1,32 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark" data-mode="standard">
+<html lang="zh-CN" data-theme="light" data-mode="standard">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Reverie — Smoked Optical Workbench</title>
+    <title>Reverie</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
     <script>
       (function () {
         try {
-          var saved = window.localStorage.getItem('reverie-theme');
-          var theme = saved === 'light' || saved === 'dark' ? saved : 'dark';
+          var pref = window.localStorage.getItem('reverie-theme-pref');
+          var theme = 'light';
+          if (pref === 'dark' || pref === 'light') {
+            theme = pref;
+          } else if (pref === 'system') {
+            theme = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+              ? 'dark'
+              : 'light';
+          }
           document.documentElement.dataset.theme = theme;
           document.documentElement.style.colorScheme = theme;
         } catch (_) {
-          document.documentElement.dataset.theme = 'dark';
-          document.documentElement.style.colorScheme = 'dark';
+          document.documentElement.dataset.theme = 'light';
+          document.documentElement.style.colorScheme = 'light';
         }
         document.documentElement.dataset.mode = 'standard';
       })();

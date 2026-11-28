@@ -1,17 +1,19 @@
 /**
  * Fetch-based SSE parser with 15s keepalive watchdog, AbortController support,
+ * quick-start header discovery (X-Session-Id / X-Project-Id),
  * and automatic gapless GET /stream?after_seq={n} reconnect on transient network drops.
  */
 
-import type { ApprovalRequest, SendMessageRequest } from '@/types/api';
+import type { ApprovalRequest, QuickStartRequest, SendMessageRequest } from '@/types/api';
 import type { SessionEvent } from '@/types/events';
 import { getActiveCsrfToken, parseErrorResponse, ReverieApiError } from './client';
 
-const HEARTBEAT_WATCHDOG_MS = 45_000; // 3x backend 15s ping interval
+const HEARTBEAT_WATCHDOG_MS = 45_000;
 const MAX_RECONNECT_ATTEMPTS = 4;
 
 export interface StreamHandlers {
   onEvent: (event: SessionEvent) => void;
+  onSessionResolved?: (meta: { sessionId: string; projectId: string | null }) => void;
   onPing?: () => void;
   onReconnect?: (attempt: number, afterSeq: number) => void;
   onDone?: () => void;
@@ -20,6 +22,7 @@ export interface StreamHandlers {
 interface SingleStreamResult {
   sawDone: boolean;
   lastSeq: number;
+  resolvedSessionId: string | null;
 }
 
 async function consumeSingleSseStream(
@@ -53,6 +56,15 @@ async function consumeSingleSseStream(
 
   if (!res.ok) {
     throw await parseErrorResponse(res);
+  }
+
+  const headerSessionId = res.headers.get('X-Session-Id');
+  const headerProjectId = res.headers.get('X-Project-Id');
+  if (headerSessionId) {
+    handlers.onSessionResolved?.({
+      sessionId: headerSessionId,
+      projectId: headerProjectId,
+    });
   }
 
   if (!res.body) {
@@ -135,7 +147,7 @@ async function consumeSingleSseStream(
     }
   }
 
-  return { sawDone, lastSeq };
+  return { sawDone, lastSeq, resolvedSessionId: headerSessionId };
 }
 
 function isAbortError(err: unknown): boolean {
@@ -161,7 +173,7 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 async function runWithGaplessReconnect(
-  sessionId: string,
+  initialSessionId: string | null,
   initialUrl: string,
   initialInit: RequestInit,
   initialAfterSeq: number,
@@ -169,25 +181,32 @@ async function runWithGaplessReconnect(
   signal?: AbortSignal,
 ): Promise<number> {
   let cursorSeq = initialAfterSeq;
+  let sessionId = initialSessionId;
   let attempt = 0;
 
   while (true) {
     const isInitial = attempt === 0;
+    if (!isInitial && !sessionId) {
+      handlers.onDone?.();
+      return cursorSeq;
+    }
     const url = isInitial
       ? initialUrl
-      : `/api/sessions/${encodeURIComponent(sessionId)}/stream?after_seq=${cursorSeq}`;
+      : `/api/sessions/${encodeURIComponent(sessionId!)}/stream?after_seq=${cursorSeq}`;
     const init: RequestInit = isInitial ? initialInit : { method: 'GET' };
 
     try {
       const result = await consumeSingleSseStream(url, init, cursorSeq, handlers, signal);
+      if (result.resolvedSessionId) {
+        sessionId = result.resolvedSessionId;
+      }
       cursorSeq = result.lastSeq;
       if (result.sawDone || signal?.aborted) {
         handlers.onDone?.();
         return cursorSeq;
       }
-      // Stream closed prematurely without [DONE] -> reconnect via after_seq.
       attempt += 1;
-      if (attempt > MAX_RECONNECT_ATTEMPTS) {
+      if (attempt > MAX_RECONNECT_ATTEMPTS || !sessionId) {
         handlers.onDone?.();
         return cursorSeq;
       }
@@ -197,18 +216,35 @@ async function runWithGaplessReconnect(
       if (isAbortError(err) || signal?.aborted) {
         return cursorSeq;
       }
-      // Do not retry HTTP 4xx domain errors (auth, validation, conflict, quota).
       if (err instanceof ReverieApiError && err.status >= 400 && err.status < 500) {
         throw err;
       }
       attempt += 1;
-      if (attempt > MAX_RECONNECT_ATTEMPTS) {
+      if (attempt > MAX_RECONNECT_ATTEMPTS || !sessionId) {
         throw err;
       }
       handlers.onReconnect?.(attempt, cursorSeq);
       await delay(Math.min(500 * 2 ** (attempt - 1), 4000), signal);
     }
   }
+}
+
+export function streamQuickStartSession(
+  payload: QuickStartRequest,
+  handlers: StreamHandlers,
+  signal?: AbortSignal,
+): Promise<number> {
+  return runWithGaplessReconnect(
+    null,
+    '/api/sessions/quick-start',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    -1,
+    handlers,
+    signal,
+  );
 }
 
 export function streamSendMessage(

@@ -30,6 +30,7 @@ export const EVENT_TYPES = {
   CONTEXT_INJECTED: 'context/injected',
   COMPACTION_SUMMARY: 'compaction/summary',
   // 6. Control & error
+  MODE_CHANGED: 'mode/changed',
   AGENT_INTERRUPT: 'agent/interrupt',
   AGENT_ERROR: 'agent/error',
 } as const;
@@ -107,6 +108,7 @@ export type SessionStartEvent = SessionEventBase<
     project_id?: string;
     parent_id?: string | null;
     agent_role?: string | null;
+    session?: Record<string, unknown>;
   }
 >;
 
@@ -292,6 +294,17 @@ export type CompactionSummaryEvent = SessionEventBase<
   }
 >;
 
+export type ModeChangedEvent = SessionEventBase<
+  typeof EVENT_TYPES.MODE_CHANGED,
+  {
+    from_mode: string;
+    to_mode: string;
+    trigger?: 'user' | 'agent' | string;
+    reason?: string;
+    goal_contract?: Record<string, unknown> | null;
+  }
+>;
+
 export type AgentInterruptEvent = SessionEventBase<
   typeof EVENT_TYPES.AGENT_INTERRUPT,
   {
@@ -329,6 +342,7 @@ export type SessionEvent =
   | SubagentEndEvent
   | ContextInjectedEvent
   | CompactionSummaryEvent
+  | ModeChangedEvent
   | AgentInterruptEvent
   | AgentErrorEvent;
 
@@ -352,6 +366,7 @@ export const EVENT_CATEGORY_MAP: Record<EventType, EventFilterCategory> = {
   'subagent/end': 'tool_subagent',
   'context/injected': 'context_control',
   'compaction/summary': 'context_control',
+  'mode/changed': 'context_control',
   'agent/interrupt': 'context_control',
   'agent/error': 'context_control',
 };

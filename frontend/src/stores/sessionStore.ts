@@ -3,29 +3,41 @@ import {
   compactSessionApi,
   createSessionApi,
   deleteSessionApi,
+  duplicateSessionApi,
   forkSessionApi,
-  getEventsPageApi,
   getPromptViewApi,
   getSessionDetailApi,
+  getSessionMessagesApi,
+  getSessionStatusApi,
   interruptSessionApi,
+  listSessionTurnsApi,
   listSessionsApi,
+  markSessionReadApi,
   rollbackSessionApi,
+  updateSessionApi,
 } from '@/api/client';
 import {
+  streamQuickStartSession,
   streamReconnectSession,
   streamSendMessage,
   streamSubmitApproval,
 } from '@/api/sse';
-import { inferModelProfile, mergeSortedEvents } from '@/core/eventProjector';
+import { mergeSortedEvents } from '@/core/eventProjector';
 import { StreamBatcher } from '@/core/streamBatcher';
 import type {
   CompactResponse,
   ExecutionMode,
   GoalContractPayload,
+  QuickStartRequest,
+  SendMessageRequest,
   SessionCreate,
   SessionDetailOut,
   SessionOut,
+  SessionStatusOut,
+  SessionUpdate,
   StructuredPromptViewOut,
+  ThinkingEffort,
+  TurnSummaryOut,
 } from '@/types/api';
 import type { SessionEvent, UserAttachment } from '@/types/events';
 import type { ModelParamOverrides, ReasoningEffort } from '@/types/ui';
@@ -36,7 +48,7 @@ import { useUiStore } from './uiStore';
 const DEFAULT_GOAL_CONTRACT: GoalContractPayload = {
   objective: '',
   acceptance_criteria: [],
-  max_steps: 25,
+  max_steps: 20,
   max_cost_usd: 1.0,
   max_consecutive_errors: 3,
 };
@@ -46,6 +58,8 @@ interface SessionState {
   searchQuery: string;
   activeSessionId: string | null;
   activeSessionDetail: SessionDetailOut | null;
+  sessionStatus: SessionStatusOut | null;
+  turnsSummary: TurnSummaryOut[];
   events: SessionEvent[];
   eventsHasMore: boolean;
   eventsNextBefore: number | null;
@@ -64,33 +78,51 @@ interface SessionState {
 
   composerDraft: string;
   pendingAttachments: UserAttachment[];
+  selectedProviderId: string;
+  selectedModelId: string;
+  thinkingEffort: ThinkingEffort;
+  goalContract: GoalContractPayload;
+
+  /* Legacy fields retained during transitional compilation */
   selectedApiKeyId: string | null;
   reasoningEffort: ReasoningEffort;
   modelOverrides: ModelParamOverrides;
-  goalContract: GoalContractPayload;
 
   setSearchQuery: (q: string) => void;
   setComposerDraft: (text: string) => void;
   addPendingAttachment: (att: UserAttachment) => void;
   removePendingAttachment: (pathOrName: string) => void;
+  setSelectedModel: (providerId: string, modelId: string) => void;
+  setThinkingEffort: (effort: ThinkingEffort) => void;
+  setGoalContract: (patch: Partial<GoalContractPayload>) => void;
+
+  /* Legacy setters retained during transitional compilation */
   setSelectedApiKeyId: (id: string | null) => void;
   setReasoningEffort: (effort: ReasoningEffort) => void;
   setModelOverrides: (patch: Partial<ModelParamOverrides>) => void;
   resetModelOverrides: () => void;
-  setGoalContract: (patch: Partial<GoalContractPayload>) => void;
 
+  enterWelcomeMode: () => void;
   fetchSessions: (projectId: string, q?: string) => Promise<SessionOut[]>;
   selectSession: (sessionId: string | null) => Promise<void>;
   createSession: (payload: SessionCreate) => Promise<SessionOut>;
+  updateSessionMeta: (sessionId: string, payload: SessionUpdate) => Promise<SessionOut>;
+  duplicateSession: (sessionId: string, title?: string) => Promise<SessionOut>;
+  markSessionRead: (sessionId: string) => Promise<void>;
   deleteSession: (sessionId: string) => Promise<void>;
 
-  sendMessage: (content: string) => Promise<void>;
+  sendMessage: (
+    content: string,
+    opts?: { projectId?: string | null; modeOverride?: ExecutionMode },
+  ) => Promise<void>;
   interruptActiveTurn: () => Promise<void>;
   submitApproval: (callId: string, approved: boolean, reason?: string) => Promise<void>;
   forkAtSeq: (atSeq: number) => Promise<SessionOut | null>;
   rollbackLastTurn: () => Promise<void>;
   compactSession: (keepHint?: string) => Promise<CompactResponse | null>;
   loadOlderEvents: () => Promise<void>;
+  refreshSessionStatus: (sessionId?: string) => Promise<SessionStatusOut | null>;
+  refreshTurnsSummary: (sessionId?: string) => Promise<TurnSummaryOut[]>;
   refreshPromptView: (sessionId?: string) => Promise<void>;
   abortActiveStream: () => void;
   reset: () => void;
@@ -111,18 +143,44 @@ function stopStreamInfrastructure(): void {
   }
 }
 
+function resolveDefaultSelection(): {
+  providerId: string;
+  modelId: string;
+  thinkingEffort: ThinkingEffort;
+} {
+  const { user, providers } = useAuthStore.getState();
+  const prefs = user?.preferences;
+  const preferredProviderId = prefs?.default_provider_id || 'platform';
+  const provider =
+    providers.find((p) => p.id === preferredProviderId && p.is_active) ??
+    providers.find((p) => p.is_builtin) ??
+    providers[0];
+  const providerId = provider?.id ?? 'platform';
+  const preferredModel = prefs?.default_model_id || '';
+  const modelId =
+    preferredModel && (!provider || provider.enabled_models.length === 0 || provider.enabled_models.includes(preferredModel))
+      ? preferredModel
+      : provider?.enabled_models[0] ?? '';
+  const effort = prefs?.default_thinking_effort ?? 'medium';
+  return { providerId, modelId, thinkingEffort: effort };
+}
+
 export const useSessionStore = create<SessionState>((set, get) => {
-  const createSessionBatcher = (sessionId: string) => {
+  const createSessionBatcher = (getTargetSessionId: () => string | null) => {
     if (activeBatcher) {
       activeBatcher.dispose();
     }
     activeBatcher = new StreamBatcher<SessionEvent>((batch) => {
-      if (get().activeSessionId !== sessionId) return;
-      let shouldPulseInspector = false;
+      const expected = getTargetSessionId();
+      if (expected && get().activeSessionId && get().activeSessionId !== expected) return;
+
       let goalJustCompleted = false;
       for (const ev of batch) {
-        if (ev.type === 'context/injected' || ev.type === 'compaction/summary') {
-          shouldPulseInspector = true;
+        if (ev.type === 'mode/changed') {
+          const nextMode = ev.data.to_mode;
+          if (nextMode === 'standard' || nextMode === 'plan' || nextMode === 'goal') {
+            useUiStore.getState().setMode(nextMode);
+          }
         }
         if (
           ev.type === 'tool/result' &&
@@ -131,9 +189,6 @@ export const useSessionStore = create<SessionState>((set, get) => {
         ) {
           goalJustCompleted = true;
         }
-      }
-      if (shouldPulseInspector) {
-        useUiStore.getState().triggerInspectorPulse();
       }
       if (goalJustCompleted) {
         useUiStore.getState().triggerGoalCompletedAura();
@@ -146,14 +201,15 @@ export const useSessionStore = create<SessionState>((set, get) => {
     return activeBatcher;
   };
 
-  const finalizeAfterStream = async (sessionId: string) => {
+  const finalizeAfterStream = async (sessionId: string | null) => {
     activeBatcher?.flushNow();
     activeBatcher?.dispose();
     activeBatcher = null;
     activeAbortController = null;
 
-    if (get().activeSessionId !== sessionId) {
+    if (!sessionId || get().activeSessionId !== sessionId) {
       set({ isStreaming: false, reconnectingAttempt: 0 });
+      void useProjectStore.getState().fetchProjectTree();
       return;
     }
 
@@ -161,10 +217,14 @@ export const useSessionStore = create<SessionState>((set, get) => {
     const detail = await getSessionDetailApi(sessionId).catch(() => null);
     if (detail && get().activeSessionId === sessionId) {
       set({ activeSessionDetail: detail });
-      void get().fetchSessions(detail.project_id, get().searchQuery || undefined);
+      useProjectStore.getState().upsertSessionInTree(detail);
       void useProjectStore.getState().fetchFiles(detail.project_id);
+      if (detail.has_unread) {
+        void get().markSessionRead(sessionId);
+      }
     }
-    void get().refreshPromptView(sessionId);
+    void get().refreshSessionStatus(sessionId);
+    void get().refreshTurnsSummary(sessionId);
     void useAuthStore.getState().refreshQuota();
   };
 
@@ -173,6 +233,8 @@ export const useSessionStore = create<SessionState>((set, get) => {
     searchQuery: '',
     activeSessionId: null,
     activeSessionDetail: null,
+    sessionStatus: null,
+    turnsSummary: [],
     events: [],
     eventsHasMore: false,
     eventsNextBefore: null,
@@ -191,10 +253,14 @@ export const useSessionStore = create<SessionState>((set, get) => {
 
     composerDraft: '',
     pendingAttachments: [],
+    selectedProviderId: 'platform',
+    selectedModelId: '',
+    thinkingEffort: 'medium',
+    goalContract: { ...DEFAULT_GOAL_CONTRACT },
+
     selectedApiKeyId: null,
     reasoningEffort: 'medium',
     modelOverrides: {},
-    goalContract: { ...DEFAULT_GOAL_CONTRACT },
 
     setSearchQuery: (q) => set({ searchQuery: q }),
     setComposerDraft: (text) => set({ composerDraft: text }),
@@ -208,13 +274,69 @@ export const useSessionStore = create<SessionState>((set, get) => {
           (a) => (a.path ?? a.name) !== pathOrName,
         ),
       })),
+
+    setSelectedModel: (providerId, modelId) => {
+      set({ selectedProviderId: providerId, selectedModelId: modelId });
+      const activeId = get().activeSessionId;
+      if (activeId) {
+        void updateSessionApi(activeId, {
+          provider_id: providerId,
+          model_id: modelId,
+        })
+          .then((updated) => {
+            useProjectStore.getState().upsertSessionInTree(updated);
+          })
+          .catch(() => undefined);
+      }
+    },
+
+    setThinkingEffort: (effort) => {
+      set({
+        thinkingEffort: effort,
+        reasoningEffort: effort === 'off' ? 'low' : effort,
+      });
+      const activeId = get().activeSessionId;
+      if (activeId) {
+        void updateSessionApi(activeId, { thinking_effort: effort })
+          .then((updated) => {
+            useProjectStore.getState().upsertSessionInTree(updated);
+          })
+          .catch(() => undefined);
+      }
+    },
+
+    setGoalContract: (patch) =>
+      set((s) => ({ goalContract: { ...s.goalContract, ...patch } })),
+
     setSelectedApiKeyId: (id) => set({ selectedApiKeyId: id }),
-    setReasoningEffort: (effort) => set({ reasoningEffort: effort }),
+    setReasoningEffort: (effort) => get().setThinkingEffort(effort),
     setModelOverrides: (patch) =>
       set((s) => ({ modelOverrides: { ...s.modelOverrides, ...patch } })),
     resetModelOverrides: () => set({ modelOverrides: {} }),
-    setGoalContract: (patch) =>
-      set((s) => ({ goalContract: { ...s.goalContract, ...patch } })),
+
+    enterWelcomeMode: () => {
+      stopStreamInfrastructure();
+      const defaults = resolveDefaultSelection();
+      useUiStore.getState().setMode('standard');
+      set({
+        activeSessionId: null,
+        activeSessionDetail: null,
+        sessionStatus: null,
+        turnsSummary: [],
+        events: [],
+        eventsHasMore: false,
+        eventsNextBefore: null,
+        eventsTotalCount: 0,
+        promptView: null,
+        isStreaming: false,
+        loadingSession: false,
+        reconnectingAttempt: 0,
+        streamError: null,
+        selectedProviderId: defaults.providerId,
+        selectedModelId: defaults.modelId,
+        thinkingEffort: defaults.thinkingEffort,
+      });
+    },
 
     fetchSessions: async (projectId, q) => {
       set({ loadingSessions: true });
@@ -234,18 +356,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     selectSession: async (sessionId) => {
       stopStreamInfrastructure();
       if (!sessionId) {
-        set({
-          activeSessionId: null,
-          activeSessionDetail: null,
-          events: [],
-          eventsHasMore: false,
-          eventsNextBefore: null,
-          eventsTotalCount: 0,
-          promptView: null,
-          isStreaming: false,
-          reconnectingAttempt: 0,
-          streamError: null,
-        });
+        get().enterWelcomeMode();
         return;
       }
 
@@ -260,15 +371,20 @@ export const useSessionStore = create<SessionState>((set, get) => {
       try {
         const [detail, page] = await Promise.all([
           getSessionDetailApi(sessionId),
-          getEventsPageApi(sessionId, { limit: 200 }),
+          getSessionMessagesApi(sessionId, { limit: 200 }),
         ]);
 
         if (get().activeSessionId !== sessionId) return;
 
         const mode = (detail.mode as ExecutionMode) || 'standard';
         useUiStore.getState().setMode(mode);
+        useProjectStore.getState().selectProject(detail.project_id);
 
-        // Restore persisted goal_contract and model overrides if present on session.
+        const defaults = resolveDefaultSelection();
+        const providerId = detail.provider_id || defaults.providerId;
+        const modelId = detail.model_id || defaults.modelId;
+        const effort: ThinkingEffort = detail.thinking_effort ?? defaults.thinkingEffort;
+
         const rawOverrides = detail.model_overrides_json ?? {};
         const restoredContract =
           typeof rawOverrides.goal_contract === 'object' && rawOverrides.goal_contract !== null
@@ -277,13 +393,6 @@ export const useSessionStore = create<SessionState>((set, get) => {
                 ...(rawOverrides.goal_contract as Partial<GoalContractPayload>),
               }
             : { ...DEFAULT_GOAL_CONTRACT };
-        const restoredModelOverrides: ModelParamOverrides = {};
-        if (typeof rawOverrides.temperature === 'number') {
-          restoredModelOverrides.temperature = rawOverrides.temperature;
-        }
-        if (typeof rawOverrides.max_tokens === 'number') {
-          restoredModelOverrides.max_tokens = rawOverrides.max_tokens;
-        }
 
         set({
           activeSessionDetail: detail,
@@ -291,20 +400,26 @@ export const useSessionStore = create<SessionState>((set, get) => {
           eventsHasMore: page.has_more,
           eventsNextBefore: page.next_before,
           eventsTotalCount: page.total_count,
+          selectedProviderId: providerId,
+          selectedModelId: modelId,
+          thinkingEffort: effort,
           goalContract: restoredContract,
-          modelOverrides: restoredModelOverrides,
           loadingSession: false,
         });
 
-        void get().refreshPromptView(sessionId);
+        if (detail.has_unread || detail.task_state === 'unread') {
+          void get().markSessionRead(sessionId);
+        }
 
-        // If backend reports the session is still actively running, seamlessly attach SSE via after_seq.
+        void get().refreshSessionStatus(sessionId);
+        void get().refreshTurnsSummary(sessionId);
+
         if (detail.status === 'running') {
           const latestSeq =
             page.events.length > 0 ? (page.events[page.events.length - 1]?.seq ?? -1) : -1;
           const controller = new AbortController();
           activeAbortController = controller;
-          const batcher = createSessionBatcher(sessionId);
+          const batcher = createSessionBatcher(() => sessionId);
           set({ isStreaming: true, reconnectingAttempt: 0 });
 
           void streamReconnectSession(
@@ -319,7 +434,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
             .catch((err) => {
               if (get().activeSessionId === sessionId) {
                 set({
-                  streamError: err instanceof Error ? err.message : 'SSE 重连失败',
+                  streamError: err instanceof Error ? err.message : '流式连接中断',
                 });
               }
             })
@@ -338,87 +453,176 @@ export const useSessionStore = create<SessionState>((set, get) => {
     },
 
     createSession: async (payload) => {
-      const created = await createSessionApi(payload);
-      set((s) => ({
-        sessions: [created, ...s.sessions.filter((x) => x.id !== created.id)],
-      }));
+      const defaults = resolveDefaultSelection();
+      const created = await createSessionApi({
+        ...payload,
+        provider_id: payload.provider_id ?? get().selectedProviderId ?? defaults.providerId,
+        model_id: payload.model_id ?? (get().selectedModelId || defaults.modelId || undefined),
+        thinking_effort: payload.thinking_effort ?? get().thinkingEffort,
+      });
+      useProjectStore.getState().upsertSessionInTree(created);
+      set((s) => ({ sessions: [created, ...s.sessions] }));
       await get().selectSession(created.id);
       return created;
     },
 
-    deleteSession: async (sessionId) => {
-      await deleteSessionApi(sessionId);
-      const wasActive = get().activeSessionId === sessionId;
-      const remaining = get().sessions.filter((s) => s.id !== sessionId);
-      set({ sessions: remaining });
-      if (wasActive) {
-        await get().selectSession(remaining[0]?.id ?? null);
+    updateSessionMeta: async (sessionId, payload) => {
+      const updated = await updateSessionApi(sessionId, payload);
+      useProjectStore.getState().upsertSessionInTree(updated);
+      set((s) => ({
+        sessions: s.sessions.map((item) => (item.id === sessionId ? updated : item)),
+        activeSessionDetail:
+          s.activeSessionDetail && s.activeSessionDetail.id === sessionId
+            ? { ...s.activeSessionDetail, ...updated }
+            : s.activeSessionDetail,
+      }));
+      return updated;
+    },
+
+    duplicateSession: async (sessionId, title) => {
+      const duplicated = await duplicateSessionApi(sessionId, title ? { title } : {});
+      useProjectStore.getState().upsertSessionInTree(duplicated);
+      await get().selectSession(duplicated.id);
+      useUiStore.getState().showToast(`已复制会话：${duplicated.title}`, 'success');
+      return duplicated;
+    },
+
+    markSessionRead: async (sessionId) => {
+      try {
+        const updated = await markSessionReadApi(sessionId);
+        useProjectStore.getState().upsertSessionInTree(updated);
+        set((s) => ({
+          activeSessionDetail:
+            s.activeSessionDetail && s.activeSessionDetail.id === sessionId
+              ? { ...s.activeSessionDetail, has_unread: false, task_state: updated.task_state }
+              : s.activeSessionDetail,
+        }));
+      } catch {
+        // Ignore non-fatal mark-read errors
       }
     },
 
-    sendMessage: async (content) => {
-      const trimmed = content.trim();
-      const sessionId = get().activeSessionId;
-      if (!trimmed || !sessionId || get().isStreaming) return;
+    deleteSession: async (sessionId) => {
+      const wasActive = get().activeSessionId === sessionId;
+      if (wasActive) {
+        stopStreamInfrastructure();
+      }
+      await deleteSessionApi(sessionId);
+      useProjectStore.getState().removeSessionFromTree(sessionId);
+      set((s) => ({
+        sessions: s.sessions.filter((item) => item.id !== sessionId),
+      }));
+      if (wasActive) {
+        get().enterWelcomeMode();
+      }
+    },
 
-      stopStreamInfrastructure();
+    sendMessage: async (content, opts) => {
+      const trimmed = content.trim();
+      if (!trimmed || get().isStreaming) return;
+
+      const currentSessionId = get().activeSessionId;
+      const mode = opts?.modeOverride ?? useUiStore.getState().mode;
+      const attachments = get().pendingAttachments;
+      const defaults = resolveDefaultSelection();
+      const providerId = get().selectedProviderId || defaults.providerId;
+      const modelId = get().selectedModelId || defaults.modelId;
+      const effort = get().thinkingEffort;
+      const goalContract = get().goalContract;
+
+      const basePayload: SendMessageRequest = {
+        content: trimmed,
+        attachments: attachments.length > 0 ? attachments : undefined,
+        mode,
+        provider_id: providerId || 'platform',
+        model_id: modelId || undefined,
+        thinking_effort: effort,
+        goal_contract:
+          mode === 'goal'
+            ? {
+                ...goalContract,
+                objective: goalContract.objective.trim() || trimmed,
+              }
+            : undefined,
+      };
+
       const controller = new AbortController();
       activeAbortController = controller;
-      const batcher = createSessionBatcher(sessionId);
-
-      const currentEvents = get().events;
-      const afterSeq =
-        currentEvents.length > 0 ? (currentEvents[currentEvents.length - 1]?.seq ?? -1) : -1;
-
-      const attachments = get().pendingAttachments;
-      const selectedApiKeyId = get().selectedApiKeyId;
-      const activeMode = useUiStore.getState().mode;
-      const { modelOverrides, reasoningEffort, goalContract } = get();
-
-      // Build clean model_overrides payload
-      const overridesPayload: Record<string, unknown> = {};
-      if (modelOverrides.temperature !== undefined) {
-        overridesPayload.temperature = modelOverrides.temperature;
-      }
-      if (modelOverrides.max_tokens !== undefined) {
-        overridesPayload.max_tokens = modelOverrides.max_tokens;
-      }
-      const activeApiKeys = useAuthStore.getState().apiKeys;
-      const resolvedKey =
-        activeApiKeys.find((k) => k.id === selectedApiKeyId) ??
-        activeApiKeys.find((k) => k.is_active);
-      if (inferModelProfile(resolvedKey?.default_model).supportsReasoning) {
-        overridesPayload.reasoning_effort = reasoningEffort;
-      }
-
-      const goalContractPayload: GoalContractPayload | undefined =
-        activeMode === 'goal'
-          ? {
-              ...goalContract,
-              objective: goalContract.objective.trim() || trimmed.slice(0, 200),
-            }
-          : undefined;
 
       set({
+        composerDraft: '',
+        pendingAttachments: [],
         isStreaming: true,
         reconnectingAttempt: 0,
         streamError: null,
-        composerDraft: '',
-        pendingAttachments: [],
       });
+
+      // Welcome-page Quick-Start flow: auto-creates session in default folder and streams immediately.
+      if (!currentSessionId) {
+        let resolvedId: string | null = null;
+        const batcher = createSessionBatcher(() => resolvedId);
+        const quickPayload: QuickStartRequest = {
+          ...basePayload,
+          project_id: opts?.projectId || undefined,
+        };
+
+        try {
+          await streamQuickStartSession(
+            quickPayload,
+            {
+              onSessionResolved: ({ sessionId, projectId }) => {
+                resolvedId = sessionId;
+                set({ activeSessionId: sessionId });
+                if (projectId) {
+                  useProjectStore.getState().selectProject(projectId);
+                }
+                void useProjectStore.getState().fetchProjectTree(projectId);
+              },
+              onEvent: (ev) => {
+                if (ev.type === 'session/start' && ev.data.session) {
+                  const sess = ev.data.session as unknown as SessionOut;
+                  if (sess.id) {
+                    resolvedId = sess.id;
+                    set({ activeSessionId: sess.id });
+                    useProjectStore.getState().upsertSessionInTree(sess);
+                  }
+                }
+                batcher.push(ev);
+              },
+              onReconnect: (attempt) => set({ reconnectingAttempt: attempt }),
+            },
+            controller.signal,
+          );
+        } catch (err) {
+          const message = err instanceof Error ? err.message : '发送消息失败';
+          set({ streamError: message });
+          useUiStore.getState().showToast(message, 'error');
+        } finally {
+          await finalizeAfterStream(resolvedId ?? get().activeSessionId);
+        }
+        return;
+      }
+
+      // Existing session turn streaming
+      const currentEvents = get().events;
+      const afterSeq =
+        currentEvents.length > 0 ? (currentEvents[currentEvents.length - 1]?.seq ?? -1) : -1;
+      const batcher = createSessionBatcher(() => currentSessionId);
+
+      // Optimistically show running dot in sidebar tree
+      const detail = get().activeSessionDetail;
+      if (detail) {
+        useProjectStore.getState().upsertSessionInTree({
+          ...detail,
+          status: 'running',
+          task_state: 'running',
+        });
+      }
 
       try {
         await streamSendMessage(
-          sessionId,
-          {
-            content: trimmed,
-            attachments: attachments.length > 0 ? attachments : undefined,
-            mode: activeMode,
-            model_overrides:
-              Object.keys(overridesPayload).length > 0 ? overridesPayload : undefined,
-            api_key_id: selectedApiKeyId ?? undefined,
-            goal_contract: goalContractPayload,
-          },
+          currentSessionId,
+          basePayload,
           afterSeq,
           {
             onEvent: (ev) => batcher.push(ev),
@@ -427,11 +631,11 @@ export const useSessionStore = create<SessionState>((set, get) => {
           controller.signal,
         );
       } catch (err) {
-        const msg = err instanceof Error ? err.message : '发送消息失败';
-        set({ streamError: msg, composerDraft: trimmed });
-        useUiStore.getState().showToast(msg, 'error');
+        const message = err instanceof Error ? err.message : '发送消息失败';
+        set({ streamError: message });
+        useUiStore.getState().showToast(message, 'error');
       } finally {
-        await finalizeAfterStream(sessionId);
+        await finalizeAfterStream(currentSessionId);
       }
     },
 
@@ -440,10 +644,10 @@ export const useSessionStore = create<SessionState>((set, get) => {
       if (!sessionId) return;
       try {
         await interruptSessionApi(sessionId);
-        useUiStore.getState().showToast('已发送协作式中断信号', 'info');
+        useUiStore.getState().showToast('已请求停止生成', 'info');
       } catch (err) {
-        const msg = err instanceof Error ? err.message : '中断失败';
-        useUiStore.getState().showToast(msg, 'error');
+        const message = err instanceof Error ? err.message : '中断失败';
+        useUiStore.getState().showToast(message, 'error');
       }
     },
 
@@ -451,13 +655,12 @@ export const useSessionStore = create<SessionState>((set, get) => {
       const sessionId = get().activeSessionId;
       if (!sessionId || get().isStreaming) return;
 
-      stopStreamInfrastructure();
-      const controller = new AbortController();
-      activeAbortController = controller;
-      const batcher = createSessionBatcher(sessionId);
       const currentEvents = get().events;
       const afterSeq =
         currentEvents.length > 0 ? (currentEvents[currentEvents.length - 1]?.seq ?? -1) : -1;
+      const controller = new AbortController();
+      activeAbortController = controller;
+      const batcher = createSessionBatcher(() => sessionId);
 
       set({ isStreaming: true, reconnectingAttempt: 0, streamError: null });
 
@@ -474,9 +677,9 @@ export const useSessionStore = create<SessionState>((set, get) => {
           controller.signal,
         );
       } catch (err) {
-        const msg = err instanceof Error ? err.message : '审批提交失败';
-        set({ streamError: msg });
-        useUiStore.getState().showToast(msg, 'error');
+        const message = err instanceof Error ? err.message : '审批提交失败';
+        set({ streamError: message });
+        useUiStore.getState().showToast(message, 'error');
       } finally {
         await finalizeAfterStream(sessionId);
       }
@@ -484,44 +687,27 @@ export const useSessionStore = create<SessionState>((set, get) => {
 
     forkAtSeq: async (atSeq) => {
       const sessionId = get().activeSessionId;
-      if (!sessionId) return null;
+      if (!sessionId || get().isStreaming) return null;
       try {
         const forked = await forkSessionApi(sessionId, atSeq);
-        set((s) => ({
-          sessions: [forked, ...s.sessions.filter((x) => x.id !== forked.id)],
-        }));
-        useUiStore.getState().showToast(`已从 #${atSeq} 创建分支会话`, 'success');
+        useProjectStore.getState().upsertSessionInTree(forked);
         await get().selectSession(forked.id);
+        useUiStore.getState().showToast('已创建分支会话', 'success');
         return forked;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Fork 分支失败';
-        useUiStore.getState().showToast(msg, 'error');
+        const message = err instanceof Error ? err.message : '派生分支失败';
+        useUiStore.getState().showToast(message, 'error');
         return null;
       }
     },
 
     rollbackLastTurn: async () => {
       const sessionId = get().activeSessionId;
-      if (!sessionId || get().isStreaming) return;
+      if (!sessionId) return;
       try {
-        const res = await rollbackSessionApi(sessionId);
-        const [detail, page] = await Promise.all([
-          getSessionDetailApi(sessionId),
-          getEventsPageApi(sessionId, { limit: 200 }),
-        ]);
-        set({
-          activeSessionDetail: detail,
-          events: mergeSortedEvents([], page.events),
-          eventsHasMore: page.has_more,
-          eventsNextBefore: page.next_before,
-          eventsTotalCount: page.total_count,
-          composerDraft: res.restored_user_text,
-        });
-        void get().refreshPromptView(sessionId);
-        useUiStore.getState().showToast(`已撤回至 #${res.reverted_to_seq}，原提问已回填`, 'info');
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '撤回上轮失败';
-        useUiStore.getState().showToast(msg, 'error');
+        await rollbackSessionApi(sessionId);
+      } catch {
+        useUiStore.getState().showToast('当前版本已停用回滚操作', 'info');
       }
     },
 
@@ -531,52 +717,47 @@ export const useSessionStore = create<SessionState>((set, get) => {
       set({ compacting: true });
       try {
         const res = await compactSessionApi(sessionId, {
-          keep_hint: keepHint.trim(),
-          api_key_id: get().selectedApiKeyId ?? undefined,
+          keep_hint: keepHint.trim() || undefined,
+          provider_id: get().selectedProviderId || undefined,
+          model_id: get().selectedModelId || undefined,
         });
-        const [detail, page] = await Promise.all([
-          getSessionDetailApi(sessionId),
-          getEventsPageApi(sessionId, { limit: 200 }),
-        ]);
-        set({
-          compacting: false,
-          activeSessionDetail: detail,
-          events: mergeSortedEvents([], page.events),
-          eventsHasMore: page.has_more,
-          eventsNextBefore: page.next_before,
-          eventsTotalCount: page.total_count,
-        });
-        void get().refreshPromptView(sessionId);
+        const page = await getSessionMessagesApi(sessionId, { limit: 200 });
+        if (get().activeSessionId === sessionId) {
+          set({
+            events: mergeSortedEvents([], page.events),
+            eventsHasMore: page.has_more,
+            eventsNextBefore: page.next_before,
+            eventsTotalCount: page.total_count,
+          });
+          void get().refreshSessionStatus(sessionId);
+        }
         if (res.compacted) {
-          useUiStore.getState().triggerInspectorPulse();
           useUiStore
             .getState()
-            .showToast(
-              `上下文已压缩（${res.tier.toUpperCase()}，预计节省 ${res.estimated_saved_tokens} tok）`,
-              'success',
-            );
+            .showToast(`已完成上下文压缩，预计节省 ~${res.estimated_saved_tokens} tokens`, 'success');
         } else {
-          useUiStore.getState().showToast('当前历史较短，暂无需触发压缩', 'info');
+          useUiStore.getState().showToast('当前上下文无需压缩', 'info');
         }
         return res;
       } catch (err) {
-        set({ compacting: false });
-        const msg = err instanceof Error ? err.message : '手动压缩失败';
-        useUiStore.getState().showToast(msg, 'error');
+        const message = err instanceof Error ? err.message : '上下文压缩失败';
+        useUiStore.getState().showToast(message, 'error');
         return null;
+      } finally {
+        set({ compacting: false });
       }
     },
 
     loadOlderEvents: async () => {
-      const { activeSessionId, eventsNextBefore, eventsHasMore, loadingOlderEvents } = get();
+      const { activeSessionId, eventsHasMore, eventsNextBefore, loadingOlderEvents } = get();
       if (!activeSessionId || !eventsHasMore || eventsNextBefore === null || loadingOlderEvents) {
         return;
       }
       set({ loadingOlderEvents: true });
       try {
-        const page = await getEventsPageApi(activeSessionId, {
+        const page = await getSessionMessagesApi(activeSessionId, {
           before: eventsNextBefore,
-          limit: 100,
+          limit: 200,
         });
         if (get().activeSessionId !== activeSessionId) return;
         set((s) => ({
@@ -591,17 +772,45 @@ export const useSessionStore = create<SessionState>((set, get) => {
       }
     },
 
-    refreshPromptView: async (sessionId) => {
-      const sid = sessionId ?? get().activeSessionId;
-      if (!sid) return;
+    refreshSessionStatus: async (targetSessionId) => {
+      const sessionId = targetSessionId ?? get().activeSessionId;
+      if (!sessionId) return null;
+      try {
+        const status = await getSessionStatusApi(sessionId);
+        if (get().activeSessionId === sessionId) {
+          set({ sessionStatus: status });
+        }
+        return status;
+      } catch {
+        return null;
+      }
+    },
+
+    refreshTurnsSummary: async (targetSessionId) => {
+      const sessionId = targetSessionId ?? get().activeSessionId;
+      if (!sessionId) return [];
+      try {
+        const turns = await listSessionTurnsApi(sessionId);
+        if (get().activeSessionId === sessionId) {
+          set({ turnsSummary: turns });
+        }
+        return turns;
+      } catch {
+        return [];
+      }
+    },
+
+    refreshPromptView: async (targetSessionId) => {
+      const sessionId = targetSessionId ?? get().activeSessionId;
+      if (!sessionId) return;
       set({ loadingPromptView: true });
       try {
-        const view = await getPromptViewApi(sid);
-        if (get().activeSessionId === sid) {
+        const view = await getPromptViewApi(sessionId);
+        if (get().activeSessionId === sessionId) {
           set({ promptView: view, loadingPromptView: false });
         }
       } catch {
-        if (get().activeSessionId === sid) {
+        if (get().activeSessionId === sessionId) {
           set({ loadingPromptView: false });
         }
       }
@@ -619,18 +828,23 @@ export const useSessionStore = create<SessionState>((set, get) => {
         searchQuery: '',
         activeSessionId: null,
         activeSessionDetail: null,
+        sessionStatus: null,
+        turnsSummary: [],
         events: [],
         eventsHasMore: false,
         eventsNextBefore: null,
         eventsTotalCount: 0,
+        loadingSessions: false,
+        loadingSession: false,
+        loadingOlderEvents: false,
         promptView: null,
+        loadingPromptView: false,
         isStreaming: false,
         compacting: false,
         reconnectingAttempt: 0,
         streamError: null,
         composerDraft: '',
         pendingAttachments: [],
-        modelOverrides: {},
         goalContract: { ...DEFAULT_GOAL_CONTRACT },
       });
     },

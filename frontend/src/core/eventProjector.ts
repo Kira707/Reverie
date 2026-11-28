@@ -7,7 +7,7 @@
  * RAG citations, and offline Eval trajectory replay.
  */
 
-import type { SessionStatus } from '@/types/api';
+import type { ExecutionMode, SessionStatus } from '@/types/api';
 import {
   EVENT_CATEGORY_MAP,
   EVENT_TYPES,
@@ -431,6 +431,7 @@ export function projectSessionUiState(
         mode: currentMode,
         steps: [],
         injections: [],
+        modeChanges: [],
         errors: [],
         interrupts: [],
         isRunning: turnActive,
@@ -502,6 +503,7 @@ export function projectSessionUiState(
           mode: currentMode,
           steps: [],
           injections: [],
+          modeChanges: [],
           errors: [],
           interrupts: [],
           isRunning: true,
@@ -806,6 +808,24 @@ export function projectSessionUiState(
         break;
       }
 
+      case EVENT_TYPES.MODE_CHANGED: {
+        const nextMode = String(ev.data.to_mode || currentMode);
+        const prevMode = String(ev.data.from_mode || currentMode);
+        currentMode = nextMode;
+        if (currentTurn) {
+          currentTurn.mode = nextMode;
+          currentTurn.modeChanges.push({
+            seq: ev.seq,
+            fromMode: prevMode,
+            toMode: nextMode,
+            trigger: ev.data.trigger ?? 'agent',
+            reason: ev.data.reason ?? '',
+            timeMs: ev.time_ms,
+          });
+        }
+        break;
+      }
+
       case EVENT_TYPES.COMPACTION_SUMMARY: {
         const coversToSeq =
           typeof ev.data.covers_to_seq === 'number'
@@ -935,6 +955,9 @@ export function projectSessionUiState(
   const canRollback = derivedStatus !== 'running' && (hasNonSyntheticUserTurn || turns.length > 0);
   const latestSeq = ordered.length > 0 ? (ordered[ordered.length - 1]?.seq ?? -1) : -1;
 
+  const activeMode: ExecutionMode =
+    currentMode === 'plan' || currentMode === 'goal' ? currentMode : 'standard';
+
   return {
     streamItems,
     turns,
@@ -942,6 +965,7 @@ export function projectSessionUiState(
     rolledBackRanges,
     waterline,
     derivedStatus,
+    activeMode,
     latestSeq,
     canRollback,
     pendingApprovalCallId,
