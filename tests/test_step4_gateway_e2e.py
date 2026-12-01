@@ -253,7 +253,8 @@ async def test_production_startup_requires_bootstrap_invite() -> None:
 
 
 async def test_full_m1_backend_gateway_flow(tmp_path: Path) -> None:
-    db = DatabaseManager.from_url("sqlite+aiosqlite:///:memory:")
+    # SSE readers and the detached runner need separate database connections.
+    db = DatabaseManager.from_url(f"sqlite+aiosqlite:///{(tmp_path / 'gateway.db').as_posix()}")
     async with db.engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
@@ -503,7 +504,7 @@ async def test_full_m1_backend_gateway_flow(tmp_path: Path) -> None:
             assert usage["child_session_count"] == 1
             assert usage["total_tokens"] == (340 + 660 + 830) + 150
 
-            # 8. Send second turn, verify rollback endpoint is removed (404) & duplicate preserves full context.
+            # 8. Roll back the second turn and verify its immutable tombstone and projected context.
             r_sse2 = await client.post(
                 f"/api/sessions/{session_id}/messages",
                 headers=headers,
@@ -511,7 +512,14 @@ async def test_full_m1_backend_gateway_flow(tmp_path: Path) -> None:
             )
             assert r_sse2.status_code == 200
             r_rb = await client.post(f"/api/sessions/{session_id}/rollback", headers=headers)
-            assert r_rb.status_code == 404
+            assert r_rb.status_code == 200, r_rb.text
+            rollback = r_rb.json()
+            assert rollback["session_id"] == session_id
+            assert rollback["restored_user_text"] == "Follow-up question"
+            assert rollback["reverted_to_seq"] == rollback["rolled_back_user_seq"] - 1
+            page = await client.get(f"/api/sessions/{session_id}/events/page", params={"conversation_only": False})
+            assert page.json()["events"][-1]["type"] == "turn/rolled_back"
+            assert page.json()["events"][-1]["data"]["target_user_seq"] == rollback["rolled_back_user_seq"]
 
             r_dup = await client.post(f"/api/sessions/{session_id}/duplicate", headers=headers)
             assert r_dup.status_code == 201
@@ -523,12 +531,12 @@ async def test_full_m1_backend_gateway_flow(tmp_path: Path) -> None:
             assert r_pv.status_code == 200
             pv = r_pv.json()
             assert pv["blocks"][0]["category"] == "system_core"
-            assert any("Follow-up question" in str(m.get("content") or "") for m in pv["messages"])
+            assert all("Follow-up question" not in str(m.get("content") or "") for m in pv["messages"])
 
-            # Duplicated session retains complete context including turn 2.
+            # Duplication preserves the rollback projection.
             r_dup_pv = await client.get(f"/api/sessions/{dup_id}/prompt-view")
             assert r_dup_pv.status_code == 200
-            assert any("Follow-up question" in str(m.get("content") or "") for m in r_dup_pv.json()["messages"])
+            assert r_dup_pv.json()["messages"] == pv["messages"]
 
             # 9. Reconnect replay via after_seq and status reconciliation after simulated crash.
             r_replay = await client.get(f"/api/sessions/{session_id}/stream", params={"after_seq": fork_seq})
@@ -553,7 +561,8 @@ async def test_full_m1_backend_gateway_flow(tmp_path: Path) -> None:
 
 async def test_live_interrupt_and_process_pool_pdf_parsing(tmp_path: Path) -> None:
     """Verify real ProcessPoolExecutor(max_workers=1) PDF parsing and mid-stream cooperative interrupt."""
-    db = DatabaseManager.from_url("sqlite+aiosqlite:///:memory:")
+    # SSE readers and the detached runner need separate database connections.
+    db = DatabaseManager.from_url(f"sqlite+aiosqlite:///{(tmp_path / 'gateway.db').as_posix()}")
     async with db.engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 

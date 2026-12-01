@@ -21,7 +21,7 @@ from typing import Any
 
 from ...protocols import ToolContext, ToolOutput
 from ...sandbox.process import run_process
-from ...sandbox.workspace import WorkspaceQuotaManager, contained_path
+from ...sandbox.workspace import WorkspaceQuotaManager, contained_path, run_workspace_operation
 
 _DEFAULT_READ_WINDOW = 250
 _READ_CHUNK_BYTES = 64 * 1024
@@ -148,7 +148,7 @@ async def tool_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             ws.write_bytes(args["path"], encoded)
             return existed, previous
 
-    existed, previous = await asyncio.to_thread(write)
+    existed, previous = await run_workspace_operation(write)
     rel = target.relative_to(ctx.workspace_root.resolve()).as_posix()
     diff_str = _unified_diff(rel, previous, content)
     line_count = len(content.splitlines())
@@ -200,7 +200,7 @@ async def tool_edit(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             ui_diff=_unified_diff(rel, before, after),
         )
 
-    return await asyncio.to_thread(edit)
+    return await run_workspace_operation(edit)
 
 
 def _glob_sync(root: Path, base: Path, pattern: str) -> tuple[list[str], bool]:

@@ -85,6 +85,7 @@ class SessionOut(BaseModel):
 
 
 class ProjectWithSessionsOut(BaseModel):
+    files_revision: int = 0
     id: uuid.UUID
     owner_id: uuid.UUID
     name: str
@@ -316,3 +317,10 @@ class StructuredPromptViewOut(BaseModel):
     total_estimated_tokens: int
     cached_prefix_tokens: int
     context_window: int
+
+
+class RollbackResponse(BaseModel):
+    session_id: uuid.UUID
+    rolled_back_user_seq: int
+    reverted_to_seq: int
+    restored_user_text: str

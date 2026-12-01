@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..events import (
+    ASSISTANT_CHUNK,
     ASSISTANT_MESSAGE,
     COMPACTION_SUMMARY,
     CONFIG_SNAPSHOT,
@@ -21,6 +22,9 @@ from ..events import (
     USER_MESSAGE,
     SessionEvent,
 )
+
+if TYPE_CHECKING:
+    from ..protocols import EventStore
 
 ORPHAN_TOOL_RESULT_PLACEHOLDER = "[未完成：调用已中断]"
 DEFAULT_PRUNED_TOOL_PLACEHOLDER = "[已折叠：早期工具输出已压缩]"
@@ -131,6 +135,34 @@ def covered_sequence(baseline: SessionEvent | None) -> int:
 
 def latest_snapshot(active: Sequence[SessionEvent]) -> SessionEvent | None:
     return next((ev for ev in reversed(active) if ev.type == CONFIG_SNAPSHOT), None)
+
+
+CONTEXT_BOUNDARY_TYPES = (TURN_ROLLED_BACK, CONFIG_SNAPSHOT, COMPACTION_SUMMARY)
+
+
+def context_read_bounds(boundaries: Sequence[SessionEvent]) -> tuple[int, set[int]]:
+    active = _filter_rolled_back(boundaries)
+    baseline = latest_compaction(active)
+    snapshot = latest_snapshot(active)
+    keep = {event.seq for event in boundaries if event.type == TURN_ROLLED_BACK}
+    if snapshot is not None:
+        keep.add(snapshot.seq)
+    if baseline is not None:
+        keep.add(baseline.seq)
+        pinned = baseline.data.get("pinned_user_seq")
+        if isinstance(pinned, int):
+            keep.add(pinned)
+    return covered_sequence(baseline), keep
+
+
+async def read_context(
+    store: EventStore, session_id: str, *, truncate: bool = True, retain_types: tuple[str, ...] = (),
+) -> list[SessionEvent]:
+    """Read via the optional context-store seam, retaining compatibility with full-log adapters."""
+    read = getattr(store, "read_context", None)
+    if read is not None:
+        return await read(session_id, truncate=truncate, retain_types=retain_types)
+    return [event for event in await store.read(session_id) if event.type != ASSISTANT_CHUNK]
 
 
 def _snapshot_tools(

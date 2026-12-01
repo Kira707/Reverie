@@ -18,6 +18,7 @@ from backend.routers.deps import (
     get_current_user,
     get_db,
     get_project_service,
+    get_turn_manager,
     get_session_service,
 )
 from backend.schemas.projects import (
@@ -35,6 +36,7 @@ from backend.schemas.projects import (
 )
 from backend.schemas.sessions import ProjectTreeResponse
 from backend.services.project_service import ProjectService
+from backend.services.turn_manager import TurnManager
 from backend.services.session_service import SessionService
 from backend.services.workspace_files import FILE_BLOCK_BYTES
 
@@ -143,8 +145,9 @@ async def delete_project(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     project_service: ProjectService = Depends(get_project_service),
+    turn_manager: TurnManager = Depends(get_turn_manager),
 ) -> Response:
-    await project_service.delete_project(db, user.id, project_id)
+    await project_service.delete_project(db, user.id, project_id, turn_manager=turn_manager)
     return Response(status_code=204)
 
 
@@ -155,9 +158,9 @@ async def list_files(
     db: AsyncSession = Depends(get_db),
     project_service: ProjectService = Depends(get_project_service),
 ) -> FileTreeResponse:
-    await project_service.get_owned_project(db, user.id, project_id)
+    project = await project_service.get_owned_project(db, user.id, project_id)
     tree, entries = await project_service.list_file_tree(project_id)
-    return FileTreeResponse(project_id=project_id, tree=tree, entries=entries)
+    return FileTreeResponse(project_id=project_id, files_revision=project.files_revision, tree=tree, entries=entries)
 
 
 @router.post("/{project_id}/files", response_model=UploadResponse, status_code=201)

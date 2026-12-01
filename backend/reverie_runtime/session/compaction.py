@@ -38,6 +38,7 @@ from .projection import (
     latest_compaction,
     latest_snapshot,
     pair_tool_results,
+    read_context,
 )
 
 if TYPE_CHECKING:
@@ -122,6 +123,27 @@ def estimate_prompt_tokens(
             additional_tools = tools if previous_tools != tools else []
             return int(usage.data["prompt_tokens"]) + request_size(messages[len(anchor):], additional_tools)
     return request_size(messages, tools)
+
+
+# Budgeting retains measurement and conversation boundaries from the covered prefix.
+BUDGET_EVENT_TYPES = (USER_MESSAGE, LLM_USAGE, STEP_START, TURN_END, CONFIG_SNAPSHOT, COMPACTION_SUMMARY)
+
+
+async def estimate_context_prompt_tokens(
+    ctx: RuntimeContext,
+    log: Sequence[SessionEvent],
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    *,
+    replay_source: str | None = None,
+) -> int:
+    active = _filter_rolled_back(log)
+    baseline = latest_compaction(active)
+    usage = latest_main_usage(active)
+    if baseline is not None and usage is not None and usage_request_sequence(active, usage) < baseline.seq:
+        # A request made before the current summary needs the original prefix for its cache anchor.
+        active = await read_context(ctx.store, ctx.session_id, truncate=False)
+    return estimate_prompt_tokens(active, messages, tools, model_id=ctx.model.model_id, replay_source=replay_source)
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,12 +331,14 @@ async def compact_session(
     if ctx.runtime_mode == RuntimeMode.DETERMINISTIC and not (force or emergency):
         return CompactionResult(False)
 
-    log = _filter_rolled_back(await ctx.store.read(ctx.session_id))
+    log = _filter_rolled_back(await read_context(
+        ctx.store, ctx.session_id, retain_types=BUDGET_EVENT_TYPES,
+    ))
     tools = tools_schema if tools_schema is not None else ctx.tools.schemas()
     replay_source = getattr(ctx.model, "reasoning_replay_source", None)
     messages = derive_messages(log, reasoning_replay_source=replay_source)
     budget = context_budget(ctx, threshold)
-    prompt = estimate_prompt_tokens(log, messages, tools, model_id=ctx.model.model_id, replay_source=replay_source)
+    prompt = await estimate_context_prompt_tokens(ctx, log, messages, tools, replay_source=replay_source)
     hard = prompt > budget.hard
     if not (force or emergency or hard) and prompt < budget.soft:
         return CompactionResult(False)
@@ -392,9 +416,8 @@ async def compact_session(
                     pruned_result_seqs = l1_data["pruned_result_seqs"]
                     if emergency or hard:
                         folded_messages = derive_messages(log, reasoning_replay_source=replay_source)
-                        folded_prompt = estimate_prompt_tokens(
-                            log, folded_messages, tools,
-                            model_id=ctx.model.model_id, replay_source=replay_source,
+                        folded_prompt = await estimate_context_prompt_tokens(
+                            ctx, log, folded_messages, tools, replay_source=replay_source,
                         )
                         if folded_prompt <= budget.hard:
                             return result

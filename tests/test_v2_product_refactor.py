@@ -143,7 +143,7 @@ async def test_anthropic_adapter_streaming_thinking_and_cache() -> None:
 async def test_v2_product_refactor_full_gateway_flow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db = DatabaseManager.from_url("sqlite+aiosqlite:///:memory:")
+    db = DatabaseManager.from_url(f"sqlite+aiosqlite:///{(tmp_path / 'gateway.db').as_posix()}")
     async with db.engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     async with db.session_factory() as s:
@@ -523,7 +523,6 @@ async def test_v2_product_refactor_full_gateway_flow(
 
             # Removed endpoints return 404
             assert (await client.get(f"/api/projects/{proj_id}/files/archive")).status_code == 404
-            assert (await client.post(f"/api/sessions/{qs_sid}/rollback", headers=headers)).status_code == 404
             search = await client.post(f"/api/projects/{proj_id}/kb/search", headers=headers, json={"query": "x"})
             assert search.status_code == 200
             assert search.json()["citations"] == []
@@ -558,5 +557,9 @@ async def test_v2_product_refactor_full_gateway_flow(
             assert tr["cache_hit_rate"] == pytest.approx(0.75)
             assert len(tr["blocks"]) >= 2
             assert isinstance(tr["blocks"][0]["cache_hit"], bool)
+
+            rollback = await client.post(f"/api/sessions/{qs_sid}/rollback", headers=headers)
+            assert rollback.status_code == 200
+            assert len((await client.get(f"/api/sessions/{qs_sid}/turns")).json()) == 2
 
     await db.dispose()

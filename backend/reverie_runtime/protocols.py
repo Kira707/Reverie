@@ -99,6 +99,12 @@ class EventStore(Protocol):
     async def read(self, session_id: str, after_seq: int = -1) -> list[SessionEvent]: ...
 
 
+class ContextEventStore(Protocol):
+    async def read_context(
+        self, session_id: str, *, truncate: bool = True, retain_types: tuple[str, ...] = (),
+    ) -> list[SessionEvent]: ...
+
+
 @runtime_checkable
 class ModelAdapter(Protocol):
     model_id: str

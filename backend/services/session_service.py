@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast, get_args
 
-from sqlalchemy import select
+from pydantic import ValidationError as SchemaValidationError
+from sqlalchemy import BigInteger, Float, case, cast as sql_cast, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.errors import ConflictError, NotFoundError, ValidationError
@@ -17,6 +19,13 @@ from backend.models import Project, Session, SessionEventRecord, User
 from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
 from backend.reverie_runtime.events import (
     AGENT_ERROR,
+    AGENT_INTERRUPT,
+    INTERACTION_QUESTION,
+    INTERACTION_RESOLVED,
+    MODE_CHANGED,
+    TOOL_APPROVAL,
+    TOOL_CALL,
+    TOOL_RESULT,
     ASSISTANT_MESSAGE,
     LLM_USAGE,
     SESSION_FORKED,
@@ -24,6 +33,7 @@ from backend.reverie_runtime.events import (
     STEP_START,
     TURN_END,
     TURN_START,
+    TURN_ROLLED_BACK,
     USER_MESSAGE,
     SessionEvent,
     now_ms,
@@ -58,6 +68,7 @@ from backend.schemas.sessions import (
     GoalProgressOut,
     ProjectTreeResponse,
     ProjectWithSessionsOut,
+    RollbackResponse,
     PromptBlockOut,
     SessionCreate,
     SessionDetailOut,
@@ -72,6 +83,7 @@ from backend.schemas.sessions import (
     TurnTraceBlockOut,
     TurnTraceOut,
 )
+from backend.services.event_bus import EventBus, task_state
 from backend.services.interactions import WAITING_STATUSES, find_pending_interaction
 from backend.services.pg_event_store import PgEventStore
 from backend.services.project_service import ProjectService
@@ -95,14 +107,6 @@ def sanitize_model_overrides(raw: dict[str, Any] | None) -> dict[str, Any]:
     if not raw:
         return {}
     return {k: v for k, v in raw.items() if k not in _DISALLOWED_USER_OVERRIDES and v is not None}
-
-
-def _compute_task_state(sess: Session) -> SessionTaskState:
-    if sess.status == "running" or sess.status in WAITING_STATUSES:
-        return "running"
-    if sess.has_unread:
-        return "unread"
-    return "idle"
 
 
 def resolve_approval_mode(
@@ -129,31 +133,57 @@ def _sum_usage_tokens(log: Iterable[SessionEvent]) -> int:
     return sum(_total_tokens(ev.data) for ev in log if ev.type == LLM_USAGE and unique_usage(ev.data, seen))
 
 
-def _derive_reconciled_status(log: list[SessionEvent]) -> str:
-    """Infer true session status from the immutable event log after a lost worker."""
-    active = _filter_rolled_back(log)
-    if not active:
-        return "idle"
+_RECOVERY_TYPES = (
+    TURN_START, TURN_END, TOOL_CALL, TOOL_RESULT, TURN_ROLLED_BACK, SESSION_FORKED, AGENT_ERROR,
+    TOOL_APPROVAL, INTERACTION_QUESTION, INTERACTION_RESOLVED, MODE_CHANGED,
+)
 
-    for ev in reversed(active):
-        if ev.type == TURN_END:
-            return (
-                "error" if ev.data.get("outcome") == "failed" or ev.data.get("stop_reason") == "error"
-                else "idle"
-            )
-        if ev.type == AGENT_ERROR:
-            return "error"
-        if ev.type == TURN_START:
-            break
-    return "idle"
+
+def _open_turns(log: list[SessionEvent], active_turn_id: str | None) -> dict[str, dict[str, None]]:
+    """Pair matching turn IDs. Legacy untagged calls belong to the enclosing turn."""
+    opened: dict[str, dict[str, None]] = {}
+    ended: set[str] = set()
+    current = None
+    for event in _filter_rolled_back(log):
+        turn_id = event.data.get("turn_id")
+        if event.type == SESSION_FORKED:
+            opened.clear()
+            ended.clear()
+            current = None
+        elif event.type == TURN_START:
+            current = turn_id or f"legacy-{event.seq}"
+            opened[current] = {}
+            ended.discard(current)
+        elif event.type == TURN_END:
+            turn_id = turn_id or current or active_turn_id or "legacy"
+            if turn_id:
+                opened.pop(turn_id, None)
+                ended.add(turn_id)
+            if current == turn_id:
+                current = None
+        elif event.type in (TOOL_CALL, TOOL_RESULT):
+            call_id = event.data.get("tool_call_id") or event.data.get("call_id")
+            if not call_id:
+                continue
+            turn_id = turn_id or current or active_turn_id or "legacy"
+            if event.type == TOOL_CALL and turn_id not in ended:
+                opened.setdefault(turn_id, {})[str(call_id)] = None
+            elif turn_id in opened:
+                opened[turn_id].pop(str(call_id), None)
+                if turn_id == "legacy" and not opened[turn_id]:
+                    del opened[turn_id]
+    return opened
 
 
 class SessionService:
     """Session CRUD, project-session tree, pin/read/duplicate, status telemetry, and turn trace."""
 
-    def __init__(self, event_store: PgEventStore, default_model: str = "deepseek-chat") -> None:
+    def __init__(
+        self, event_store: PgEventStore, default_model: str = "deepseek-chat", *, event_bus: EventBus | None = None,
+    ) -> None:
         self._store = event_store
         self._default_model = default_model
+        self._bus = event_bus
 
     async def create_session(
         self,
@@ -168,9 +198,12 @@ class SessionService:
                 raise ValidationError("project_id is required")
             project = await project_service.ensure_default_project(db, user_id)
         else:
-            project = await db.get(Project, payload.project_id)
+            project = await ProjectService.lock_project(db, payload.project_id)
             if project is None or project.owner_id != user_id:
                 raise NotFoundError("Project not found")
+        if payload.project_id is None:
+            project = await ProjectService.lock_project(db, project.id)
+        ProjectService.require_active(project)
 
         overrides = sanitize_model_overrides(payload.model_overrides_json)
         if payload.provider_id:
@@ -199,21 +232,13 @@ class SessionService:
             model_overrides_json=overrides,
         )
         db.add(sess)
-        await db.commit()
-        await db.refresh(sess)
-
+        await db.flush()
         session_out = self._to_session_out(sess, step_count=0, total_tokens=0)
-        await self._store.append(
-            str(sess.id),
-            SESSION_START,
-            {
-                "mode": sess.mode,
-                "project_id": str(sess.project_id),
-                "parent_id": str(sess.parent_id) if sess.parent_id else None,
-                "title": sess.title,
-                "session": session_out.model_dump(mode="json"),
-            },
-        )
+        await self._store.append_many_in_tx(db, str(sess.id), [(SESSION_START, {
+            "mode": sess.mode, "project_id": str(sess.project_id), "parent_id": None,
+            "title": sess.title, "session": session_out.model_dump(mode="json"),
+        })])
+        await db.commit()
         return session_out
 
     async def get_owned_session(
@@ -222,6 +247,17 @@ class SessionService:
         sess = await db.get(Session, session_id)
         if sess is None or sess.user_id != user_id:
             raise NotFoundError("Session not found")
+        return sess
+
+    async def _lock_owned_session(
+        self, db: AsyncSession, user_id: uuid.UUID, session_id: uuid.UUID,
+    ) -> Session:
+        sess = await self.get_owned_session(db, user_id, session_id)
+        project = await ProjectService.lock_project(db, sess.project_id)
+        ProjectService.require_active(project)
+        sess = await self._store.lock_session(db, session_id)
+        if sess.lifecycle != "active":
+            raise ConflictError("Session is being deleted", code="resource_draining")
         return sess
 
     @staticmethod
@@ -245,7 +281,7 @@ class SessionService:
             mode=sess.mode,
             approval_mode=resolve_approval_mode(None, sess.approval_mode, {}, {}),
             status=sess.status,
-            task_state=_compute_task_state(sess),
+            task_state=cast(SessionTaskState, task_state(sess)),
             is_pinned=bool(sess.is_pinned),
             has_unread=bool(sess.has_unread),
             preset_id=sess.preset_id,
@@ -278,32 +314,17 @@ class SessionService:
             return []
 
         session_ids = [s.id for s in sessions]
-        ev_rows = (
-            await db.execute(
-                select(
-                    SessionEventRecord.session_id,
-                    SessionEventRecord.type,
-                    SessionEventRecord.data,
-                ).where(
-                    SessionEventRecord.session_id.in_(session_ids),
-                    SessionEventRecord.type.in_((STEP_START, LLM_USAGE, USER_MESSAGE)),
-                )
-            )
-        ).all()
-
-        step_counts: dict[uuid.UUID, int] = defaultdict(int)
-        token_totals: dict[uuid.UUID, int] = defaultdict(int)
+        grouped = self._usage_metrics(db, session_ids, grouped=True)
+        metrics = {row.session_id: row for row in await db.execute(grouped)}
         user_texts: dict[uuid.UUID, list[str]] = defaultdict(list)
-
-        seen_usage: dict[uuid.UUID, set[str]] = defaultdict(set)
-        for sid, ev_type, data in ev_rows:
-            payload = data or {}
-            if ev_type == STEP_START:
-                step_counts[sid] += 1
-            elif ev_type == LLM_USAGE and unique_usage(payload, seen_usage[sid]):
-                token_totals[sid] += _total_tokens(payload)
-            elif ev_type == USER_MESSAGE and q:
-                user_texts[sid].append(str(payload.get("content") or ""))
+        if q and q.strip():
+            rows = await db.execute(select(
+                SessionEventRecord.session_id, SessionEventRecord.data["content"].as_string()
+            ).where(
+                SessionEventRecord.session_id.in_(session_ids), SessionEventRecord.type == USER_MESSAGE,
+            ))
+            for sid, content in rows:
+                user_texts[sid].append(str(content or ""))
 
         query_lower = (q or "").strip().lower()
         results: list[SessionOut] = []
@@ -316,8 +337,8 @@ class SessionService:
             results.append(
                 self._to_session_out(
                     sess,
-                    step_count=step_counts[sess.id],
-                    total_tokens=token_totals[sess.id],
+                    step_count=metrics[sess.id].steps if sess.id in metrics else 0,
+                    total_tokens=metrics[sess.id].total if sess.id in metrics else 0,
                 )
             )
         return results
@@ -348,6 +369,7 @@ class SessionService:
                 settings_json=dict(p.settings_json or {}),
                 created_at=p.created_at,
                 updated_at=p.updated_at,
+                files_revision=p.files_revision,
                 sessions=by_project.get(p.id, []),
             )
             for p in projects
@@ -361,7 +383,7 @@ class SessionService:
         session_id: uuid.UUID,
         payload: SessionUpdate,
     ) -> SessionOut:
-        sess = await self.get_owned_session(db, user_id, session_id)
+        sess = await self._lock_owned_session(db, user_id, session_id)
         if payload.title is not None:
             sess.title = payload.title.strip()
         if payload.is_pinned is not None:
@@ -395,10 +417,9 @@ class SessionService:
             sess.updated_at = _utcnow()
 
         await db.commit()
-        await db.refresh(sess)
-        log = await self._store.read(str(sess.id))
-        steps = sum(1 for e in log if e.type == STEP_START)
-        tokens = _sum_usage_tokens(log)
+        if payload.has_unread is not None and self._bus is not None:
+            await self._bus.session_changed(sess, "read" if not payload.has_unread else "unread")
+        steps, tokens = await self._own_metrics(db, sess.id)
         return self._to_session_out(sess, step_count=steps, total_tokens=tokens)
 
     async def mark_read(
@@ -408,6 +429,25 @@ class SessionService:
             db, user_id, session_id, SessionUpdate(has_unread=False)
         )
 
+    @staticmethod
+    async def _recovery_log(db: AsyncSession, session_id: uuid.UUID) -> list[SessionEvent]:
+        event = SessionEventRecord
+        light = event.type.in_((TOOL_CALL, TOOL_RESULT, AGENT_ERROR))
+        rows = await db.execute(select(
+            event.seq, event.type, event.time_ms,
+            case((~light, event.data)).label("payload"),
+            case((light, event.data["turn_id"].as_string())).label("turn_id"),
+            case((light, func.coalesce(
+                event.data["tool_call_id"].as_string(), event.data["call_id"].as_string(),
+            ))).label("call_id"),
+        ).where(event.session_id == session_id, event.type.in_(_RECOVERY_TYPES)).order_by(event.seq))
+        return [
+            SessionEvent(seq, kind, time_ms, payload if payload is not None else {
+                "turn_id": turn_id, "tool_call_id": call_id,
+            })
+            for seq, kind, time_ms, payload, turn_id, call_id in rows
+        ]
+
     async def reconcile_status(
         self,
         db: AsyncSession,
@@ -416,97 +456,148 @@ class SessionService:
         turn_manager: TurnManager,
         coordinator: CoordinationBackend,
     ) -> Session:
-        """Self-heal stale ``running`` sessions when no active worker holds the lock."""
-        if sess.status != "running":
+        """Recover abandoned attempts under the same row lock used by turn admission."""
+        sid = str(sess.id)
+        if sess.lifecycle != "active":
             return sess
-        sid_str = str(sess.id)
-        if turn_manager.is_running_locally(sid_str):
-            return sess
-        owner = await coordinator.get_turn_owner(sid_str)
-        if owner is not None:
+        if await coordinator.get_turn_owner(sid) is not None:
             return sess
 
+        # The common terminal path is read-only. Recheck after taking the write lock.
+        log = await self._recovery_log(db, sess.id)
+        if sess.status not in WAITING_STATUSES and sess.status != "running" and not _open_turns(log, sess.active_turn_id):
+            return sess
         sess = await self._store.lock_session(db, sess.id)
-        if sess.status != "running" or await coordinator.get_turn_owner(sid_str) is not None:
+        if sess.lifecycle != "active" or await coordinator.get_turn_owner(sid) is not None:
             await db.commit()
             return sess
-        log = await self._store.read_in_tx(db, sid_str)
-        pending = find_pending_interaction(sid_str, log, active_turn_id=sess.active_turn_id)
-        healed = (
-            "awaiting_input" if pending.info.kind == "question" else "awaiting_approval"
-        ) if pending else _derive_reconciled_status(log)
-        if pending is None:
+        log = await self._recovery_log(db, sess.id)
+        try:
+            pending = find_pending_interaction(sid, log, active_turn_id=sess.active_turn_id)
+        except SchemaValidationError:
+            pending = None
+        opened = _open_turns(log, sess.active_turn_id)
+        if pending is not None:
+            opened.pop(pending.info.turn_id, None)
+        if opened:
+            entries = []
+            for turn_id, call_ids in opened.items():
+                entries.extend([
+                    (AGENT_INTERRUPT, {
+                        "turn_id": turn_id, "reason": "worker_lost", "recovered": True,
+                        "unresolved_call_ids": list(call_ids),
+                    }),
+                    (TURN_END, {
+                        "turn_id": turn_id, "outcome": "incomplete", "stop_reason": "interrupted",
+                        "recovered": True,
+                    }),
+                ])
+            sess.lease_epoch += 1
+            await self._store.append_many_in_tx(db, sid, entries)
+            sess.status = "error"
+            sess.has_unread = True
             sess.active_turn_id = None
-        sess.status = healed
+        elif pending is not None:
+            healed = "awaiting_input" if pending.info.kind == "question" else "awaiting_approval"
+            if sess.status == healed and sess.active_turn_id == pending.info.turn_id:
+                await db.commit()
+                return sess
+            sess.status = healed
+            sess.active_turn_id = pending.info.turn_id
+        elif sess.status == "running" or sess.status in WAITING_STATUSES:
+            terminal = next((
+                event for event in reversed(_filter_rolled_back(log))
+                if event.type in (TURN_END, AGENT_ERROR) and (
+                    sess.active_turn_id is None or event.data.get("turn_id") in (None, sess.active_turn_id)
+                )
+            ), None)
+            failed = terminal is not None and (
+                terminal.type == AGENT_ERROR or terminal.data.get("outcome") in {"failed", "incomplete"}
+                or terminal.data.get("stop_reason") == "error"
+            )
+            sess.status = "error" if failed else "idle"
+            sess.has_unread = True
+            sess.active_turn_id = None
+        else:
+            await db.commit()
+            return sess
         sess.updated_at = _utcnow()
         await db.commit()
-        await db.refresh(sess)
+        if self._bus is not None:
+            await self._bus.session_changed(sess, "worker_lost" if opened else "reconciled")
+            await self._bus.wake_session(sid)
         return sess
 
+    @staticmethod
+    def _usage_metrics(db: AsyncSession, session_ids, *, grouped: bool):
+        """Aggregate usage events, including historical unmetered/copy events absent from the ledger."""
+        event = SessionEventRecord
+        data = event.data
+
+        def integer(key: str):
+            return func.coalesce(sql_cast(func.nullif(data[key].as_string(), ""), BigInteger), 0)
+
+        prompt = integer("prompt_tokens")
+        completion = integer("completion_tokens")
+        usage_id = data["usage_id"].as_string()
+        if db.get_bind().dialect.name == "postgresql":
+            string_id = func.jsonb_typeof(data["usage_id"]) == "string"
+        else:
+            string_id = func.json_type(data, "$.usage_id") == "text"
+        usage = event.type == LLM_USAGE
+        usage_id = case((usage & string_id, func.nullif(usage_id, "")))
+        ranking = [usage_id]
+        if grouped:
+            ranking.insert(0, event.session_id)
+        rows = select(
+            event.session_id, event.type,
+            case((usage, prompt), else_=0).label("prompt"),
+            case((usage, completion), else_=0).label("completion"),
+            case((usage, integer("cached_tokens")), else_=0).label("cached"),
+            case((usage, func.coalesce(func.nullif(integer("total_tokens"), 0), prompt + completion)),
+                 else_=0).label("total"),
+            case((usage, sql_cast(func.nullif(data["cost_usd"].as_string(), ""), Float)), else_=0).label("cost"),
+            usage_id.label("usage_id"),
+            func.row_number().over(partition_by=ranking, order_by=event.id).label("usage_rank"),
+        ).where(
+            event.session_id.in_(session_ids), event.type.in_((STEP_START, LLM_USAGE)),
+        ).subquery()
+        columns = (rows.c.session_id,) if grouped else ()
+        stmt = select(
+            *columns,
+            func.count().filter(rows.c.type == STEP_START).label("steps"),
+            *(func.coalesce(func.sum(rows.c[key]), 0).label(key)
+              for key in ("prompt", "completion", "cached", "total", "cost")),
+        ).where((rows.c.usage_id.is_(None)) | (rows.c.usage_rank == 1) | (rows.c.type == STEP_START))
+        return stmt.group_by(rows.c.session_id) if grouped else stmt
+
+    async def _own_metrics(self, db: AsyncSession, session_id: uuid.UUID) -> tuple[int, int]:
+        row = (await db.execute(self._usage_metrics(db, [session_id], grouped=False))).one()
+        return row.steps, row.total
+
     async def _collect_session_metrics(
-        self,
-        db: AsyncSession,
-        user_id: uuid.UUID,
-        sess: Session,
+        self, db: AsyncSession, user_id: uuid.UUID, sess: Session,
     ) -> tuple[SessionUsageSummary, int, int, int, int]:
-        tree = select(Session.id).where(Session.id == sess.id).cte(recursive=True)
-        tree = tree.union(
+        tree = select(Session.id).where(Session.id == sess.id).cte("session_tree", recursive=True)
+        tree = tree.union_all(
             select(Session.id).join(tree, Session.parent_id == tree.c.id).where(Session.user_id == user_id)
         )
-        all_ids = list((await db.execute(select(tree.c.id))).scalars())
-
-        rows = (
-            await db.execute(
-                select(
-                    SessionEventRecord.session_id,
-                    SessionEventRecord.seq,
-                    SessionEventRecord.type,
-                    SessionEventRecord.data,
-                ).where(SessionEventRecord.session_id.in_(all_ids))
-            )
-        ).all()
-
-        prompt_t = completion_t = cached_t = total_t = step_c = own_steps = own_tokens = 0
-        cost_usd = 0.0
-        latest_seq = -1
-
-        seen_tree: set[str] = set()
-        seen_own: set[str] = set()
-        for sid, seq, ev_type, data in rows:
-            if sid == sess.id and seq > latest_seq:
-                latest_seq = seq
-            payload = data or {}
-            if ev_type == STEP_START:
-                step_c += 1
-                if sid == sess.id:
-                    own_steps += 1
-            elif ev_type == LLM_USAGE:
-                tt = _total_tokens(payload)
-                if sid == sess.id and unique_usage(payload, seen_own):
-                    own_tokens += tt
-                if not unique_usage(payload, seen_tree):
-                    continue
-                pt = int(payload.get("prompt_tokens") or 0)
-                ct = int(payload.get("completion_tokens") or 0)
-                ca = int(payload.get("cached_tokens") or 0)
-                prompt_t += pt
-                completion_t += ct
-                cached_t += ca
-                total_t += tt
-                cost_usd += float(payload.get("cost_usd") or 0.0)
-
-        cache_rate = round(cached_t / prompt_t, 4) if prompt_t > 0 else 0.0
+        scope = select(tree.c.id)
+        row = (await db.execute(self._usage_metrics(db, scope, grouped=False))).one()
+        descendants = int(await db.scalar(select(func.count()).select_from(tree))) - 1
+        own_steps, own_tokens = await self._own_metrics(db, sess.id) if descendants else (row.steps, row.total)
+        latest_seq = await self._store.last_seq(db, sess.id)
         usage = SessionUsageSummary(
-            prompt_tokens=prompt_t,
-            completion_tokens=completion_t,
-            cached_tokens=cached_t,
-            total_tokens=total_t,
-            cache_hit_rate=cache_rate,
-            cost_usd=round(cost_usd, 8),
-            step_count=step_c,
-            child_session_count=len(all_ids) - 1,
+            prompt_tokens=row.prompt,
+            completion_tokens=row.completion,
+            cached_tokens=row.cached,
+            total_tokens=row.total,
+            cache_hit_rate=round(row.cached / row.prompt, 4) if row.prompt else 0.0,
+            cost_usd=round(row.cost, 8),
+            step_count=row.steps,
+            child_session_count=descendants,
         )
-        return usage, own_steps, own_tokens, latest_seq, cached_t
+        return usage, own_steps, own_tokens, latest_seq, row.cached
 
     async def get_session_detail(
         self,
@@ -533,7 +624,7 @@ class SessionService:
                 if isinstance(raw_contract, dict)
                 else GoalContract(objective=sess.title)
             )
-            own_log = await self._store.read(str(sess.id))
+            own_log = await self._store.read_context(str(sess.id), truncate=False)
             epoch = mode_epoch_events(own_log)
             if epoch and isinstance(epoch[0].data.get("goal_contract"), dict):
                 contract = GoalContract.from_dict(epoch[0].data["goal_contract"])
@@ -589,7 +680,7 @@ class SessionService:
             db, sess, turn_manager=turn_manager, coordinator=coordinator
         )
         usage, _, _, _, _ = await self._collect_session_metrics(db, user_id, sess)
-        log = await self._store.read(str(sess.id))
+        log = await self._store.read_context(str(sess.id), truncate=False)
         view = build_structured_prompt_view(log)
 
         provider_id, model_id, profile = await self._session_model_profile(db, sess, quota_service)
@@ -626,7 +717,7 @@ class SessionService:
             approval_mode=resolve_approval_mode(active_mode, sess.approval_mode, {}, {}),
             status=sess.status,
             pending_interaction=pending.info if pending and sess.status in WAITING_STATUSES else None,
-            task_state=_compute_task_state(sess),
+            task_state=cast(SessionTaskState, task_state(sess)),
             provider_id=provider_id,
             model_id=model_id,
             thinking_effort=effort,
@@ -658,12 +749,58 @@ class SessionService:
         session_id: uuid.UUID,
         *,
         turn_manager: TurnManager,
+        drain_timeout: float = 5,
     ) -> None:
-        sess = await self.get_owned_session(db, user_id, session_id)
-        if turn_manager.is_running_locally(str(sess.id)):
-            await turn_manager.request_interrupt(str(sess.id))
-        await db.delete(sess)
+        try:
+            async with asyncio.timeout(drain_timeout):
+                sess = await self._store.lock_session(db, session_id)
+                if sess.user_id != user_id:
+                    raise NotFoundError("Session not found")
+                sess.lifecycle = "deleting"
+                await db.commit()
+                # A subagent is supervised by its root turn handle.
+                await turn_manager.drain([session_id, *([sess.parent_id] if sess.parent_id else [])], timeout=None)
+        except TimeoutError as exc:
+            await db.rollback()
+            raise ConflictError("Session is still draining; retry deletion", code="resource_draining") from exc
+        sess = await self._store.lock_session(db, session_id)
+        await db.execute(delete(Session).where(Session.id == session_id))
         await db.commit()
+        if self._bus is not None:
+            await self._bus.session_changed(sess, "deleted", op="deleted")
+            await self._bus.wake_session(session_id)
+
+    async def rollback_session(
+        self, db: AsyncSession, user_id: uuid.UUID, session_id: uuid.UUID,
+        *, coordinator: CoordinationBackend,
+    ) -> RollbackResponse:
+        sess = await self._lock_owned_session(db, user_id, session_id)
+        if sess.status == "running" or sess.status in WAITING_STATUSES or await coordinator.get_turn_owner(str(session_id)):
+            raise ConflictError("Cannot roll back an active turn", code="turn_active")
+        log = await self._store.read_in_tx(db, str(session_id), types=(USER_MESSAGE, TURN_ROLLED_BACK))
+        target = next((
+            event for event in reversed(_filter_rolled_back(log))
+            if event.type == USER_MESSAGE and not event.data.get("is_synthetic")
+        ), None)
+        if target is None:
+            raise ConflictError("No user message to roll back", code="nothing_to_rollback")
+        restored = str(target.data.get("content") or "")
+        reverted = target.seq - 1
+        await self._store.append_many_in_tx(db, str(session_id), [(TURN_ROLLED_BACK, {
+            "target_user_seq": target.seq, "reverted_to_seq": reverted,
+        })])
+        sess.status = "idle"
+        sess.active_turn_id = None
+        sess.has_unread = False
+        sess.updated_at = _utcnow()
+        await db.commit()
+        if self._bus is not None:
+            await self._bus.session_changed(sess, "rolled_back")
+            await self._bus.wake_session(session_id)
+        return RollbackResponse(
+            session_id=session_id, rolled_back_user_seq=target.seq,
+            reverted_to_seq=reverted, restored_user_text=restored,
+        )
 
     async def fork_session(
         self,
@@ -673,8 +810,8 @@ class SessionService:
         *,
         at_seq: int,
     ) -> SessionOut:
-        source = await self.get_owned_session(db, user_id, session_id)
-        log = await self._store.read(str(source.id))
+        source = await self._lock_owned_session(db, user_id, session_id)
+        log = await self._store.read_in_tx(db, str(source.id))
         active = _filter_rolled_back(log)
 
         target_ev = next((ev for ev in active if ev.seq == at_seq), None)
@@ -702,8 +839,8 @@ class SessionService:
         title: str | None = None,
     ) -> SessionOut:
         """Duplicate a session within the same project preserving full context & runtime state."""
-        source = await self.get_owned_session(db, user_id, session_id)
-        log = await self._store.read(str(source.id))
+        source = await self._lock_owned_session(db, user_id, session_id)
+        log = await self._store.read_in_tx(db, str(source.id))
         last_seq = log[-1].seq if log else -1
         new_title = (title or f"{source.title} (副本)").strip()
         return await self._clone_events_into_new_session(
@@ -785,43 +922,55 @@ class SessionService:
         api_key_id: uuid.UUID | None = None,
         turn_manager: TurnManager,
     ) -> CompactResponse:
-        sess = await self.get_owned_session(db, user_id, session_id)
-        if sess.status == "running" or turn_manager.is_running_locally(str(sess.id)):
-            raise ConflictError("Cannot compact while a turn is actively running")
+        await db.close()
 
-        ov = sess.model_overrides_json or {}
-        eff_provider = provider_id or ov.get("provider_id")
-        eff_model = model_id or ov.get("model_id") or ov.get("model")
-        adapter, creds = await turn_manager.build_model_adapter(
-            db,
-            user_id,
-            provider_id=str(eff_provider) if eff_provider else None,
-            model_id=str(eff_model) if eff_model else None,
-            api_key_id=api_key_id,
-        )
-        ctx = RuntimeContext(
-            session_id=str(sess.id),
-            project_id=str(sess.project_id),
-            workspace_root=turn_manager.workspace_dir(sess.project_id),
-            store=turn_manager.metered_store(user_id, creds),
-            model=adapter,
-            tools=build_default_registry(),
-            system_prompt=load_default_system_prompt(),
-            execution_mode=sess.mode,
-            runtime_mode=RuntimeMode.LIVE,
-        )
-        res = await run_compaction(ctx, keep_hint=keep_hint, force=True)
-        sess.updated_at = _utcnow()
-        await db.commit()
-        return CompactResponse(
-            session_id=sess.id,
-            compacted=res.compacted,
-            tier=res.tier,
-            covers_to_seq=res.covers_to_seq,
-            pruned_count=len(res.pruned_calls),
-            estimated_saved_tokens=res.estimated_saved_tokens,
-            summary=res.summary,
-        )
+        async def compact(
+            sess: Session, guard: Callable[[Session], Awaitable[None]],
+        ) -> CompactResponse:
+            ov = sess.model_overrides_json or {}
+            eff_provider = provider_id or ov.get("provider_id")
+            eff_model = model_id or ov.get("model_id") or ov.get("model")
+            async with db as tx:
+                adapter, creds = await turn_manager.build_model_adapter(
+                    tx, user_id,
+                    provider_id=str(eff_provider) if eff_provider else None,
+                    model_id=str(eff_model) if eff_model else None,
+                    api_key_id=api_key_id,
+                )
+
+            async def on_append(_tx: AsyncSession, locked: Session, _events: list[SessionEvent]) -> None:
+                await guard(locked)
+
+            ctx = RuntimeContext(
+                session_id=str(sess.id),
+                project_id=str(sess.project_id),
+                workspace_root=turn_manager.workspace_dir(sess.project_id),
+                store=turn_manager.metered_store(
+                    user_id, creds, expected_lease_epoch=sess.lease_epoch, on_append=on_append,
+                ),
+                model=adapter,
+                tools=build_default_registry(),
+                system_prompt=load_default_system_prompt(),
+                execution_mode=sess.mode,
+                runtime_mode=RuntimeMode.LIVE,
+            )
+            res = await run_compaction(ctx, keep_hint=keep_hint, force=True)
+            async with db as tx:
+                locked = await self._store.lock_session(tx, sess.id)
+                await guard(locked)
+                locked.updated_at = _utcnow()
+                await tx.commit()
+            return CompactResponse(
+                session_id=sess.id,
+                compacted=res.compacted,
+                tier=res.tier,
+                covers_to_seq=res.covers_to_seq,
+                pruned_count=len(res.pruned_calls),
+                estimated_saved_tokens=res.estimated_saved_tokens,
+                summary=res.summary,
+            )
+
+        return await turn_manager.run_maintenance(user_id, session_id, compact)
 
     async def get_events_page(
         self,
@@ -900,7 +1049,7 @@ class SessionService:
         quota_service: QuotaService,
     ) -> StructuredPromptViewOut:
         sess = await self.get_owned_session(db, user_id, session_id)
-        log = await self._store.read(str(sess.id))
+        log = await self._store.read_context(str(sess.id))
         view = build_structured_prompt_view(log)
 
         _, _, profile = await self._session_model_profile(db, sess, quota_service)

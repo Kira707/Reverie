@@ -7,7 +7,8 @@ import copy
 from collections import defaultdict
 from typing import Any
 
-from ..events import SessionEvent, now_ms
+from ..events import ASSISTANT_CHUNK, SessionEvent, now_ms
+from .projection import CONTEXT_BOUNDARY_TYPES, context_read_bounds
 
 
 class MemoryEventStore:
@@ -49,4 +50,19 @@ class MemoryEventStore:
                 SessionEvent.from_dict(ev.to_dict())
                 for ev in log
                 if ev.seq > after_seq
+            ]
+
+    async def read_context(
+        self, session_id: str, *, truncate: bool = True, retain_types: tuple[str, ...] = (),
+    ) -> list[SessionEvent]:
+        async with self._locks[session_id]:
+            log = self._logs.get(session_id, [])
+            cutoff, keep = context_read_bounds([
+                event for event in log if event.type in CONTEXT_BOUNDARY_TYPES
+            ]) if truncate else (-1, set())
+            return [
+                SessionEvent.from_dict(event.to_dict()) for event in log
+                if event.type != ASSISTANT_CHUNK and (
+                    event.seq > cutoff or event.seq in keep or event.type in retain_types
+                )
             ]

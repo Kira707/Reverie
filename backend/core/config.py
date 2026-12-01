@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     max_upload_bytes: int = 50 * 1024 * 1024  # 50 MiB per file
 
     rate_limit_per_min: int = 20
-    turn_lock_ttl_seconds: int = 360
+    turn_lock_ttl_seconds: int = Field(default=360, gt=0)
     step_timeout_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     turn_timeout_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 

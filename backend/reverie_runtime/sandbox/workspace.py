@@ -6,16 +6,18 @@ while backend/core/paths.py re-exports contained_path() directly.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import shutil
 import stat
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import Lock, RLock
-from typing import BinaryIO
+from typing import BinaryIO, ParamSpec, TypeVar
 from weakref import WeakValueDictionary
 
 from ..protocols import DEFAULT_MAX_WORKSPACE_BYTES
@@ -24,6 +26,31 @@ ARTIFACT_RUNS = ".artifacts/.runs"
 _quota_locks: WeakValueDictionary[Path, RLock] = WeakValueDictionary()
 _quota_locks_guard = Lock()
 _observed_writes: dict[Path, list[set[Path]]] = {}
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+async def finish_workspace_operation(operation: asyncio.Future[_T]) -> _T:
+    """Keep waiting for filesystem work when cancellation cannot stop the worker."""
+    try:
+        return await asyncio.shield(operation)
+    except asyncio.CancelledError:
+        while not operation.done():
+            try:
+                await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not operation.cancelled():
+            operation.exception()
+        raise
+
+
+async def run_workspace_operation(function: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
+    return await finish_workspace_operation(asyncio.create_task(asyncio.to_thread(function, *args, **kwargs)))
 
 
 class PathContainmentError(ValueError):

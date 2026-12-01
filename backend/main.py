@@ -15,7 +15,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import inspect
+from sqlalchemy import inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.core.config import Settings, get_settings
@@ -24,13 +24,17 @@ from backend.core.errors import PermissionDeniedError, ReverieError
 from backend.core.paths import PathContainmentError
 from backend.core.redis import CoordinationBackend, RedisCoordinator
 from backend.core.security import verify_csrf_token
+from backend.models import Session
 from backend.routers import auth as auth_router
 from backend.routers import configs as configs_router
 from backend.routers import eval as eval_router
+from backend.routers import events as events_router
 from backend.routers import kb as kb_router
 from backend.routers import projects as projects_router
 from backend.routers import sessions as sessions_router
+from backend.services.event_bus import EventBus
 from backend.services.extension_service import ExtensionService
+from backend.services.interactions import WAITING_STATUSES
 from backend.services.pg_event_store import PgEventStore
 from backend.services.project_service import ProjectService
 from backend.services.quota_service import QuotaService
@@ -63,11 +67,12 @@ def create_app(
         http_client = httpx.AsyncClient(timeout=120.0)
         parse_pool = ProcessPoolExecutor(max_workers=1) if enable_process_pool else None
 
+        event_bus = EventBus(coord)
         event_store = PgEventStore(db_mgr.session_factory)
         quota_service = QuotaService(cfg)
         project_service = ProjectService(
             cfg, parse_pool=parse_pool, session_factory=db_mgr.session_factory,
-            publish_files_changed=coord.publish_project_files_changed,
+            event_bus=event_bus, coordinator=coord,
         )
         extension_service = ExtensionService(cfg)
         rag_service = RAGService(
@@ -77,7 +82,7 @@ def create_app(
             coordinator=coord,
             http_client=http_client,
         )
-        session_service = SessionService(event_store, default_model=cfg.default_llm_model)
+        session_service = SessionService(event_store, default_model=cfg.default_llm_model, event_bus=event_bus)
         turn_manager = TurnManager(
             settings=cfg,
             session_factory=db_mgr.session_factory,
@@ -89,8 +94,19 @@ def create_app(
             rag_service=rag_service,
             http_client=http_client,
             model_factory=model_factory,
+            event_bus=event_bus,
         )
 
+        async def recover_session(session_id):
+            async with db_mgr.session_factory() as session:
+                row = await session.get(Session, session_id)
+                if row is not None:
+                    await session_service.reconcile_status(
+                        session, row, turn_manager=turn_manager, coordinator=coord,
+                    )
+
+        turn_manager.reconcile = recover_session
+        app.state.event_bus = event_bus
         app.state.settings = cfg
         app.state.db = db_mgr
         app.state.coordinator = coord
@@ -114,10 +130,21 @@ def create_app(
             if cfg.admin_bootstrap_invite:
                 async with db_mgr.session_factory() as session:
                     await quota_service.seed_admin_bootstrap_invite(session)
+            event_bus.start()
+            async with db_mgr.session_factory() as session:
+                connection = await session.connection()
+                ids = []
+                if await connection.run_sync(lambda conn: inspect(conn).has_table("sessions")):
+                    ids = list(await session.scalars(select(Session.id).where(
+                        Session.lifecycle == "active", Session.status.in_(("running", *WAITING_STATUSES)),
+                    )))
+            for session_id in ids:
+                await recover_session(session_id)
             yield
         finally:
             await turn_manager.shutdown()
             await project_service.shutdown()
+            await event_bus.close()
             await http_client.aclose()
             if parse_pool is not None:
                 parse_pool.shutdown(wait=False, cancel_futures=True)
@@ -218,6 +245,7 @@ def create_app(
     app.include_router(projects_router.router)
     app.include_router(kb_router.router)
     app.include_router(sessions_router.router)
+    app.include_router(events_router.router)
     # Offline eval API is disabled by default in user-facing deployments.
     if cfg.enable_eval_api:
         app.include_router(eval_router.router)

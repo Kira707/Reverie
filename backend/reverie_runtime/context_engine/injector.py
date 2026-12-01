@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..events import CONTEXT_INJECTED, context_content_hash, make_context_injected_data
-from ..session.projection import _filter_rolled_back, covered_sequence, latest_compaction
+from ..session.projection import _filter_rolled_back, covered_sequence, latest_compaction, read_context
 from .presets import LorebookEntry
 from .skills import DEFAULT_SKILLS_DIR, SkillRecord, scan_skills
 
@@ -59,7 +59,7 @@ class ContextInjectionEngine:
         self._max_per_turn = max(1, max_injections_per_turn)
 
     async def __call__(self, ctx: RuntimeContext, user_text: str) -> list[dict[str, Any]]:
-        active = _filter_rolled_back(await ctx.store.read(ctx.session_id))
+        active = _filter_rolled_back(await read_context(ctx.store, ctx.session_id))
         covered = covered_sequence(latest_compaction(active))
         visible = {
             (ev.data.get("source"), ev.data.get("key")): ev.data

@@ -49,8 +49,10 @@ from ..events import (
 from ..llm._streaming import RETRYABLE_STATUS_CODES, transport_error
 from ..llm.types import LLMDelta, LLMError, LLMResult, LLMToolCall
 from ..protocols import ToolContext, ToolOutput
-from ..session.compaction import compact_session, context_budget, estimate_prompt_tokens, request_size
-from ..session.projection import _filter_rolled_back, derive_messages, latest_snapshot
+from ..session.compaction import (
+    BUDGET_EVENT_TYPES, compact_session, context_budget, estimate_context_prompt_tokens, request_size,
+)
+from ..session.projection import _filter_rolled_back, derive_messages, latest_snapshot, read_context
 from ..tools.registry import ToolArgumentError, parse_arguments
 from .hooks import HookBus, make_default_hook_bus
 from .modes import (
@@ -187,7 +189,7 @@ async def _execute_tool_calls(
     """Execute a sequence of tool calls, yielding ('event', ev) or terminal ('status', state)."""
     from ..tools.approval import effective_tool_permission
 
-    log = _turn_events(await ctx.store.read(ctx.session_id), ctx.metadata["turn_id"])
+    log = _turn_events(await read_context(ctx.store, ctx.session_id, truncate=False), ctx.metadata["turn_id"])
     previous = None
     repeats = 0
     for event in log:
@@ -387,7 +389,7 @@ async def _goal_progress_payload(
         contract = GoalContract.from_dict(raw_contract)
     else:
         contract = GoalContract(objective="", max_steps=ctx.max_steps)
-    log = await ctx.store.read(ctx.session_id)
+    log = await read_context(ctx.store, ctx.session_id, truncate=False)
     if pending_step_end is not None:
         last = log[-1]
         log.append(SessionEvent(seq=last.seq + 1, type=STEP_END, time_ms=last.time_ms, data=pending_step_end))
@@ -552,7 +554,7 @@ async def _finish_goal_report(
 async def _report_goal(
     ctx: RuntimeContext, turn_id: str, step: int,
 ) -> AsyncIterator[SessionEvent]:
-    log = await ctx.store.read(ctx.session_id)
+    log = await read_context(ctx.store, ctx.session_id, truncate=False)
     completion = next(
         event.data for event in reversed(log)
         if event.type == GOAL_COMPLETION and event.data.get("turn_id") == turn_id
@@ -636,7 +638,7 @@ async def _finish_batch(
                 yield event
         return
 
-    log = _turn_events(await ctx.store.read(ctx.session_id), turn_id)
+    log = _turn_events(await read_context(ctx.store, ctx.session_id, truncate=False), turn_id)
     steps = [ev for ev in log if ev.type == STEP_START]
     results = [ev for ev in log if ev.type == TOOL_RESULT and ev.seq > steps[-1].seq]
     failed = bool(results) and all(ev.data.get("is_error") for ev in results)
@@ -731,7 +733,7 @@ async def _run_steps(
             snapshot_data["reasoning_replay_source"] = replay_source
         if "skills_catalogue" in ctx.metadata:
             snapshot_data["skills_catalogue"] = ctx.metadata["skills_catalogue"]
-        log = await ctx.store.read(ctx.session_id)
+        log = await read_context(ctx.store, ctx.session_id, retain_types=BUDGET_EVENT_TYPES)
         snapshot = latest_snapshot(_filter_rolled_back(log))
         if snapshot is None or snapshot.data != snapshot_data:
             log.append(await _append_yield(ctx, CONFIG_SNAPSHOT, snapshot_data))
@@ -749,10 +751,8 @@ async def _run_steps(
             injections = await hooks.emit_context_refresh(ctx, str(user.data.get("content") or ""))
             return await _append_injections(ctx, injections)
 
-        def estimate(messages: list[dict[str, Any]]) -> int:
-            return estimate_prompt_tokens(
-                log, messages, tools_schema, model_id=ctx.model.model_id, replay_source=replay_source
-            )
+        async def estimate(messages: list[dict[str, Any]]) -> int:
+            return await estimate_context_prompt_tokens(ctx, log, messages, tools_schema, replay_source=replay_source)
 
         async def requests() -> AsyncIterator[LLMDelta | SessionEvent]:
             nonlocal log, request_seq
@@ -761,7 +761,7 @@ async def _run_steps(
                     log.append(event)
                     yield event
             messages = derive_messages(log, reasoning_replay_source=replay_source)
-            prompt_tokens = estimate(messages)
+            prompt_tokens = await estimate(messages)
             if ctx.runtime_mode == RuntimeMode.LIVE and (
                 prompt_tokens > budget.hard
                 or (ctx.metadata.get("auto_compact", True) and prompt_tokens >= budget.soft)
@@ -775,7 +775,7 @@ async def _run_steps(
                         log.append(event)
                         yield event
                 messages = derive_messages(log, reasoning_replay_source=replay_source)
-                prompt_tokens = estimate(messages)
+                prompt_tokens = await estimate(messages)
                 if comp.error is not None and prompt_tokens > budget.hard:
                     raise LLMError(
                         f"Context compaction failed: {comp.error}", kind="context_overflow"
@@ -804,7 +804,7 @@ async def _run_steps(
                     ):
                         raise
                     original_size = request_size(messages, tools_schema)
-                    log = await ctx.store.read(ctx.session_id)
+                    log = await read_context(ctx.store, ctx.session_id, retain_types=BUDGET_EVENT_TYPES)
                     comp = await compact_session(
                         ctx, emergency=True, turn_id=turn_id, tools_schema=tools_schema
                     )
@@ -816,7 +816,7 @@ async def _run_steps(
                             log.append(event)
                             yield event
                     messages = derive_messages(log, reasoning_replay_source=replay_source)
-                    prompt_tokens = estimate(messages)
+                    prompt_tokens = await estimate(messages)
                     if request_size(messages, tools_schema) >= original_size:
                         detail = f": {comp.error}" if comp.error else ""
                         raise LLMError(
@@ -895,7 +895,7 @@ async def _run_steps(
             if not exc.semantic_output_started and exc.kind in (
                 "incomplete_stream", "invalid_tool_call", "protocol_error",
             ):
-                log = _turn_events(await ctx.store.read(ctx.session_id), turn_id)
+                log = _turn_events(await read_context(ctx.store, ctx.session_id, truncate=False), turn_id)
                 terminal = False
                 async for event in _record_step_outcome(ctx, turn_id, step, log, failed=True):
                     terminal |= event.type == TURN_END
@@ -1042,7 +1042,7 @@ async def _with_deadlines(
             if event.type == TURN_END:
                 return
 
-    log = _turn_events(await ctx.store.read(ctx.session_id), state.turn_id)
+    log = _turn_events(await read_context(ctx.store, ctx.session_id, truncate=False), state.turn_id)
     completion = next((event.data for event in reversed(log) if event.type == GOAL_COMPLETION), None)
     if completion is not None:
         for event in log:
@@ -1102,7 +1102,7 @@ async def _run_turn(
 ) -> AsyncIterator[SessionEvent]:
     hooks = ctx.hooks or make_default_hook_bus()
     if started is None:
-        previous = mode_epoch_events(await ctx.store.read(ctx.session_id)) if mode_change else []
+        previous = mode_epoch_events(await read_context(ctx.store, ctx.session_id, truncate=False)) if mode_change else []
         started = await ctx.store.append_many(
             ctx.session_id,
             turn_start_entries(
@@ -1193,7 +1193,7 @@ async def _resume_turn(
     interaction_seq: int | None, resolution: str | None, payload: dict[str, Any] | None,
 ) -> AsyncIterator[SessionEvent]:
     hooks = ctx.hooks or make_default_hook_bus()
-    log = await ctx.store.read(ctx.session_id)
+    log = await read_context(ctx.store, ctx.session_id, truncate=False)
     active = _filter_rolled_back(log)
 
     approval_ev: SessionEvent | None = None

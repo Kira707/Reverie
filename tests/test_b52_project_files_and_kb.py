@@ -34,16 +34,22 @@ async def workspace(tmp_path):
     coordinator = InMemoryCoordinator()
     changes = []
 
-    async def record(owner_id, project_id, revision):
+    async def record(owner_id, project_id, revision, **kwargs):
         changes.append((owner_id, project_id, revision))
 
-    coordinator.publish_project_files_changed = record
     app = create_app(
         settings=Settings(env="test", data_dir=tmp_path / "workspace", max_upload_bytes=130_000),
         db=db, coordinator=coordinator, enable_process_pool=False,
     )
     try:
         async with app.router.lifespan_context(app):
+            publish = app.state.event_bus.files_changed
+
+            async def track(owner_id, project_id, revision, **kwargs):
+                await record(owner_id, project_id, revision, **kwargs)
+                await publish(owner_id, project_id, revision, **kwargs)
+
+            app.state.project_service._publish_files_changed = track
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
                 user = await client.post("/api/auth/register", json={
                     "username": "b52tester", "email": "b52@example.test",
@@ -196,7 +202,7 @@ async def test_stale_background_parse_cannot_restore_deleted_companion(workspace
     monkeypatch.setattr("backend.services.project_service.parse_document_worker", parse)
     response = await client.post(files, files={"file": ("queued.docx", b"document")})
     assert response.json()["parse_status"] == "queued"
-    task, = app.state.project_service._parse_tasks
+    task, = app.state.project_service._jobs
     try:
         assert await asyncio.to_thread(entered.wait, 5)
         preview = (await client.get(f"{files}/preview", params={"path": "queued.docx"})).json()

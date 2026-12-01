@@ -63,6 +63,7 @@ class FileTreeNode(BaseModel):
 
 
 class FileTreeResponse(BaseModel):
+    files_revision: int = 0
     project_id: uuid.UUID
     tree: list[FileTreeNode] = Field(default_factory=list)
     entries: list[FileEntry] = Field(default_factory=list)

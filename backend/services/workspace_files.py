@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import codecs
 import hashlib
 import json
@@ -12,12 +11,13 @@ import re
 import shutil
 import stat
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, ParamSpec, TypeVar
+from typing import Any, BinaryIO
 
 from backend.core.paths import PathContainmentError, WorkspaceQuotaManager, contained_path
+from backend.reverie_runtime.sandbox.workspace import run_workspace_operation
 from backend.schemas.projects import ParseStatus, PreviewKind
 
 CATALOG_PATH = ".parsed/catalog.json"
@@ -40,8 +40,6 @@ _BINARY_SUFFIXES = PARSABLE_EXTENSIONS | frozenset({
     ".mp3", ".mp4", ".wav", ".webm", ".mov", ".woff", ".woff2",
 }) | _IMAGE_TYPES.keys()
 _BINARY_CONTROLS = re.compile(rb"[\x00-\x08\x0b\x0e-\x1f\x7f]")
-_P = ParamSpec("_P")
-_T = TypeVar("_T")
 _logger = logging.getLogger(__name__)
 
 
@@ -119,15 +117,7 @@ class WorkspaceChanges:
             except OSError:
                 _logger.exception("Could not clean workspace staging for %s", self.root.name)
 
-    @staticmethod
-    async def run(function: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
-        # A cancelled request must wait for its disk operation before restoring files.
-        task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await asyncio.gather(task, return_exceptions=True)
-            raise
+    run = staticmethod(run_workspace_operation)
 
 
 def media_type(header: bytes) -> str | None:

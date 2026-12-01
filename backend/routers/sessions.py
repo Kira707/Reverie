@@ -5,11 +5,12 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 from fastapi.responses import StreamingResponse
 from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.core.errors import ConflictError
 from backend.core.redis import CoordinationBackend
 from backend.models import User
 from backend.routers.deps import (
@@ -30,6 +31,7 @@ from backend.schemas.sessions import (
     EventPageResponse,
     QuickStartRequest,
     QuestionResolution,
+    RollbackResponse,
     SendMessageRequest,
     SessionCreate,
     SessionDetailOut,
@@ -192,10 +194,13 @@ async def send_message(
     session_id: uuid.UUID,
     payload: SendMessageRequest,
     user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
     turn_manager: TurnManager = Depends(get_turn_manager),
 ) -> StreamingResponse:
+    user_id = user.id
+    await db.close()
     cursor_seq = await turn_manager.start_turn(
-        user_id=user.id,
+        user_id=user_id,
         session_id=session_id,
         content=payload.content,
         attachments=payload.attachments,
@@ -240,13 +245,22 @@ async def list_session_messages(
 @router.get("/{session_id}/stream")
 async def reconnect_stream(
     session_id: uuid.UUID,
-    after_seq: int = Query(default=-1, ge=-1),
+    after_seq: int | None = Query(default=None, ge=-1),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     session_service: SessionService = Depends(get_session_service),
     turn_manager: TurnManager = Depends(get_turn_manager),
+    coordinator: CoordinationBackend = Depends(get_coordinator),
 ) -> StreamingResponse:
-    await session_service.get_owned_session(db, user.id, session_id)
+    session = await session_service.get_owned_session(db, user.id, session_id)
+    await session_service.reconcile_status(db, session, turn_manager=turn_manager, coordinator=coordinator)
+    await db.close()
+    if after_seq is None:
+        try:
+            after_seq = max(-1, int(last_event_id)) if last_event_id else -1
+        except ValueError:
+            after_seq = -1
     return StreamingResponse(
         turn_manager.stream_sse(session_id, after_seq=after_seq),
         media_type="text/event-stream",
@@ -260,10 +274,13 @@ async def resolve_interaction(
     suspension_id: str,
     payload: Annotated[ApprovalResolution | QuestionResolution, Field(discriminator="kind")],
     user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
     turn_manager: TurnManager = Depends(get_turn_manager),
 ) -> StreamingResponse:
+    user_id = user.id
+    await db.close()
     cursor_seq = await turn_manager.resolve_interaction(
-        user_id=user.id, session_id=session_id, suspension_id=suspension_id, decision=payload,
+        user_id=user_id, session_id=session_id, suspension_id=suspension_id, decision=payload,
     )
     return StreamingResponse(
         turn_manager.stream_sse(session_id, after_seq=cursor_seq, stop_at_pause=True),
@@ -278,10 +295,13 @@ async def submit_approval(
     call_id: str,
     payload: ApprovalRequest,
     user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
     turn_manager: TurnManager = Depends(get_turn_manager),
 ) -> StreamingResponse:
+    user_id = user.id
+    await db.close()
     cursor_seq = await turn_manager.start_resume(
-        user_id=user.id,
+        user_id=user_id,
         session_id=session_id,
         call_id=call_id,
         approved=payload.approved,
@@ -325,6 +345,21 @@ async def fork_session(
     session_service: SessionService = Depends(get_session_service),
 ) -> SessionOut:
     return await session_service.fork_session(db, user.id, session_id, at_seq=seq)
+
+
+@router.post("/{session_id}/rollback", response_model=RollbackResponse)
+async def rollback_session(
+    session_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    session_service: SessionService = Depends(get_session_service),
+    turn_manager: TurnManager = Depends(get_turn_manager),
+    coordinator: CoordinationBackend = Depends(get_coordinator),
+) -> RollbackResponse:
+    if turn_manager.is_running_locally(str(session_id)):
+        await session_service.get_owned_session(db, user.id, session_id)
+        raise ConflictError("Cannot roll back an active turn", code="turn_active")
+    return await session_service.rollback_session(db, user.id, session_id, coordinator=coordinator)
 
 
 @router.post("/{session_id}/compact", response_model=CompactResponse)

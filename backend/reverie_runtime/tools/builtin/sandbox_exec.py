@@ -17,6 +17,7 @@ from weakref import WeakValueDictionary
 from ...protocols import ExecResult, ToolContext, ToolOutput
 from ...sandbox.worker_client import validate_sandbox_argv, validate_sandbox_command
 from ...sandbox.workspace import (
+    run_workspace_operation,
     WorkspaceQuotaError, WorkspaceQuotaManager, contained_path, execution_directory,
 )
 
@@ -137,15 +138,10 @@ async def _execute(
                 result = await execute(value, cwd, timeout_s, **options)
             finally:
                 publish = result is not None and not result.cancelled and not result.timed_out
-                finish = asyncio.create_task(asyncio.to_thread(
+                artifacts = await run_workspace_operation(
                     _finish_execution, quota, execution_id, publish=publish,
                     prior_legacy=prior, managed_writes=managed_writes,
-                ))
-                try:
-                    artifacts = await asyncio.shield(finish)
-                except asyncio.CancelledError:
-                    await asyncio.gather(finish, return_exceptions=True)
-                    raise
+                )
             return result, artifacts
 
 

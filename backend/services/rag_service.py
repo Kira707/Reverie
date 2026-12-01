@@ -21,6 +21,7 @@ from backend.core.paths import contained_path
 from backend.core.redis import CoordinationBackend
 from backend.models import KnowledgeChunk, Project
 from backend.reverie_runtime.protocols import RetrievedChunk
+from backend.reverie_runtime.sandbox.workspace import run_workspace_operation
 from backend.services.project_service import ProjectService
 from backend.services.workspace_files import (
     PARSABLE_EXTENSIONS, companion_state, inspect_file, legacy_path, read_catalog, workspace_sources,
@@ -457,9 +458,10 @@ class RAGService:
         self, db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID,
     ) -> None:
         async with self._projects.project_lock(project_id):
-            project = await db.get(Project, project_id, populate_existing=True, with_for_update=True)
+            project = await self._projects.lock_project(db, project_id)
             if project is None or project.owner_id != owner_id:
                 raise NotFoundError("Project not found")
+            self._projects.require_active(project)
             await db.execute(delete(KnowledgeChunk).where(KnowledgeChunk.project_id == project_id))
             project.rag_enabled = False
             # Advance the pointer so a build started before the clear cannot republish.
@@ -470,11 +472,24 @@ class RAGService:
         self, db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID,
         *, mode: IndexMode = "incremental",
     ) -> tuple[int, int, bool]:
+        task = self._projects.start_job(project_id, lambda: self._index_project(db, owner_id, project_id, mode=mode))
+        try:
+            return await task
+        except asyncio.CancelledError as exc:
+            if asyncio.current_task().cancelling():
+                raise
+            raise ConflictError("Project index was cancelled for deletion", code="resource_draining") from exc
+
+    async def _index_project(
+        self, db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID,
+        *, mode: IndexMode = "incremental",
+    ) -> tuple[int, int, bool]:
         async with self._projects.project_lock(project_id):
             project = await self._projects.get_owned_project(db, owner_id, project_id)
+            self._projects.require_active(project)
             base = (project.files_revision, project.kb_generation, project.rag_enabled)
-            root = self._projects.workspace_dir(project_id)
-            sources = await asyncio.to_thread(_index_sources, root)
+            root = self._projects.workspace_path(project_id)
+            sources = await run_workspace_operation(_index_sources, root)
             existing = {}
             if mode == "incremental":
                 rows = await db.execute(select(
@@ -506,7 +521,7 @@ class RAGService:
                 ))
             return chunks
 
-        chunks = await asyncio.to_thread(build_chunks)
+        chunks = await run_workspace_operation(build_chunks)
         is_pg = bool(db.bind and db.bind.dialect.name == "postgresql")
         if chunks and is_pg and self._settings.embedding_dim != 1536:
             raise UpstreamError("Embedding dimension does not match the PostgreSQL vector column")
@@ -517,12 +532,13 @@ class RAGService:
 
         async with self._projects.project_lock(project_id):
             try:
-                project = await db.get(Project, project_id, populate_existing=True, with_for_update=True)
+                project = await self._projects.lock_project(db, project_id)
                 if project is None or project.owner_id != owner_id:
                     raise NotFoundError("Project not found")
+                self._projects.require_active(project)
                 if (project.files_revision, project.kb_generation, project.rag_enabled) != base:
                     raise ConflictError("Project changed while building the index")
-                if await asyncio.to_thread(_index_sources, root) != sources:
+                if await run_workspace_operation(_index_sources, root) != sources:
                     raise ConflictError("Workspace changed while building the index")
 
                 generation = project.kb_generation + (mode == "rebuild")

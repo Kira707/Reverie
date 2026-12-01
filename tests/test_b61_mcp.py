@@ -244,36 +244,58 @@ async def test_background_exits_each_server_on_same_task_in_lifo_order(monkeypat
     async def release(*args):
         release_calls.append(args)
 
-    async def lock_session(*args):
+    async def get_owner(*_args):
+        return manager._executions[str(session_id)].owner_token
+
+    async def has_interrupt(*_args):
+        return False
+
+    async def get_session(*_args):
         return session
 
-    async def commit():
+    async def notify(*_args):
+        pass
+
+    async def append_many(_session_id, entries):
+        assert entries[-1][0] == "turn/end"
         observed.append("commit")
 
     @asynccontextmanager
     async def transaction():
-        yield SimpleNamespace(commit=commit)
+        yield SimpleNamespace(get=get_session)
 
     monkeypatch.setattr(MCPBridge, "connect_and_register", attach)
     manager = SimpleNamespace(
-        _settings=Settings(_env_file=None), _coordinator=SimpleNamespace(release_turn_lock=release),
-        _session_factory=transaction, _store=SimpleNamespace(lock_session=lock_session),
-        _tasks={}, _interrupts={}, _broadcast=lambda _id, event: observed.append(event),
+        _settings=Settings(_env_file=None),
+        _coordinator=SimpleNamespace(
+            get_turn_owner=get_owner, has_interrupt=has_interrupt, release_turn_lock=release,
+        ),
+        _bus=SimpleNamespace(session_changed=notify, wake_session=notify),
+        _session_factory=transaction, _executions={},
+        is_running_locally=lambda _sid: False,
     )
-    ctx = SimpleNamespace(interrupt=None, tools=None, execution_mode="standard", metadata={})
+    session.lifecycle = "active"
 
-    async def background():
+    async def execute(*, session_id, handle, ready, **_kwargs):
         nonlocal owner
         owner = asyncio.current_task()
+        ctx = SimpleNamespace(
+            interrupt=handle.interrupt, tools=None, store=SimpleNamespace(append_many=append_many),
+        )
         await TurnManager._run_background(
             manager, session_id=session_id, ctx=ctx, event_stream=events(),
             mcp_configs=[MCPServerConfig(name=name) for name in ("first", "bad", "last")],
-            owner_token="owner", lease_epoch=1, turn_id="turn",
+            handle=handle, ready=ready, turn_id="turn", cursor=0, admitted=session,
         )
 
-    task = asyncio.create_task(background())
-    manager._tasks[str(session_id)] = task
-    await task
+    for name in (
+        "_make_handle", "_register_handle", "_release_execution", "_monitor_lease",
+    ):
+        setattr(manager, name, getattr(TurnManager, name).__get__(manager))
+    manager._stop_monitors = TurnManager._stop_monitors
+    manager._execute_turn = execute
+    assert await TurnManager._prepare_turn(manager, session_id=session_id, user_id=uuid.uuid4()) == 0
+    await owner
     assert observed == ["enter first", "enter bad", "exit bad", "enter last", "events",
-                        "exit last", "exit first", "commit", None]
-    assert session.status == "idle" and release_calls and not manager._tasks
+                        "exit last", "exit first", "commit"]
+    assert release_calls and not manager._executions

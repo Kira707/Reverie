@@ -66,7 +66,7 @@ def find_pending_interaction(
     active = _filter_rolled_back(log)
     turn_index = next(
         (i for i in range(len(active) - 1, -1, -1)
-         if active[i].type in (TURN_START, TURN_END, SESSION_FORKED)), None,
+         if active[i].type in (TURN_START, SESSION_FORKED)), None,
     )
     if turn_index is None or active[turn_index].type != TURN_START:
         return None
@@ -74,7 +74,12 @@ def find_pending_interaction(
     turn_id = turn.data.get("turn_id")
     if not turn_id or (active_turn_id is not None and active_turn_id != turn_id):
         return None
-    events = active[turn_index + 1:]
+    events = [
+        event for event in active[turn_index + 1:]
+        if event.data.get("turn_id") in (None, turn_id)
+    ]
+    if any(event.type == TURN_END for event in events):
+        return None
     request_index = next(
         (i for i in range(len(events) - 1, -1, -1)
          if events[i].type in (TOOL_APPROVAL, INTERACTION_QUESTION)), None,

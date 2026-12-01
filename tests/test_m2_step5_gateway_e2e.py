@@ -222,7 +222,8 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
     shutil.copytree(DEFAULT_SKILLS_DIR, skills_dir)
     (skills_dir / "malformed.md").write_text("---\nname: broken\ndesc: [bad\n---\nBody", encoding="utf-8")
 
-    db = DatabaseManager.from_url("sqlite+aiosqlite:///:memory:")
+    # SSE readers and the detached runner need separate database connections.
+    db = DatabaseManager.from_url(f"sqlite+aiosqlite:///{(tmp_path / 'gateway.db').as_posix()}")
     async with db.engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     async with db.session_factory() as s:
@@ -389,7 +390,7 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
                 json={"content": "Plan data analysis to build a chart"},
             )
             evs_p1 = _parse_sse(r_p1.text)
-            assert any(e["type"] == "context/injected" and e["data"]["key"] == "Color Palette" for e in evs_p1)
+            assert any(e["type"] == "context/injected" and e["data"]["key"] == "Color Palette" for e in evs_p1), r_p1.text
             assert any(e["type"] == "context/injected" and e["data"]["key"] == "data-analysis-report" for e in evs_p1)
             assert any(e["type"] == "tool/result" and e["data"]["tool_call_id"] == "p_bad_w" and e["data"]["is_error"] for e in evs_p1)
             assert any(e["type"] == "tool/approval" and e["data"]["tool_call_id"] == "p_submit" for e in evs_p1)

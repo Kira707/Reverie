@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -12,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..context_engine.injector import ContextInjectionEngine
 from ..llm.types import LLMResult, LLMToolCall
 from ..protocols import ToolOutput
-from ..sandbox.workspace import WorkspaceQuotaError, WorkspaceQuotaManager
+from ..sandbox.workspace import WorkspaceQuotaError, WorkspaceQuotaManager, run_workspace_operation
 
 if TYPE_CHECKING:
     from ..context import RuntimeContext
@@ -152,7 +151,7 @@ def make_l3_artifact_offload_hook(
         rel_path = f".artifacts/tool_{safe_id}.txt"
         quota = WorkspaceQuotaManager(ctx.workspace_root, ctx.max_workspace_bytes)
         try:
-            await asyncio.to_thread(quota.write_bytes, rel_path, encoded)
+            await run_workspace_operation(quota.write_bytes, rel_path, encoded)
         except WorkspaceQuotaError:
             return ToolOutput(
                 content=(

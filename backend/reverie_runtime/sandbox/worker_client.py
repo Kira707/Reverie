@@ -183,7 +183,7 @@ class SandboxWorkerClient:
                 if response is None or response.done():
                     return
                 try:
-                    async with asyncio.timeout(0.75):
+                    async with asyncio.timeout(clamped_timeout + 5.0):
                         await write_frame(writer, {"cancel": request_id})
                         await asyncio.shield(response)
                 except (TimeoutError, OSError, FrameError):

@@ -11,23 +11,25 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO, TypeVar
 from urllib.parse import urlencode
 from weakref import WeakValueDictionary
 
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import load_only
 
 from backend.core.config import Settings
 from backend.core.errors import ConflictError, NotFoundError, ValidationError
 from backend.core.paths import WorkspaceQuotaError, WorkspaceQuotaManager, contained_path
-from backend.models import KnowledgeChunk, Project
-from backend.reverie_runtime.sandbox.workspace import ARTIFACT_RUNS
+from backend.core.redis import CoordinationBackend
+from backend.models import KnowledgeChunk, Project, Session
+from backend.services.event_bus import EventBus
+from backend.reverie_runtime.sandbox.workspace import ARTIFACT_RUNS, finish_workspace_operation
 from backend.schemas.projects import (
     FileEntry,
     FilePreviewResponse,
@@ -94,6 +96,12 @@ def parse_document_worker(src_path_str: str) -> str:
     return markdown_text
 
 
+if TYPE_CHECKING:
+    from backend.services.turn_manager import TurnManager
+
+_T = TypeVar("_T")
+
+
 class ProjectService:
     """Project CRUD, sandboxed workspace file APIs, and companion document parsing."""
 
@@ -104,14 +112,19 @@ class ProjectService:
         *,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
         publish_files_changed: Callable[[uuid.UUID, uuid.UUID, int], Awaitable[None]] | None = None,
+        event_bus: EventBus | None = None,
+        coordinator: CoordinationBackend | None = None,
     ) -> None:
         self._settings = settings
         self._parse_pool = parse_pool
         self._session_factory = session_factory
-        self._publish_files_changed = publish_files_changed
+        self._bus = event_bus
+        self._coordinator = coordinator
+        self._publish_files_changed = event_bus.files_changed if event_bus else publish_files_changed
         self._locks: WeakValueDictionary[uuid.UUID, asyncio.Lock] = WeakValueDictionary()
         self._parsing: dict[tuple[uuid.UUID, str], asyncio.Task] = {}
-        self._parse_tasks: set[asyncio.Task] = set()
+        self._jobs: dict[asyncio.Task, uuid.UUID] = {}
+        self._trash_tasks: set[asyncio.Task] = set()
 
     def project_lock(self, project_id: uuid.UUID) -> asyncio.Lock:
         return self._locks.setdefault(project_id, asyncio.Lock())
@@ -126,9 +139,8 @@ class ProjectService:
             db = project = None
             if self._session_factory is not None:
                 db = await stack.enter_async_context(self._session_factory())
-                project = await db.get(Project, project_id, with_for_update=True)
-                if project is None:
-                    raise NotFoundError("Project not found")
+                project = await self.lock_project(db, project_id)
+                self.require_active(project)
             try:
                 yield db, project, changes
             finally:
@@ -142,12 +154,12 @@ class ProjectService:
             return 0
         project.files_revision += 1
         task = asyncio.create_task(db.commit())
+        cancelled = False
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
-            await asyncio.gather(task, return_exceptions=True)
-            changes.committed = not task.cancelled() and task.exception() is None
-            raise
+            cancelled = True
+            await task
         changes.committed = True
         revision = project.files_revision
         if self._publish_files_changed is not None:
@@ -155,13 +167,79 @@ class ProjectService:
                 await self._publish_files_changed(project.owner_id, project.id, revision)
             except Exception:
                 _logger.exception("Could not publish workspace revision for project %s", project.id)
+        if cancelled:
+            raise asyncio.CancelledError
         return revision
 
+    def start_job(
+        self, project_id: uuid.UUID, work: Callable[[], Coroutine[Any, Any, _T]],
+    ) -> asyncio.Task[_T]:
+        task = asyncio.create_task(self._run_job(project_id, work))
+        self._jobs[task] = project_id
+        task.add_done_callback(lambda completed: self._jobs.pop(completed, None))
+        return task
+
+    async def _run_job(
+        self, project_id: uuid.UUID, work: Callable[[], Coroutine[Any, Any, _T]],
+    ) -> _T:
+        coord = self._coordinator
+        if coord is None or self._session_factory is None:
+            return await work()
+        pid = str(project_id)
+        scope = f"project:{pid}"
+        token = uuid.uuid4().hex
+        ttl_s = 30
+        task = asyncio.current_task()
+
+        async def monitor() -> None:
+            renew_at = time.monotonic() + ttl_s / 6
+            while True:
+                await asyncio.sleep(0.1)
+                try:
+                    async with asyncio.timeout(2):
+                        if await coord.has_interrupt(scope) and not task.cancelling():
+                            task.cancel()
+                        if time.monotonic() >= renew_at:
+                            if not await coord.renew_work(scope, token, ttl_s):
+                                if not task.cancelling():
+                                    task.cancel()
+                                return
+                            renew_at = time.monotonic() + ttl_s / 6
+                except Exception:
+                    _logger.exception("Project job lease check failed for %s", pid)
+                    if not task.cancelling():
+                        task.cancel()
+                    return
+
+        watcher = None
+        registration_attempted = False
+        try:
+            async with self._session_factory() as db:
+                self.require_active(await self.lock_project(db, project_id))
+                registration_attempted = True
+                await coord.register_work(scope, token, ttl_s)
+                await db.commit()
+            watcher = asyncio.create_task(monitor())
+            return await work()
+        finally:
+            try:
+                if watcher is not None:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+            finally:
+                if registration_attempted:
+                    try:
+                        async with asyncio.timeout(2):
+                            await coord.release_work(scope, token)
+                    except Exception:
+                        _logger.exception("Could not release project job lease for %s", pid)
+
     async def shutdown(self) -> None:
-        tasks = list(self._parse_tasks)
+        tasks = list(self._jobs)
         for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            if not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*tasks, *self._trash_tasks, return_exceptions=True)
 
     @staticmethod
     def _writable_path(root: Path, rel: str) -> Path:
@@ -175,8 +253,27 @@ class ProjectService:
                 raise ValidationError("Path is reserved for workspace metadata")
         return target
 
+    @staticmethod
+    async def lock_project(db: AsyncSession, project_id: uuid.UUID) -> Project:
+        if db.get_bind().dialect.name == "sqlite":
+            await db.execute(update(Project).where(Project.id == project_id).values(
+                files_revision=Project.files_revision, updated_at=Project.updated_at,
+            ).execution_options(synchronize_session=False))
+        project = await db.get(Project, project_id, populate_existing=True, with_for_update=True)
+        if project is None:
+            raise NotFoundError("Project not found")
+        return project
+
+    @staticmethod
+    def require_active(project: Project) -> None:
+        if project.lifecycle != "active":
+            raise ConflictError("Project is being deleted", code="resource_draining")
+
+    def workspace_path(self, project_id: uuid.UUID) -> Path:
+        return contained_path(self._settings.data_dir, str(project_id))
+
     def workspace_dir(self, project_id: uuid.UUID) -> Path:
-        root = contained_path(self._settings.data_dir, str(project_id))
+        root = self.workspace_path(project_id)
         root.mkdir(parents=True, exist_ok=True)
         return root
 
@@ -250,6 +347,7 @@ class ProjectService:
         )
         existing = (await db.execute(stmt)).scalar_one_or_none()
         if existing is not None:
+            self.require_active(existing)
             return existing
 
         any_proj = (
@@ -261,6 +359,8 @@ class ProjectService:
             )
         ).scalar_one_or_none()
         if any_proj is not None:
+            any_proj = await self.lock_project(db, any_proj.id)
+            self.require_active(any_proj)
             any_proj.is_default = True
             await db.commit()
             await db.refresh(any_proj)
@@ -301,7 +401,10 @@ class ProjectService:
         project_id: uuid.UUID,
         payload: ProjectUpdate,
     ) -> Project:
-        project = await self.get_owned_project(db, owner_id, project_id)
+        project = await self.lock_project(db, project_id)
+        if project.owner_id != owner_id:
+            raise NotFoundError("Project not found")
+        self.require_active(project)
         if payload.name is not None:
             project.name = payload.name.strip()
         if payload.description is not None:
@@ -316,35 +419,111 @@ class ProjectService:
         await db.refresh(project)
         return project
 
-    async def delete_project(
-        self, db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID
-    ) -> None:
-        async with self.project_lock(project_id):
-            project = await db.get(Project, project_id, populate_existing=True, with_for_update=True)
-            if project is None or project.owner_id != owner_id:
-                raise NotFoundError("Project not found")
-            was_default = bool(project.is_default)
-            await db.delete(project)
-            if was_default:
-                await db.flush()
-                remaining = await db.scalar(
-                    select(Project)
-                    .where(Project.owner_id == owner_id)
-                    .order_by(Project.updated_at.desc())
-                    .limit(1)
-                )
-                if remaining is not None:
-                    remaining.is_default = True
+    async def runtime_files_changed(self, project_id: uuid.UUID) -> None:
+        if self._session_factory is None:
+            return
+        async with self._session_factory() as db:
+            project = await self.lock_project(db, project_id)
+            if project.lifecycle != "active":
+                return
+            project.files_revision += 1
             await db.commit()
-            ws = contained_path(self._settings.data_dir, str(project_id))
-            if ws.exists():
-                await asyncio.to_thread(shutil.rmtree, ws, True)
+            if self._publish_files_changed is not None:
+                await self._publish_files_changed(project.owner_id, project.id, project.files_revision)
+
+    async def delete_project(
+        self, db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID,
+        *, turn_manager: TurnManager, drain_timeout: float = 5,
+    ) -> None:
+        async def drain_jobs() -> None:
+            tasks = [task for task, pid in self._jobs.items() if pid == project_id and not task.done()]
+            for task in tasks:
+                if not task.cancelling():
+                    task.cancel()
+            coord = self._coordinator
+            if coord is not None:
+                await coord.publish_interrupt(f"project:{project_id}")
+            if tasks:
+                await asyncio.wait(tasks)
+            while coord is not None and await coord.has_work(f"project:{project_id}"):
+                await asyncio.sleep(0.05)
+
+        try:
+            async with asyncio.timeout(drain_timeout):
+                async with self.project_lock(project_id):
+                    project = await self.lock_project(db, project_id)
+                    if project.owner_id != owner_id:
+                        raise NotFoundError("Project not found")
+                    project.lifecycle = "deleting"
+                    await db.execute(update(Session).where(Session.project_id == project_id).values(
+                        lifecycle="deleting", updated_at=Session.updated_at,
+                    ))
+                    ids = list(await db.scalars(select(Session.id).where(Session.project_id == project_id)))
+                    await db.commit()
+                async with asyncio.TaskGroup() as drains:
+                    drains.create_task(turn_manager.drain(ids, timeout=None))
+                    drains.create_task(drain_jobs())
+        except (TimeoutError, ExceptionGroup) as exc:
+            await db.rollback()
+            if isinstance(exc, ExceptionGroup):
+                _logger.warning("Could not confirm project drain for %s", project_id, exc_info=True)
+            raise ConflictError("Project is still draining; retry deletion", code="resource_draining") from exc
+
+        async with self.project_lock(project_id):
+            project = await self.lock_project(db, project_id)
+            sessions = list(await db.scalars(select(Session).where(Session.project_id == project_id)))
+            workspace = self.workspace_path(project_id)
+            trash = contained_path(self._settings.data_dir, f".trash_{uuid.uuid4().hex}")
+            moved = workspace.exists()
+            if moved:
+                try:
+                    workspace.rename(trash)
+                except PermissionError as exc:
+                    raise ConflictError(
+                        "Workspace is still in use; retry deletion", code="resource_draining",
+                    ) from exc
+            try:
+                await db.execute(delete(Project).where(Project.id == project_id))
+                if project.is_default:
+                    remaining = await db.scalar(select(Project).where(
+                        Project.owner_id == owner_id, Project.lifecycle == "active",
+                    ).order_by(Project.updated_at.desc()).limit(1))
+                    if remaining is not None:
+                        remaining.is_default = True
+                commit = asyncio.create_task(db.commit())
+                try:
+                    await asyncio.shield(commit)
+                except asyncio.CancelledError:
+                    await commit
+            except BaseException:
+                if moved:
+                    trash.rename(workspace)
+                raise
+
+        try:
+            if self._bus is not None:
+                await self._bus.files_changed(owner_id, project_id, project.files_revision + 1, op="deleted")
+                for session in sessions:
+                    await self._bus.session_changed(session, "project_deleted", op="deleted")
+                    await self._bus.wake_session(session.id)
+        finally:
+            if moved:
+                task = asyncio.create_task(self._remove_trash(trash))
+                self._trash_tasks.add(task)
+                task.add_done_callback(self._trash_tasks.discard)
+
+    @staticmethod
+    async def _remove_trash(trash: Path) -> None:
+        try:
+            await asyncio.to_thread(shutil.rmtree, trash)
+        except OSError:
+            _logger.exception("Could not remove workspace trash %s", trash.name)
 
     async def list_file_tree(
         self, project_id: uuid.UUID
     ) -> tuple[list[FileTreeNode], list[FileEntry]]:
         """Return both a hierarchical tree and flat entries of the full workspace (no hidden filter)."""
-        root = self.workspace_dir(project_id)
+        root = self.workspace_path(project_id)
 
         def _build_node(directory: Path) -> tuple[list[FileTreeNode], list[FileEntry]]:
             nodes: list[FileTreeNode] = []
@@ -455,7 +634,7 @@ class ProjectService:
             return self._entry(ws.root, target)
 
     def validate_upload_path(self, project_id: uuid.UUID, rel_path: str) -> None:
-        self._writable_path(self.workspace_dir(project_id), rel_path)
+        self._writable_path(self.workspace_path(project_id), rel_path)
 
     def check_upload_size(self, size: int) -> None:
         if size > self._settings.max_upload_bytes:
@@ -530,7 +709,12 @@ class ProjectService:
             return UploadResponse(path=norm, size_bytes=size)
         if await_parse:
             # The upload remains committed even if its HTTP client disconnects.
-            status, error = await asyncio.shield(task)
+            try:
+                status, error = await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if asyncio.current_task().cancelling():
+                    raise
+                raise ConflictError("Workspace parse was cancelled", code="resource_draining") from exc
             return UploadResponse(
                 path=norm, size_bytes=size, parse_status=status, parse_error=error,
                 parsed_path=parsed_path(norm) if status == "completed" else None,
@@ -550,12 +734,10 @@ class ProjectService:
         self, project_id: uuid.UUID, norm: str, entry: dict[str, Any],
     ) -> asyncio.Task:
         key = (project_id, norm)
-        task = asyncio.create_task(self._parse_and_publish(project_id, norm, entry))
+        task = self.start_job(project_id, lambda: self._parse_and_publish(project_id, norm, entry))
         self._parsing[key] = task
-        self._parse_tasks.add(task)
 
         def done(completed: asyncio.Task) -> None:
-            self._parse_tasks.discard(completed)
             if self._parsing.get(key) is completed:
                 self._parsing.pop(key, None)
             if not completed.cancelled() and (exc := completed.exception()) is not None:
@@ -572,12 +754,10 @@ class ProjectService:
         markdown = None
         parse_error = None
         try:
-            if self._parse_pool is not None:
-                markdown = await asyncio.get_running_loop().run_in_executor(
-                    self._parse_pool, parse_document_worker, str(target),
-                )
-            else:
-                markdown = await asyncio.to_thread(parse_document_worker, str(target))
+            work = asyncio.get_running_loop().run_in_executor(
+                self._parse_pool, parse_document_worker, str(target),
+            )
+            markdown = await finish_workspace_operation(work)
         except Exception as exc:
             parse_error = self._parse_error(exc)
 
@@ -625,7 +805,7 @@ class ProjectService:
                     return "failed", "Source file changed before parsing completed"
                 await self._commit_files(db, project, changes)
                 return result
-        except NotFoundError:
+        except (NotFoundError, ConflictError):
             return "failed", "Project was deleted before parsing completed"
 
     @staticmethod
@@ -806,7 +986,7 @@ class ProjectService:
         self, project_id: uuid.UUID, rel_path: str, *, full: bool = False,
     ) -> FilePreviewResponse:
         async with self.project_lock(project_id):
-            root = self.workspace_dir(project_id)
+            root = self.workspace_path(project_id)
             target = self._existing_file(root, rel_path)
             norm = target.relative_to(root).as_posix()
 
@@ -841,7 +1021,7 @@ class ProjectService:
         return target
 
     async def resolve_download_path(self, project_id: uuid.UUID, rel_path: str) -> Path:
-        return self._existing_file(self.workspace_dir(project_id), rel_path)
+        return self._existing_file(self.workspace_path(project_id), rel_path)
 
     async def raw_file(
         self, project_id: uuid.UUID, rel_path: str,
