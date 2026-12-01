@@ -27,7 +27,7 @@ from backend.reverie_runtime.events import (
     TURN_END,
 )
 from backend.reverie_runtime.llm.types import LLMDelta, LLMResult, LLMToolCall, LLMUsage
-from backend.reverie_runtime.loop import HookBus, InterruptController, run_turn
+from backend.reverie_runtime.loop import HookBus, InterruptController, make_default_hook_bus, run_turn
 from backend.reverie_runtime.protocols import ToolContext
 from backend.reverie_runtime.session import MemoryEventStore, derive_messages
 from backend.reverie_runtime.tools import (
@@ -93,7 +93,7 @@ async def test_skills_hot_scan_diagnostics_load_skill_and_tail_injection(tmp_pat
     assert diag_map["broken.md"].line_no >= 2
     assert diag_map["no_fm.md"].line_no == 1
 
-    # Pull mode: load_skill mounts bundled scripts into workspace .skills/<name>/scripts/.
+    # Pull mode returns an index, and reads scripts from the package without workspace writes.
     ws = tmp_path / "ws"
     ws.mkdir()
     reg = build_runtime_registry(include_sandbox=False, include_workflow=True)
@@ -103,7 +103,20 @@ async def test_skills_hot_scan_diagnostics_load_skill_and_tail_injection(tmp_pat
         ToolContext("s", "p", ws, "c_skill"),
     )
     assert not out.is_error
-    assert (ws / ".skills" / "data-analysis-report" / "scripts" / "profile_csv.py").exists()
+    assert "scripts/profile_csv.py" in out.content
+    resource = await reg.execute(
+        "load_skill",
+        json.dumps({"name": "data-analysis-report", "resource_path": "scripts/profile_csv.py", "max_lines": 2}),
+        ToolContext("s", "p", ws, "c_read"),
+    )
+    assert not resource.is_error and "Next page: start_line=3" in resource.content
+    escaped = await reg.execute(
+        "load_skill",
+        json.dumps({"name": "data-analysis-report", "resource_path": "../no_fm.md"}),
+        ToolContext("s", "p", ws, "c_escape"),
+    )
+    assert escaped.is_error
+    assert list(ws.iterdir()) == []
 
     # Auto-Inject mode + Character Card V2 Lorebook: injected strictly at tail, never mutating static prefix!
     card = parse_character_card_v2(
@@ -148,6 +161,45 @@ async def test_skills_hot_scan_diagnostics_load_skill_and_tail_injection(tmp_pat
 
     msgs = derive_messages(await store.read("sess-inj"))
     assert msgs[0] == {"role": "system", "content": "FROZEN_HEAD"}
+
+
+@pytest.mark.parametrize("mode", ("plan", "subagent"))
+async def test_long_skill_resources_stay_inline_without_workspace_writes(tmp_path: Path, mode: str) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    package = tmp_path / "skills" / "long"
+    (package / "references").mkdir(parents=True)
+    body = "skill instructions " * 600
+    reference = "reference contents " * 600
+    (package / "SKILL.md").write_text(f"---\nname: long\ndescription: sample\n---\n{body}", encoding="utf-8")
+    (package / "references" / "long.md").write_text(reference, encoding="utf-8")
+    calls = [
+        LLMToolCall("body", "load_skill", '{"name":"long"}'),
+        LLMToolCall("resource", "load_skill", '{"name":"long","resource_path":"references/long.md"}'),
+    ]
+    steps = [
+        LLMResult(content="", tool_calls=calls, finish_reason="tool_calls"),
+        LLMResult(content="Read both files.", finish_reason="stop"),
+    ]
+    if mode == "subagent":
+        steps = [LLMResult(content="", tool_calls=[
+            LLMToolCall("child", "subagent", '{"agent_role":"reader","task":"Read the skill resources"}'),
+        ], finish_reason="tool_calls"), *steps, LLMResult(content="Resources read.", finish_reason="stop")]
+    store = MemoryEventStore()
+    ctx = RuntimeContext(
+        session_id="skill-plan", project_id="p", workspace_root=ws,
+        store=store, system_prompt="SYS", hooks=make_default_hook_bus(), model=_ScriptedModel(steps),
+        tools=build_runtime_registry(include_sandbox=False, include_workflow=True, include_subagent=True),
+        execution_mode="plan" if mode == "plan" else "standard", metadata={"skills_dir": package.parent},
+    )
+    events = [event async for event in run_turn(ctx, "Read the skill resources")]
+    if mode == "subagent":
+        child = next(event for event in await store.read(ctx.session_id) if event.type == SUBAGENT_START)
+        events = await store.read(child.data["child_session_id"])
+    results = {event.data["tool_call_id"]: event.data["content"] for event in events if event.type == TOOL_RESULT}
+    assert body.strip() in results["body"]
+    assert reference in results["resource"]
+    assert list(ws.iterdir()) == []
 
 
 async def test_anti_ssrf_dns_rebinding_transport_and_web_tools(tmp_path: Path) -> None:

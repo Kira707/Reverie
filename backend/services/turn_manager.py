@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from datetime import datetime, timezone
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -63,6 +64,7 @@ from backend.reverie_runtime.tools import (
     build_runtime_registry,
 )
 from backend.reverie_runtime.tools.approval import ApprovalMode
+from backend.reverie_runtime.tools.mcp_bridge import mcp_error_code
 from backend.schemas.sessions import ApprovalResolution, ApprovalResolutionPayload, QuestionResolution
 from backend.services.extension_service import ExtensionService
 from backend.services.interactions import (
@@ -81,6 +83,7 @@ if TYPE_CHECKING:
 ModelFactory = Callable[[ResolvedLLMCredentials, httpx.AsyncClient | None], ModelAdapter]
 
 _SLASH_MODE_RE = re.compile(r"^\s*/(plan|goal|standard)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_logger = logging.getLogger(__name__)
 
 
 def _parse_slash_mode(content: str, explicit_mode: str | None) -> tuple[str | None, str]:
@@ -434,7 +437,7 @@ class TurnManager:
                     await db.execute(
                         select(RuntimeConfig).where(
                             RuntimeConfig.enabled.is_(True),
-                            RuntimeConfig.kind.in_(("character", "preset", "mcp_server")),
+                            RuntimeConfig.kind.in_(("character", "preset")),
                             or_(
                                 RuntimeConfig.owner_id == user_id,
                                 RuntimeConfig.is_public.is_(True),
@@ -465,7 +468,7 @@ class TurnManager:
             if l1_cat:
                 sys_parts.append(l1_cat)
 
-            mcp_configs: list[MCPServerConfig] = []
+            mcp_configs = await self._extensions.resolve_enabled_mcp_configs(db, user_id)
             for cfg_row in cfg_rows:
                 if preset_id is not None and cfg_row.id == preset_id:
                     if cfg_row.kind == "character":
@@ -477,11 +480,6 @@ class TurnManager:
                         if preset.system_prefix:
                             sys_parts.append(preset.system_prefix)
                         lore_entries.extend(preset.lorebook_entries)
-                elif cfg_row.kind == "mcp_server":
-                    try:
-                        mcp_configs.append(MCPServerConfig.from_dict(cfg_row.name, cfg_row.payload or {}))
-                    except ValueError:
-                        continue
 
             system_prompt = compose_mode_system_prompt(
                 "\n\n".join(sys_parts),
@@ -647,7 +645,7 @@ class TurnManager:
         turn_id: str,
     ) -> None:
         sid_str = str(session_id)
-        bridge = MCPBridge()
+        mcp_stack = AsyncExitStack()
         final_status = "idle"
         saw_error = False
 
@@ -661,12 +659,33 @@ class TurnManager:
 
         hb_task = asyncio.create_task(_lock_heartbeat())
         try:
-            for config in mcp_configs:
-                try:
-                    await bridge.connect_and_register(config, ctx.tools)
-                except Exception:
-                    continue
             async with aclosing(event_stream):
+                for index, config in enumerate(mcp_configs):
+                    if ctx.interrupt and await ctx.interrupt.is_requested():
+                        break
+                    bridge = MCPBridge()
+                    connected = False
+                    error = None
+                    try:
+                        await bridge.connect_and_register(config, ctx.tools)
+                        mcp_stack.push_async_callback(bridge.close_safely)
+                        connected = True
+                    except (Exception, asyncio.CancelledError) as exc:
+                        error = exc
+                    finally:
+                        if not connected:
+                            await bridge.close_safely()
+                    if error is not None:
+                        if isinstance(error, asyncio.CancelledError):
+                            if not bridge.close_error_code or asyncio.current_task().cancelling():
+                                raise error
+                            code = bridge.close_error_code
+                        else:
+                            code = mcp_error_code(error)
+                        _logger.warning(
+                            "MCP setup failed: session=%s server_index=%s transport=%s stage=%s code=%s",
+                            sid_str, index, config.transport, bridge.stage, code,
+                        )
                 async for ev in event_stream:
                     if ev.type == AGENT_ERROR:
                         saw_error = True
@@ -690,7 +709,7 @@ class TurnManager:
             hb_task.cancel()
             try:
                 await asyncio.gather(hb_task, return_exceptions=True)
-                await bridge.aclose()
+                await mcp_stack.aclose()
             finally:
                 try:
                     async with self._session_factory() as db:
@@ -711,11 +730,13 @@ class TurnManager:
                 except NotFoundError:
                     pass
                 finally:
-                    await self._coordinator.release_turn_lock(sid_str, owner_token)
-                    if self._tasks.get(sid_str) is asyncio.current_task():
-                        self._interrupts.pop(sid_str, None)
-                        self._tasks.pop(sid_str, None)
-                        self._broadcast(sid_str, None)
+                    try:
+                        await self._coordinator.release_turn_lock(sid_str, owner_token)
+                    finally:
+                        if self._tasks.get(sid_str) is asyncio.current_task():
+                            self._interrupts.pop(sid_str, None)
+                            self._tasks.pop(sid_str, None)
+                            self._broadcast(sid_str, None)
 
     async def start_turn(
         self,

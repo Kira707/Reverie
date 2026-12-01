@@ -1,6 +1,6 @@
 {
   "name": "load_skill",
-  "description": "Load the full instructions of an available SKILL.md package by name and sync its bundled scripts/references into the workspace '.skills/<name>/' directory.",
+  "description": "Read the instructions and resource index of an available skill package, or read a page of a listed resource directly from that package.",
   "permission": "read",
   "stops_turn": false,
   "parameters": {
@@ -9,6 +9,22 @@
       "name": {
         "type": "string",
         "description": "Exact skill name from the L1 skills catalogue."
+      },
+      "resource_path": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Relative path from the skill's resource index, such as scripts/profile_csv.py."
+      },
+      "start_line": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "First resource line to read, starting at 1."
+      },
+      "max_lines": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000,
+        "description": "Maximum resource lines per page. Defaults to 200."
       }
     },
     "required": ["name"],

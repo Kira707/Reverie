@@ -168,7 +168,7 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
                 key: parent_rt.metadata[key]
                 for key in (
                     "bocha_api_key", "tavily_api_key", "searxng_url",
-                    "searxng_admin_url", "exa_api_key",
+                    "searxng_admin_url", "exa_api_key", "resolved_skills", "skills_dir",
                 )
                 if key in parent_rt.metadata
             },

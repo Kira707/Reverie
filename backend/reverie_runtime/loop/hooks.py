@@ -142,6 +142,8 @@ def make_l3_artifact_offload_hook(
     """L3 compaction hook: spill single tool outputs >8KB into ``.artifacts/tool_{call_id}.txt``."""
 
     async def _offload(ctx: RuntimeContext, call: LLMToolCall, output: ToolOutput) -> ToolOutput:
+        if call.name == "load_skill":
+            return output
         encoded = output.content.encode("utf-8")
         if len(encoded) <= max_bytes:
             return output

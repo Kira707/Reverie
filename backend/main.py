@@ -11,12 +11,15 @@ import httpx
 from asyncpg import InterfaceError as AsyncpgInterfaceError
 from asyncpg import PostgresError
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import inspect
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.core.config import Settings, get_settings
-from backend.core.database import DatabaseManager
+from backend.core.database import DatabaseManager, lock_schema
 from backend.core.errors import PermissionDeniedError, ReverieError
 from backend.core.paths import PathContainmentError
 from backend.core.redis import CoordinationBackend, RedisCoordinator
@@ -103,6 +106,11 @@ def create_app(
         try:
             if cfg.auto_init_schema:
                 await db_mgr.init_schema()
+            async with db_mgr.session_factory.begin() as session:
+                connection = await session.connection()
+                if await connection.run_sync(lambda conn: inspect(conn).has_table("runtime_configs")):
+                    await connection.run_sync(lock_schema)
+                    await extension_service.migrate_mcp_credentials(session)
             if cfg.admin_bootstrap_invite:
                 async with db_mgr.session_factory() as session:
                     await quota_service.seed_admin_bootstrap_invite(session)
@@ -155,6 +163,14 @@ def create_app(
             status_code=exc.status_code,
             content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
         )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+        path = request.url.path
+        if any(path == prefix or path.startswith(prefix + "/")
+               for prefix in ("/api/extensions/mcps", "/api/runtime/configs")):
+            return JSONResponse(status_code=422, content={"detail": "Invalid configuration request"})
+        return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(PathContainmentError)
     async def path_error_handler(_request: Request, exc: PathContainmentError) -> JSONResponse:

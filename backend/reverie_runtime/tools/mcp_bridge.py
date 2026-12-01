@@ -2,14 +2,69 @@
 
 from __future__ import annotations
 
-import json
+import asyncio
+import logging
+import os
 import re
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Literal, Protocol
 
+import httpx
+
 from ..protocols import ToolContext, ToolOutput
+from .builtin.web import SSRFBlockedError, SSRFSafeAsyncHTTPTransport
 from .registry import ToolRegistry, ToolSpec
+
+_logger = logging.getLogger(__name__)
+_MAX_TOOLS = 100
+_CONNECT_TIMEOUT = 8.0
+_DISCOVERY_TIMEOUT = 5.0
+
+
+def normalize_mcp_command(payload: dict[str, Any]) -> dict[str, Any]:
+    command = payload.get("command")
+    if isinstance(command, list):
+        payload = {**payload, "command": command[0] if command else ""}
+        if command and (len(command) > 1 or "args" not in payload):
+            payload["args"] = command[1:]
+    return payload
+
+
+def mcp_origin(url: str | httpx.URL) -> tuple[str, str, int | None]:
+    parsed = httpx.URL(url)
+    return parsed.scheme, parsed.host, parsed.port
+
+
+def _remote_http_client(
+    url: str, *, headers: dict[str, str] | None = None,
+    timeout: httpx.Timeout | None = None, auth: httpx.Auth | None = None,
+) -> httpx.AsyncClient:
+    origin = mcp_origin(url)
+
+    async def guard_origin(request: httpx.Request) -> None:
+        if mcp_origin(request.url) != origin:
+            raise SSRFBlockedError("MCP request changed the configured origin")
+
+    return httpx.AsyncClient(
+        headers=headers, timeout=timeout or httpx.Timeout(5.0, read=300.0), auth=auth,
+        trust_env=False, follow_redirects=False, transport=SSRFSafeAsyncHTTPTransport(),
+        event_hooks={"request": [guard_origin]},
+    )
+
+
+def mcp_error_code(exc: BaseException) -> str:
+    if isinstance(exc, BaseExceptionGroup):
+        codes = {mcp_error_code(error) for error in exc.exceptions}
+        for code in ("policy_blocked", "timeout"):
+            if code in codes:
+                return code
+    if isinstance(exc, SSRFBlockedError):
+        return "policy_blocked"
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "timeout"
+    return "mcp_connection_failed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,14 +72,15 @@ class MCPServerConfig:
     name: str
     transport: Literal["sse", "streamable_http", "stdio"] = "sse"
     url: str = ""
-    headers: dict[str, str] = field(default_factory=dict)
+    headers: dict[str, str] = field(default_factory=dict, repr=False)
     command: str = ""
     args: tuple[str, ...] = ()
-    env: dict[str, str] = field(default_factory=dict)
-    permission: str = "exec"
+    env: dict[str, str] = field(default_factory=dict, repr=False)
+    cwd: str | None = None
 
     @classmethod
     def from_dict(cls, name: str, payload: dict[str, Any]) -> MCPServerConfig:
+        payload = normalize_mcp_command(payload)
         transport = str(payload.get("transport") or "sse").strip().lower()
         if transport not in ("sse", "streamable_http", "stdio"):
             raise ValueError(f"Unsupported MCP transport: {transport!r}")
@@ -36,7 +92,7 @@ class MCPServerConfig:
             command=str(payload.get("command") or "").strip(),
             args=tuple(str(a) for a in (payload.get("args") or [])),
             env={str(k): str(v) for k, v in (payload.get("env") or {}).items()},
-            permission=str(payload.get("permission") or "exec"),
+            cwd=payload.get("cwd"),
         )
 
 
@@ -67,48 +123,62 @@ def _format_mcp_result(result: Any) -> ToolOutput:
 
 
 class MCPBridge:
-    """Manages official MCP SDK client sessions and registers remote tools into ToolRegistry."""
+    """Own one server's SDK contexts, entered and closed by the same asyncio Task."""
 
     def __init__(self) -> None:
         self._stack = AsyncExitStack()
-        self._sessions: dict[str, MCPClientSessionLike] = {}
+        self.stage = "transport"
+        self.close_error_code: str | None = None
 
     async def connect(self, cfg: MCPServerConfig) -> MCPClientSessionLike:
         """Connect to an external MCP server using the official ``mcp`` Python SDK."""
         from mcp import ClientSession
 
+        self.stage = "transport"
         if cfg.transport == "sse":
             if not cfg.url:
-                raise ValueError(f"MCP server '{cfg.name}' (sse) requires url")
+                raise ValueError("MCP SSE requires a URL")
             from mcp.client.sse import sse_client
 
-            read_stream, write_stream = await self._stack.enter_async_context(
-                sse_client(cfg.url, headers=cfg.headers or None)
+            transport = sse_client(
+                cfg.url, headers=cfg.headers or None,
+                httpx_client_factory=partial(_remote_http_client, cfg.url),
             )
         elif cfg.transport == "streamable_http":
             if not cfg.url:
-                raise ValueError(f"MCP server '{cfg.name}' (streamable_http) requires url")
-            from mcp.client.streamable_http import streamablehttp_client
+                raise ValueError("MCP Streamable HTTP requires a URL")
+            from mcp.client.streamable_http import streamable_http_client
 
-            read_stream, write_stream, _ = await self._stack.enter_async_context(
-                streamablehttp_client(cfg.url, headers=cfg.headers or None)
+            client = await self._stack.enter_async_context(
+                _remote_http_client(cfg.url, headers=cfg.headers)
             )
+            transport = streamable_http_client(cfg.url, http_client=client)
         else:
             if not cfg.command:
-                raise ValueError(f"MCP server '{cfg.name}' (stdio) requires command")
+                raise ValueError("MCP stdio requires a command")
             from mcp.client.stdio import StdioServerParameters, stdio_client
 
             params = StdioServerParameters(
-                command=cfg.command,
-                args=list(cfg.args),
-                env=cfg.env or None,
+                command=cfg.command, args=list(cfg.args), env=cfg.env or None, cwd=cfg.cwd,
             )
-            read_stream, write_stream = await self._stack.enter_async_context(stdio_client(params))
+            stderr = self._stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+            transport = stdio_client(params, errlog=stderr)
 
+        # asyncio.timeout uses Task cancellation without nesting an AnyIO CancelScope
+        # around a transport whose SDK scope outlives the deadline.
+        async with asyncio.timeout(_CONNECT_TIMEOUT):
+            read_stream, write_stream, *_ = await self._stack.enter_async_context(transport)
+        self.stage = "initialize"
         session = await self._stack.enter_async_context(ClientSession(read_stream, write_stream))
-        await session.initialize()
-        self._sessions[cfg.name] = session
+        async with asyncio.timeout(_CONNECT_TIMEOUT):
+            await session.initialize()
         return session
+
+    async def discover_tools(self, session: MCPClientSessionLike) -> list[Any]:
+        self.stage = "tools/list"
+        async with asyncio.timeout(_DISCOVERY_TIMEOUT):
+            listed = await session.list_tools()
+        return (getattr(listed, "tools", listed) or [])[:_MAX_TOOLS]
 
     async def register_session_tools(
         self,
@@ -119,11 +189,11 @@ class MCPBridge:
         permission: str = "exec",
     ) -> list[str]:
         """Wrap every remote MCP tool as a standard ToolSpec(module='mcp:{server}') in ToolRegistry."""
-        listed = await session.list_tools()
-        tools = list(getattr(listed, "tools", listed) or [])
+        tools = await self.discover_tools(session)
         tools.sort(key=lambda t: str(getattr(t, "name", "")))
 
-        registered_names: list[str] = []
+        pending = []
+        names: set[str] = set()
         safe_server = _sanitize_ident(server_name)
 
         for remote in tools:
@@ -131,6 +201,9 @@ class MCPBridge:
             if not remote_name:
                 continue
             local_name = f"mcp_{safe_server}__{_sanitize_ident(remote_name)}"
+            if local_name in names or registry.get_spec(local_name) is not None:
+                raise ValueError("Duplicate MCP tool name")
+            names.add(local_name)
             description = str(
                 getattr(remote, "description", "") or f"MCP tool '{remote_name}' from '{server_name}'"
             )
@@ -160,17 +233,18 @@ class MCPBridge:
             ) -> ToolOutput:
                 try:
                     res = await _sess.call_tool(_rname, args)
-                except Exception as exc:
+                except Exception:
                     return ToolOutput(
-                        content=f"MCP tool '{_rname}' failed: {exc}",
+                        content="MCP tool call failed.",
                         is_error=True,
                     )
                 return _format_mcp_result(res)
 
-            registry.register(spec, _invoke)
-            registered_names.append(local_name)
+            pending.append((spec, _invoke))
 
-        return registered_names
+        for spec, handler in pending:
+            registry.register(spec, handler)
+        return [spec.name for spec, _ in pending]
 
     async def connect_and_register(
         self, cfg: MCPServerConfig, registry: ToolRegistry
@@ -180,9 +254,17 @@ class MCPBridge:
             server_name=cfg.name,
             session=session,
             registry=registry,
-            permission=cfg.permission,
         )
 
     async def aclose(self) -> None:
-        self._sessions.clear()
         await self._stack.aclose()
+
+    async def close_safely(self) -> bool:
+        try:
+            async with asyncio.timeout(_CONNECT_TIMEOUT):
+                await self.aclose()
+        except Exception as exc:
+            self.close_error_code = mcp_error_code(exc)
+            _logger.warning("MCP connection cleanup failed: code=%s", self.close_error_code)
+            return False
+        return True

@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-from ...context_engine.skills import DEFAULT_SKILLS_DIR, scan_skills, sync_skill_assets
+from ...context_engine.skills import DEFAULT_SKILLS_DIR, read_skill_resource, scan_skills
 from ...protocols import ToolContext, ToolOutput
 
 _VALID_TODO_STATUS = frozenset({"pending", "in_progress", "completed"})
@@ -100,10 +100,25 @@ async def tool_load_skill(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             is_error=True,
         )
 
-    synced = await asyncio.to_thread(sync_skill_assets, skill, ctx.workspace_root)
+    resource_path = args.get("resource_path")
+    if resource_path is not None:
+        start_line = args.get("start_line", 1)
+        try:
+            content, next_line = await asyncio.to_thread(
+                read_skill_resource, skill, resource_path, start_line, args.get("max_lines", 200),
+            )
+        except (ValueError, OSError):
+            return ToolOutput(content="Unable to read the requested skill resource.", is_error=True)
+        header = f"# {skill.name}: {resource_path} (starting at line {start_line})"
+        if next_line is not None:
+            header += f"\nNext page: start_line={next_line}"
+        return ToolOutput(content=f"{header}\n\n{content}")
+
     header = f"# Skill Loaded: {skill.name}\nSource: {skill.source_path}"
-    if synced:
-        header += "\nSynced workspace assets:\n" + "\n".join(f"- {p}" for p in synced)
+    resources = (*skill.scripts, *skill.references)
+    if resources:
+        header += "\nPackage resources (pass a path as resource_path):\n"
+        header += "\n".join(f"- {path}" for path in resources)
     return ToolOutput(content=f"{header}\n\n{skill.body}")
 
 

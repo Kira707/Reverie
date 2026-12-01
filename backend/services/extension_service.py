@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+import re
+import time
 import uuid
 from typing import Any
 
-from sqlalchemy import or_, select
+import httpx
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import Settings
-from backend.core.errors import NotFoundError, ValidationError
+from backend.core.errors import AuthError, NotFoundError, PermissionDeniedError, ValidationError
+from backend.core.paths import PathContainmentError, contained_path
+from backend.core.security import decrypt_api_key, encrypt_secret
 from backend.models import RuntimeConfig
 from backend.reverie_runtime.context_engine import (
     DEFAULT_SKILLS_DIR,
@@ -20,12 +27,21 @@ from backend.reverie_runtime.context_engine import (
     scan_skills,
 )
 from backend.reverie_runtime.session.projection import estimate_tokens
+from backend.reverie_runtime.tools.mcp_bridge import (
+    MCPBridge,
+    MCPServerConfig,
+    mcp_error_code,
+    mcp_origin,
+    normalize_mcp_command,
+)
 from backend.schemas.extensions import (
     ExtensionsOverviewOut,
     ExtensionTokenEstimateOut,
     LorebookExtensionCreate,
     LorebookExtensionOut,
     LorebookExtensionUpdate,
+    MCP_SECRET_MASK,
+    McpConnectionTestOut,
     McpExtensionCreate,
     McpExtensionOut,
     McpExtensionUpdate,
@@ -39,6 +55,41 @@ from backend.schemas.extensions import (
 )
 
 _BUILTIN_PREFIX = "builtin:"
+_logger = logging.getLogger(__name__)
+_MCP_ENCRYPTED_CREDENTIALS = "encrypted_credentials"
+_MCP_GROUPS = ("headers", "env")
+_MCP_FIELDS = {"sse": ("url",), "streamable_http": ("url",), "stdio": ("command", "args", "cwd")}
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_FORBIDDEN_HEADERS = {"host", "connection", "content-length", "transfer-encoding", "upgrade",
+                      "proxy-authorization", "proxy-connection", "expect", "trailer"}
+
+
+def _mcp_aad(rec: RuntimeConfig, group: str, key: str) -> bytes:
+    return json.dumps(["mcp", str(rec.owner_id), str(rec.id), group, key]).encode("utf-8")
+
+
+def _credential_map(payload: dict[str, Any], group: str) -> dict[str, str]:
+    values = payload.get(group)
+    if not isinstance(values, dict):
+        return {}
+    return dict(values)
+
+
+def _sealed_values(payload: dict[str, Any], group: str) -> dict[str, str]:
+    return _credential_map(_credential_map(payload, _MCP_ENCRYPTED_CREDENTIALS), group)
+
+
+def _validate_mcp_credentials(group: str, values: dict[str, str]) -> None:
+    if group == "headers":
+        seen = set()
+        for key, value in values.items():
+            lower = key.lower()
+            if (not _HEADER_NAME.fullmatch(key) or lower in _FORBIDDEN_HEADERS or lower in seen
+                    or value != value.strip() or any(not 32 <= ord(c) <= 126 for c in value)):
+                raise ValidationError("Invalid MCP HTTP headers")
+            seen.add(lower)
+    elif any(not key or "=" in key or "\x00" in key or "\x00" in value for key, value in values.items()):
+        raise ValidationError("Invalid MCP environment variables")
 
 
 def _clean_str_list(items: list[str] | tuple[str, ...] | None) -> list[str]:
@@ -353,43 +404,163 @@ class ExtensionService:
     # ------------------------------------------------------------------
     # MCP Servers
     # ------------------------------------------------------------------
+    def _seal_mcp_value(self, rec: RuntimeConfig, group: str, key: str, value: str) -> str:
+        return encrypt_secret(
+            value, self._settings.byok_master_key, aad=_mcp_aad(rec, group, key),
+        ).hex()
+
+    def _sealed_mcp_payload(self, rec: RuntimeConfig) -> dict[str, Any]:
+        payload = normalize_mcp_command(rec.payload or {})
+        groups = {}
+        for group in _MCP_GROUPS:
+            groups[group] = {
+                **_sealed_values(payload, group),
+                **{
+                    key: self._seal_mcp_value(rec, group, key, str(value))
+                    for key, value in _credential_map(payload, group).items()
+                },
+            }
+        return {
+            **{key: value for key, value in payload.items() if key in ("transport", "url", "command", "args", "cwd")},
+            _MCP_ENCRYPTED_CREDENTIALS: {group: values for group, values in groups.items() if values},
+        }
+
+    async def migrate_mcp_credentials(self, db: AsyncSession) -> None:
+        rows = await db.scalars(
+            select(RuntimeConfig).where(RuntimeConfig.kind == "mcp_server").with_for_update()
+        )
+        for rec in rows:
+            payload = self._sealed_mcp_payload(rec)
+            if rec.payload != payload:
+                rec.payload = payload
+            if rec.is_public:
+                rec.is_public = False
+
     @staticmethod
     def _to_mcp_out(rec: RuntimeConfig) -> McpExtensionOut:
-        p = rec.payload or {}
+        p = normalize_mcp_command(rec.payload or {})
+        transport = p.get("transport") or "sse"
+        if not isinstance(transport, str) or transport not in _MCP_FIELDS:
+            transport = "sse"
+        stdio = transport == "stdio"
         return McpExtensionOut(
             id=rec.id,
             name=rec.name,
             enabled=bool(rec.enabled),
-            transport=str(p.get("transport") or "sse"),
-            url=p.get("url"),
-            command=list(p.get("command") or []),
-            headers=dict(p.get("headers") or {}),
-            env=dict(p.get("env") or {}),
+            transport=transport,
+            url=p.get("url") if not stdio else None,
+            command=p.get("command") if stdio else None,
+            args=(p.get("args") or []) if stdio else [],
+            cwd=p.get("cwd") if stdio else None,
+            headers={key: MCP_SECRET_MASK for key in
+                     _sealed_values(p, "headers") | _credential_map(p, "headers")} if not stdio else {},
+            env={key: MCP_SECRET_MASK for key in
+                 _sealed_values(p, "env") | _credential_map(p, "env")} if stdio else {},
             created_at=rec.created_at,
             updated_at=rec.updated_at,
         )
 
+    def _validate_mcp_target(self, payload: dict[str, Any]) -> str | None:
+        transport = payload.get("transport") or "sse"
+        if transport == "stdio":
+            if self._settings.env == "prod":
+                raise PermissionDeniedError("User-configured MCP stdio is disabled in production")
+            command = payload.get("command")
+            args = payload.get("args") or []
+            if (not isinstance(command, str) or not command.strip() or "\x00" in command
+                    or not isinstance(args, list)
+                    or any(not isinstance(arg, str) or "\x00" in arg for arg in args)):
+                raise ValidationError("Invalid MCP stdio command or arguments")
+            cwd = payload.get("cwd")
+            if cwd is None:
+                return None
+            try:
+                path = contained_path(self._settings.data_dir, cwd)
+                if path.is_dir():
+                    return str(path)
+            except (PathContainmentError, OSError, RuntimeError):
+                pass
+            raise ValidationError("MCP cwd must be an existing directory relative to the workspace root")
+        if not isinstance(transport, str) or transport not in _MCP_FIELDS:
+            raise ValidationError("Unsupported MCP transport")
+        try:
+            url = httpx.URL(payload.get("url") or "")
+        except (httpx.InvalidURL, TypeError):
+            raise ValidationError("Invalid MCP URL") from None
+        if url.scheme not in ("http", "https") or not url.host or url.userinfo or url.fragment:
+            raise ValidationError("MCP requires an HTTP(S) URL without userinfo or a fragment")
+        return None
+
+    def _resolve_mcp_config(self, rec: RuntimeConfig) -> MCPServerConfig:
+        payload = normalize_mcp_command(rec.payload or {})
+        cwd = self._validate_mcp_target(payload)
+        group = "env" if payload.get("transport") == "stdio" else "headers"
+        stored = _sealed_values(payload, group)
+        if _credential_map(payload, group):
+            raise ValidationError("MCP credentials require migration")
+        try:
+            values = {
+                key: decrypt_api_key(bytes.fromhex(value), self._settings.byok_master_key,
+                                     aad=_mcp_aad(rec, group, key))
+                for key, value in stored.items()
+            }
+        except (AuthError, ValidationError, TypeError, ValueError):
+            raise ValidationError("MCP credentials could not be decrypted") from None
+        _validate_mcp_credentials(group, values)
+        fields = _MCP_FIELDS[payload.get("transport") or "sse"]
+        config = {field: payload.get(field) for field in fields}
+        return MCPServerConfig.from_dict(
+            rec.name, {**config, "transport": payload.get("transport"), group: values, "cwd": cwd},
+        )
+
+    async def _mcp_rows(
+        self, db: AsyncSession, user_id: uuid.UUID, *, enabled_only: bool = False,
+    ) -> list[RuntimeConfig]:
+        stmt = select(RuntimeConfig).where(RuntimeConfig.owner_id == user_id, RuntimeConfig.kind == "mcp_server")
+        if enabled_only:
+            stmt = stmt.where(RuntimeConfig.enabled.is_(True))
+        return list(await db.scalars(stmt.order_by(RuntimeConfig.updated_at.desc(), RuntimeConfig.id)))
+
+    async def resolve_enabled_mcp_configs(self, db: AsyncSession, user_id: uuid.UUID) -> list[MCPServerConfig]:
+        configs = []
+        for rec in await self._mcp_rows(db, user_id, enabled_only=True):
+            try:
+                configs.append(self._resolve_mcp_config(rec))
+            except (ValidationError, PermissionDeniedError) as exc:
+                _logger.warning("MCP configuration skipped: id=%s code=%s", rec.id, exc.code)
+        return configs
+
     async def list_mcps(self, db: AsyncSession, user_id: uuid.UUID) -> list[McpExtensionOut]:
-        rows = await self._load_user_configs(db, user_id, kinds=("mcp_server",))
-        return [self._to_mcp_out(r) for r in rows]
+        return [self._to_mcp_out(rec) for rec in await self._mcp_rows(db, user_id)]
+
+    async def get_mcp(self, db: AsyncSession, user_id: uuid.UUID, mcp_id: uuid.UUID) -> McpExtensionOut:
+        return self._to_mcp_out(await self._get_owned_config(db, user_id, mcp_id, ("mcp_server",)))
 
     async def create_mcp(
         self, db: AsyncSession, user_id: uuid.UUID, payload: McpExtensionCreate
     ) -> McpExtensionOut:
+        data = payload.model_dump(exclude={"name", "enabled"})
+        self._validate_mcp_target(data)
+        group = "env" if payload.transport == "stdio" else "headers"
+        values = data.pop(group)
+        _validate_mcp_credentials(group, values)
+        if MCP_SECRET_MASK in values.values():
+            raise ValidationError("MCP credential masks require an existing key")
         rec = RuntimeConfig(
+            id=uuid.uuid4(),
             owner_id=user_id,
             kind="mcp_server",
             name=payload.name.strip(),
             is_public=False,
             enabled=payload.enabled,
-            payload={
-                "transport": payload.transport,
-                "url": payload.url,
-                "command": list(payload.command),
-                "headers": dict(payload.headers),
-                "env": dict(payload.env),
-            },
+            payload=data,
         )
+        rec.payload = {
+            **data,
+            _MCP_ENCRYPTED_CREDENTIALS: {
+                group: {key: self._seal_mcp_value(rec, group, key, value) for key, value in values.items()},
+            } if values else {},
+        }
         db.add(rec)
         await db.commit()
         await db.refresh(rec)
@@ -402,20 +573,115 @@ class ExtensionService:
         mcp_id: uuid.UUID,
         payload: McpExtensionUpdate,
     ) -> McpExtensionOut:
-        rec = await self._get_owned_config(db, user_id, mcp_id, ("mcp_server",))
-        merged = dict(rec.payload or {})
+        criteria = (RuntimeConfig.id == mcp_id, RuntimeConfig.owner_id == user_id,
+                    RuntimeConfig.kind == "mcp_server")
+        if db.get_bind().dialect.name == "sqlite":
+            await db.execute(update(RuntimeConfig).where(*criteria).values(updated_at=RuntimeConfig.updated_at))
+        rec = await db.scalar(select(RuntimeConfig).where(*criteria).with_for_update())
+        if rec is None:
+            raise NotFoundError("Extension item not found")
+        old = self._sealed_mcp_payload(rec)
+        previous_transport = old.get("transport") or "sse"
+        transport = payload.transport or previous_transport
+        if not isinstance(transport, str) or transport not in _MCP_FIELDS:
+            raise ValidationError("Unsupported MCP transport")
+        group = "env" if transport == "stdio" else "headers"
+        allowed_fields = (*_MCP_FIELDS[transport], group)
+        changes = payload.model_dump(exclude={"name", "enabled", "transport", "confirm_header_reuse"},
+                                     exclude_unset=True)
+        if any(field not in allowed_fields for field in changes):
+            raise ValidationError("MCP fields do not match the selected transport")
+        merged = {"transport": transport}
+        for field in _MCP_FIELDS[transport]:
+            merged[field] = changes.get(field, old.get(field))
+        self._validate_mcp_target(merged)
+        updates = changes.get(group) or {}
+        replacements = {key: value for key, value in updates.items() if value not in (None, MCP_SECRET_MASK)}
+        _validate_mcp_credentials(group, dict.fromkeys(updates, ""))
+        _validate_mcp_credentials(group, replacements)
+        existing = _sealed_values(old, group)
+        if (previous_transport == "stdio") != (transport == "stdio"):
+            existing = {}
+        remaining = dict(existing)
+        key_names = {key.lower(): key for key in existing} if group == "headers" else {}
+        for key, value in updates.items():
+            stored_key = key_names.get(key.lower(), key) if group == "headers" else key
+            if value == MCP_SECRET_MASK:
+                if stored_key not in existing:
+                    raise ValidationError("MCP credential masks require an existing key")
+                continue
+            remaining.pop(stored_key, None)
+        if group == "headers" and remaining and not payload.confirm_header_reuse:
+            try:
+                same_origin = mcp_origin(old.get("url") or "") == mcp_origin(merged["url"])
+            except (httpx.InvalidURL, TypeError):
+                same_origin = False
+            if not same_origin:
+                raise ValidationError("Changing the MCP origin requires replacing, removing, or confirming stored headers")
+        sealed = {
+            **remaining,
+            **{key: self._seal_mcp_value(rec, group, key, value) for key, value in replacements.items()},
+        }
+        merged[_MCP_ENCRYPTED_CREDENTIALS] = {group: sealed} if sealed else {}
         if payload.name is not None:
             rec.name = payload.name.strip()
         if payload.enabled is not None:
             rec.enabled = payload.enabled
-        for field_name in ("transport", "url", "command", "headers", "env"):
-            val = getattr(payload, field_name)
-            if val is not None:
-                merged[field_name] = val
+        rec.is_public = False
         rec.payload = merged
         await db.commit()
         await db.refresh(rec)
         return self._to_mcp_out(rec)
+
+    async def test_mcp(
+        self, db: AsyncSession, user_id: uuid.UUID, mcp_id: uuid.UUID,
+    ) -> McpConnectionTestOut:
+        rec = await self._get_owned_config(db, user_id, mcp_id, ("mcp_server",))
+        transport = self._to_mcp_out(rec).transport
+        started = time.monotonic()
+        try:
+            config = self._resolve_mcp_config(rec)
+        except ValidationError:
+            return McpConnectionTestOut(
+                status="failed", transport=transport, elapsed_ms=0, stage="configuration",
+                error_code="invalid_configuration", message="MCP configuration is invalid.",
+            )
+
+        async def probe() -> McpConnectionTestOut:
+            bridge = MCPBridge()
+            tools = []
+            stage = error_code = None
+            cancelled = None
+            try:
+                session = await bridge.connect(config)
+                listed = await bridge.discover_tools(session)
+                secrets = tuple(value for value in (*config.headers.values(), *config.env.values()) if value)
+                for tool in listed:
+                    name = str(getattr(tool, "name", ""))
+                    if name and not any(secret in name for secret in secrets):
+                        tools.append(name[:128])
+            except Exception as exc:
+                stage, error_code = bridge.stage, mcp_error_code(exc)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+            finally:
+                closed = await bridge.close_safely()
+            if cancelled is not None:
+                # AnyIO can cancel the host Task to surface a transport child failure.
+                # Unwinding the SDK scopes clears that cancellation before we classify it.
+                if closed or asyncio.current_task().cancelling():
+                    raise cancelled
+                stage, error_code = bridge.stage, bridge.close_error_code
+            elif not closed and stage is None:
+                stage, error_code = "close", "mcp_cleanup_failed"
+            return McpConnectionTestOut(
+                status="failed" if stage else "ok", transport=config.transport,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                tools=tools if stage is None else [], stage=stage, error_code=error_code,
+                message="MCP connection test failed." if stage else None,
+            )
+
+        return await asyncio.create_task(probe(), name="mcp-connection-test")
 
     async def delete_mcp(self, db: AsyncSession, user_id: uuid.UUID, mcp_id: uuid.UUID) -> None:
         rec = await self._get_owned_config(db, user_id, mcp_id, ("mcp_server",))

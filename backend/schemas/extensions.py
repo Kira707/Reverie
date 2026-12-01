@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 InjectionMode = Literal["pull", "auto"]
+McpTransport = Literal["stdio", "sse", "streamable_http"]
+MCP_SECRET_MASK = "••••••••"
 
 
 class SkillExtensionCreate(BaseModel):
@@ -45,37 +47,85 @@ class SkillExtensionOut(BaseModel):
     updated_at: datetime | None = None
 
 
-class McpExtensionCreate(BaseModel):
+class _McpCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(min_length=1, max_length=128)
     enabled: bool = True
-    transport: Literal["sse", "stdio"] = "sse"
-    url: str | None = Field(default=None, max_length=512)
-    command: list[str] = Field(default_factory=list)
-    headers: dict[str, str] = Field(default_factory=dict)
-    env: dict[str, str] = Field(default_factory=dict)
+
+
+class McpStdioCreate(_McpCreate):
+    transport: Literal["stdio"]
+    command: str = Field(min_length=1, max_length=4096)
+    args: list[str] = Field(default_factory=list)
+    cwd: str | None = Field(default=None, max_length=4096)
+    env: dict[str, str] = Field(default_factory=dict, repr=False)
+
+
+class _McpRemoteCreate(_McpCreate):
+    url: str = Field(min_length=1, max_length=512)
+    headers: dict[str, str] = Field(default_factory=dict, repr=False)
+
+
+class McpSseCreate(_McpRemoteCreate):
+    transport: Literal["sse"]
+
+
+class McpStreamableHttpCreate(_McpRemoteCreate):
+    transport: Literal["streamable_http"]
+
+
+McpExtensionCreate = Annotated[
+    McpStdioCreate | McpSseCreate | McpStreamableHttpCreate, Field(discriminator="transport")
+]
 
 
 class McpExtensionUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str | None = Field(default=None, min_length=1, max_length=128)
     enabled: bool | None = None
-    transport: Literal["sse", "stdio"] | None = None
+    transport: McpTransport | None = None
     url: str | None = Field(default=None, max_length=512)
-    command: list[str] | None = None
-    headers: dict[str, str] | None = None
-    env: dict[str, str] | None = None
+    command: str | None = Field(default=None, max_length=4096)
+    args: list[str] | None = None
+    cwd: str | None = Field(default=None, max_length=4096)
+    headers: dict[str, str | None] | None = Field(
+        default=None, repr=False,
+        description="Omit a key or send the response mask to keep it. Send a string to replace or null to delete.",
+    )
+    env: dict[str, str | None] | None = Field(
+        default=None, repr=False,
+        description="Omit a key or send the response mask to keep it. Send a string to replace or null to delete.",
+    )
+    confirm_header_reuse: bool = Field(
+        default=False, description="Allow remaining stored headers to be sent to a changed origin.",
+    )
 
 
 class McpExtensionOut(BaseModel):
     id: uuid.UUID
     name: str
     enabled: bool = True
-    transport: str = "sse"
+    transport: McpTransport
     url: str | None = None
-    command: list[str] = Field(default_factory=list)
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    cwd: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
     env: dict[str, str] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
+
+
+class McpConnectionTestOut(BaseModel):
+    status: Literal["ok", "failed"]
+    transport: McpTransport
+    elapsed_ms: int
+    tools: list[str] = Field(default_factory=list)
+    stage: str | None = None
+    error_code: str | None = None
+    message: str | None = None
 
 
 class PresetExtensionCreate(BaseModel):

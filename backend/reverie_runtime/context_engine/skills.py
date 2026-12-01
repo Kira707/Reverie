@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from ..sandbox.workspace import contained_path
+from ..sandbox.workspace import PathContainmentError, contained_path
 
 DEFAULT_SKILLS_DIR = Path(__file__).resolve().parent.parent / "data" / "skills"
 
@@ -118,12 +118,12 @@ def _parse_frontmatter(text: str, rel_path: str) -> tuple[dict[str, Any] | None,
 
 def _list_subdir_files(base: Path, subdir_name: str) -> tuple[str, ...]:
     sub = base / subdir_name
-    if not sub.exists() or not sub.is_dir():
+    if sub.is_symlink() or not sub.is_dir():
         return ()
     files = [
         p.relative_to(base).as_posix()
         for p in sorted(sub.rglob("*"))
-        if p.is_file() and not p.is_symlink()
+        if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(base.resolve())
     ]
     return tuple(files)
 
@@ -136,11 +136,13 @@ def scan_skills(skills_dir: Path | str = DEFAULT_SKILLS_DIR) -> SkillScanResult:
 
     candidates: list[tuple[Path, Path | None]] = []
     for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+        if entry.is_symlink():
+            continue
         if entry.is_file() and entry.suffix.lower() == ".md":
             candidates.append((entry, None))
         elif entry.is_dir():
             skill_md = entry / "SKILL.md"
-            if skill_md.exists() and skill_md.is_file():
+            if not skill_md.is_symlink() and skill_md.is_file():
                 candidates.append((skill_md, entry))
 
     skills: list[SkillRecord] = []
@@ -150,8 +152,8 @@ def scan_skills(skills_dir: Path | str = DEFAULT_SKILLS_DIR) -> SkillScanResult:
     for md_path, pkg_dir in candidates:
         rel_path = md_path.relative_to(root).as_posix()
         try:
-            raw = md_path.read_text(encoding="utf-8")
-        except OSError as exc:
+            raw = contained_path(root, rel_path).read_text(encoding="utf-8")
+        except (OSError, UnicodeError, PathContainmentError) as exc:
             diagnostics.append(SkillDiagnostic(path=rel_path, line_no=1, message=f"Read error: {exc}"))
             continue
 
@@ -231,18 +233,15 @@ def build_l1_catalogue(skills: tuple[SkillRecord, ...] | list[SkillRecord]) -> s
     return "\n".join(lines)
 
 
-def sync_skill_assets(skill: SkillRecord, workspace_root: Path) -> list[str]:
-    """Mount skill package `scripts/` and `references/` safely into workspace `.skills/{name}/`."""
+def read_skill_resource(
+    skill: SkillRecord, resource_path: str, start_line: int = 1, max_lines: int = 200,
+) -> tuple[str, int | None]:
+    """Return a page of a listed UTF-8 resource and the next line, if any."""
     if skill.skill_dir is None:
-        return []
-    synced: list[str] = []
-    for rel in (*skill.scripts, *skill.references):
-        src = (skill.skill_dir / rel).resolve()
-        if not src.is_relative_to(skill.skill_dir.resolve()) or not src.is_file():
-            continue
-        dst_rel = f".skills/{skill.name}/{rel}"
-        dst = contained_path(workspace_root, dst_rel)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        synced.append(dst_rel)
-    return synced
+        raise ValueError("This skill has no packaged resources")
+    path = contained_path(skill.skill_dir, resource_path)
+    if resource_path not in (*skill.scripts, *skill.references) or not path.is_file():
+        raise ValueError("Resource is missing from the skill package index")
+    with path.open(encoding="utf-8") as stream:
+        lines = list(islice(stream, start_line - 1, start_line + max_lines))
+    return "".join(lines[:max_lines]), start_line + max_lines if len(lines) > max_lines else None

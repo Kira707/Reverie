@@ -109,9 +109,14 @@ def encrypt_api_key(plaintext: str, master_key: str, *, aad: bytes | None = None
     secret = plaintext.strip()
     if not secret:
         raise ValidationError("API key must not be empty")
+    return encrypt_secret(secret, master_key, aad=aad)
+
+
+def encrypt_secret(plaintext: str, master_key: str, *, aad: bytes | None = None) -> bytes:
+    """Encrypt a UTF-8 value exactly as supplied, including whitespace or empty strings."""
     key = _derive_aes256_key(master_key)
     nonce = os.urandom(_GCM_NONCE_LEN)
-    ciphertext = AESGCM(key).encrypt(nonce, secret.encode("utf-8"), aad)
+    ciphertext = AESGCM(key).encrypt(nonce, plaintext.encode("utf-8"), aad)
     return nonce + ciphertext
 
 

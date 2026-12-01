@@ -18,7 +18,7 @@ from .skills import (
     SkillScanResult,
     build_l1_catalogue,
     scan_skills,
-    sync_skill_assets,
+    read_skill_resource,
 )
 
 __all__ = [
@@ -35,5 +35,5 @@ __all__ = [
     "parse_lorebook_entries",
     "parse_prompt_preset",
     "scan_skills",
-    "sync_skill_assets",
+    "read_skill_resource",
 ]

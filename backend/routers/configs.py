@@ -11,7 +11,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import Settings
-from backend.core.errors import NotFoundError
+from backend.core.errors import NotFoundError, ValidationError
 from backend.models import RuntimeConfig, User
 from backend.reverie_runtime.context_engine import DEFAULT_SKILLS_DIR, scan_skills
 from backend.reverie_runtime.tools.builtin.web import probe_web_search_provider
@@ -50,6 +50,7 @@ from backend.schemas.extensions import (
     LorebookExtensionCreate,
     LorebookExtensionOut,
     LorebookExtensionUpdate,
+    McpConnectionTestOut,
     McpExtensionCreate,
     McpExtensionOut,
     McpExtensionUpdate,
@@ -278,6 +279,26 @@ async def create_extension_mcp(
     return await ext_service.create_mcp(db, user.id, payload)
 
 
+@router.get("/api/extensions/mcps/{mcp_id}", response_model=McpExtensionOut)
+async def get_extension_mcp(
+    mcp_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> McpExtensionOut:
+    return await ext_service.get_mcp(db, user.id, mcp_id)
+
+
+@router.post("/api/extensions/mcps/{mcp_id}/test", response_model=McpConnectionTestOut)
+async def test_extension_mcp(
+    mcp_id: uuid.UUID,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    ext_service: ExtensionService = Depends(get_extension_service),
+) -> McpConnectionTestOut:
+    return await ext_service.test_mcp(db, admin.id, mcp_id)
+
+
 @router.patch("/api/extensions/mcps/{mcp_id}", response_model=McpExtensionOut)
 async def update_extension_mcp(
     mcp_id: uuid.UUID,
@@ -467,7 +488,8 @@ async def list_runtime_configs(
     db: AsyncSession = Depends(get_db),
 ) -> list[RuntimeConfigOut]:
     stmt = select(RuntimeConfig).where(
-        or_(RuntimeConfig.owner_id == user.id, RuntimeConfig.is_public.is_(True))
+        RuntimeConfig.kind != "mcp_server",
+        or_(RuntimeConfig.owner_id == user.id, RuntimeConfig.is_public.is_(True)),
     )
     if kind is not None:
         stmt = stmt.where(RuntimeConfig.kind == kind)
@@ -482,6 +504,8 @@ async def create_runtime_config(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> RuntimeConfigOut:
+    if payload.kind == "mcp_server":
+        raise ValidationError("Use the dedicated MCP extension API")
     record = RuntimeConfig(
         owner_id=user.id,
         kind=payload.kind,
@@ -504,7 +528,7 @@ async def update_runtime_config(
     db: AsyncSession = Depends(get_db),
 ) -> RuntimeConfigOut:
     record = await db.get(RuntimeConfig, config_id)
-    if record is None or record.owner_id != user.id:
+    if record is None or record.owner_id != user.id or record.kind == "mcp_server":
         raise NotFoundError("Runtime config not found")
     if payload.name is not None:
         record.name = payload.name.strip()
@@ -526,7 +550,7 @@ async def delete_runtime_config(
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     record = await db.get(RuntimeConfig, config_id)
-    if record is None or record.owner_id != user.id:
+    if record is None or record.owner_id != user.id or record.kind == "mcp_server":
         raise NotFoundError("Runtime config not found")
     await db.delete(record)
     await db.commit()
