@@ -35,6 +35,7 @@ from backend.core.security import (
 )
 from backend.main import create_app
 from backend.models import Base, InviteCode
+from backend.routers.deps import get_current_user
 from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
 from backend.reverie_runtime.llm.types import LLMResult
 from backend.reverie_runtime.sandbox import LocalRestrictedSandbox, validate_sandbox_argv
@@ -292,6 +293,81 @@ async def check_sandbox_isolation_and_secret_stripping() -> str:
     return "direct execve guard + host secret env stripping verified"
 
 
+async def _probe_eval_publication_gate() -> None:
+    secret = "CANARY_HTTP_SENSITIVE_PROBE"
+    sample_task = {
+        "task_id": "probe", "query": secret, "gold_answer": secret,
+        "g1": {"final_answer": secret}, "g2": {"final_answer": secret},
+    }
+    synthetic_task = {
+        "task_id": "probe", "query": "Public synthetic question", "gold_answer": "42",
+        "g1": {"final_answer": "42"}, "g2": {"final_answer": "42"},
+    }
+    cases = {
+        "canary": (True, True),
+        "unredacted": (False, False),
+        "string-redacted": ("true", False),
+        "synthetic": (True, False),
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "public"
+        for run_id, (redacted, canary) in cases.items():
+            task = synthetic_task if run_id == "synthetic" else sample_task
+            run_dir = contained_path(root, run_id)
+            trajectories = contained_path(run_dir, "trajectories")
+            trajectories.mkdir(parents=True)
+            summary = {
+                "run_id": run_id,
+                "redacted": redacted,
+                "canary_protected": canary,
+                "dataset": "Publication gate probe",
+                "created_at": "2026-01-01T00:00:00Z",
+                "model_id": "probe",
+                "num_tasks": 1,
+                "num_docs": 1,
+                "env_stamp": {},
+                "pricing": {},
+                "arms": {},
+                "paired_bootstrap_accuracy": {},
+                "metric_comparisons": [],
+                "failure_attribution": {},
+                "outcome_counts": {},
+                "tasks": [task],
+            }
+            contained_path(run_dir, "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+            contained_path(trajectories, "probe.json").write_text(
+                json.dumps({"run_id": run_id, "task_id": "probe", "task_summary": task}),
+                encoding="utf-8",
+            )
+
+        settings = Settings(env="test", enable_eval_api=True, eval_runs_dirs=[root])
+        app = create_app(settings=settings, enable_process_pool=False)
+        app.state.settings = settings
+        app.dependency_overrides[get_current_user] = lambda: object()
+
+        base = "/api/eval/runs"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            listing = await client.get(base)
+            assert listing.status_code == 200 and secret.encode() not in listing.content
+            assert {row["run_id"]: row["has_trajectories"] for row in listing.json()} == {
+                "canary": False, "synthetic": True,
+            }
+            for run_id, status in (("canary", 200), ("unredacted", 404), ("string-redacted", 404)):
+                detail = await client.get(f"{base}/{run_id}")
+                assert detail.status_code == status and secret.encode() not in detail.content
+                if status == 200:
+                    assert detail.json()["tasks"] == []
+                    assert detail.json()["has_trajectories"] is False
+                result = await client.get(f"{base}/{run_id}/tasks/probe")
+                assert result.status_code == 404 and secret.encode() not in result.content
+            detail = await client.get(f"{base}/synthetic")
+            assert detail.status_code == 200 and detail.json()["has_trajectories"] is True
+            result = await client.get(f"{base}/synthetic/tasks/probe")
+            assert result.status_code == 200 and result.json()["task_summary"]["gold_answer"] == "42"
+
+
 async def check_deterministic_eval_and_canary_compliance() -> str:
     class _StubModel:
         model_id = "deepseek-v4.1-flash"
@@ -350,7 +426,8 @@ async def check_deterministic_eval_and_canary_compliance() -> str:
                         assert "query" not in t and "gold_answer" not in t, (
                             f"Plaintext BrowseComp task leaked in {fp}"
                         )
-    return "DETERMINISTIC EnvStamp/no-auto-compact & BrowseComp Canary zero-leak audit OK"
+    await _probe_eval_publication_gate()
+    return "DETERMINISTIC EnvStamp/no-auto-compact, BrowseComp Canary audit & ASGI publication probe OK"
 
 
 async def main() -> int:

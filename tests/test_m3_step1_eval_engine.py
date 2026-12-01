@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -9,7 +10,10 @@ from typing import Any
 
 import pytest
 
+from backend.reverie_runtime.llm import AnthropicCompatibleAdapter, OpenAICompatibleAdapter
 from backend.reverie_runtime.llm.types import LLMDelta, LLMResult, LLMToolCall, LLMUsage
+from backend.reverie_runtime.tools import ToolRegistry
+from eval import runner, scoring
 from eval.build_subset import (
     DEFAULT_CANARY,
     build_synthetic_academic_fixture,
@@ -153,6 +157,8 @@ async def test_deterministic_ablation_runner_resume_and_redaction(tmp_path: Path
     assert manifest["num_tasks"] == 4
     assert manifest["num_docs"] == 12
     assert len(manifest["corpus_sha256"]) == 64
+    workspace = ds_dir / "workspace"
+    (workspace / ".parsed" / "large.txt").write_text("Helios-KV " + "x" * 9000, encoding="utf-8")
 
     run_dir = tmp_path / "run_001"
     redacted_out = tmp_path / "redacted_summary.json"
@@ -175,7 +181,19 @@ async def test_deterministic_ablation_runner_resume_and_redaction(tmp_path: Path
     assert summary["arms"]["g1"]["accuracy"] == 0.75
     assert summary["outcome_counts"]["g2_win"] == 1
     assert summary["arms"]["g2"]["total_cost_cny"] > 0
-    assert (run_dir / "trajectories" / "syn_01.json").exists()
+    trajectory = run_dir / "trajectories" / "syn_01.json"
+    checkpoint = json.loads(trajectory.read_bytes())
+    saved_manifest = (run_dir / "run_manifest.json").read_bytes()
+    experiment = json.loads(saved_manifest)
+    assert experiment["experiment"]["version"] == 1
+    assert experiment["experiment_fingerprint"] == checkpoint["experiment_fingerprint"]
+    first_task = (ds_dir / "tasks.jsonl").read_bytes().splitlines()[0]
+    assert checkpoint["task_sha256"] == hashlib.sha256(first_task).hexdigest()
+    assert any(
+        len(event["data"]["content"].encode("utf-8")) > 8192
+        for event in checkpoint["g1_events"] if event["type"] == "tool/result"
+    )
+    assert not (workspace / ".artifacts").exists()
 
     # Resume must skip all already-completed tasks with 0 new model calls!
     calls_before_resume = model.call_count
@@ -185,13 +203,122 @@ async def test_deterministic_ablation_runner_resume_and_redaction(tmp_path: Path
         run_id="syn-mock-001",
         model=model,
         judge_model=model,
+        max_steps=4,
         resume=True,
         n_bootstrap=1000,
     )
     assert model.call_count == calls_before_resume
+    assert (run_dir / "run_manifest.json").read_bytes() == saved_manifest
+
+    # An interrupted run with a valid missing checkpoint reruns just that task.
+    trajectory.unlink()
+    await run_eval_ablation(
+        dataset_dir=ds_dir, run_dir=run_dir, run_id="syn-mock-001",
+        model=model, judge_model=model, max_steps=4, n_bootstrap=1000,
+    )
+    assert model.call_count == calls_before_resume + 4
+    assert json.loads(trajectory.read_bytes())["experiment_fingerprint"] == checkpoint["experiment_fingerprint"]
 
     # Redacted summary must strip plaintext queries and gold answers for Canary compliance.
     redacted = json.loads(redacted_out.read_text(encoding="utf-8"))
     assert redacted["redacted"] is True
     assert all("query" not in t and "gold_answer" not in t for t in redacted["tasks"])
     assert "91.4% and 195ms" not in redacted_out.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ("steps", "manifest experiment_fingerprint mismatch"),
+    ("model", "manifest experiment_fingerprint mismatch"),
+    ("endpoint", "manifest experiment_fingerprint mismatch"),
+    ("system-prompt", "manifest experiment_fingerprint mismatch"),
+    ("judge-prompt", "manifest experiment_fingerprint mismatch"),
+    ("tools", "manifest experiment_fingerprint mismatch"),
+    ("corpus", "manifest experiment_fingerprint mismatch"),
+    ("tasks", "manifest experiment_fingerprint mismatch"),
+    ("no-manifest", "without a run_manifest.json fingerprint"),
+    ("no-fingerprint", "checkpoint experiment_fingerprint mismatch"),
+    ("foreign-fingerprint", "checkpoint experiment_fingerprint mismatch"),
+    ("task-digest", "checkpoint task digest or identity mismatch"),
+    ("foreign-task", "checkpoint task digest or identity mismatch"),
+])
+async def test_eval_resume_rejects_mismatches_before_model_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, error: str
+) -> None:
+    dataset = tmp_path / "dataset"
+    run_dir = tmp_path / "run"
+    build_synthetic_academic_fixture(dataset)
+    model = _AblationMockModel()
+    model.base_url = "https://first.example/v1"
+    kwargs = dict(dataset_dir=dataset, run_dir=run_dir, run_id="resume-check", model=model,
+                  judge_model=model, limit=2, max_steps=4, n_bootstrap=20)
+    await run_eval_ablation(**kwargs)
+    calls_before = model.call_count
+    # Leave earlier work pending to verify global preflight precedes all model calls.
+    trajectories = run_dir / "trajectories"
+    (trajectories / "syn_01.json").unlink()
+    checkpoint_path = trajectories / "syn_02.json"
+    manifest_path = run_dir / "run_manifest.json"
+    if change == "steps":
+        kwargs["max_steps"] = 5
+    elif change == "model":
+        model.model_id = "other-model"
+    elif change == "endpoint":
+        model.base_url = "https://second.example/v1"
+    elif change == "system-prompt":
+        monkeypatch.setattr(runner, "_STATIC_EVAL_SYSTEM_PROMPT", "Changed system prompt")
+    elif change == "judge-prompt":
+        monkeypatch.setattr(scoring, "JUDGE_USER_PROMPT", "Changed judge prompt")
+    elif change == "tools":
+        original = runner.build_arm_registry
+
+        def reversed_registry(arm: str) -> ToolRegistry:
+            source = original(arm)
+            registry = ToolRegistry()
+            for schema in reversed(source.schemas()):
+                name = schema["function"]["name"]
+                registry.register(source.get_spec(name), source._handlers[name])
+            return registry
+
+        monkeypatch.setattr(runner, "build_arm_registry", reversed_registry)
+    elif change == "corpus":
+        path = next((dataset / "workspace" / ".parsed").glob("*.md"))
+        path.write_bytes(path.read_bytes() + b"\nChanged corpus bytes.\n")
+    elif change == "tasks":
+        path = dataset / "tasks.jsonl"
+        path.write_bytes(b" " + path.read_bytes())
+    elif change == "no-manifest":
+        manifest_path.unlink()
+    else:
+        checkpoint = json.loads(checkpoint_path.read_bytes())
+        if change == "no-fingerprint":
+            del checkpoint["experiment_fingerprint"]
+        elif change == "foreign-fingerprint":
+            checkpoint["experiment_fingerprint"] = "f" * 64
+        elif change == "task-digest":
+            checkpoint["task_sha256"] = "f" * 64
+        else:
+            checkpoint_path = trajectories / "foreign.json"
+        checkpoint_path.write_text(json.dumps(checkpoint), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=error):
+        await run_eval_ablation(**kwargs)
+    assert model.call_count == calls_before
+    assert not (trajectories / "syn_01.json").exists()
+
+
+def test_eval_model_identity_normalizes_credentials_and_distinguishes_protocols() -> None:
+    first = OpenAICompatibleAdapter(
+        base_url="https://username:password@EXAMPLE.test:443/v1?key=query-secret#fragment",
+        api_key="first-api-key", model_id="test-model",
+    )
+    second = OpenAICompatibleAdapter(
+        base_url="https://example.test/v1/chat/completions", api_key="second-api-key", model_id="test-model",
+    )
+    anthropic = AnthropicCompatibleAdapter(
+        base_url="https://example.test/v1", api_key="first-api-key", model_id="test-model",
+    )
+    identity = runner._model_identity(first)
+    assert identity == runner._model_identity(second)
+    assert identity["protocol"] != runner._model_identity(anthropic)["protocol"]
+    for secret in ("username", "password", "query-secret", "fragment", "first-api-key"):
+        assert secret not in json.dumps(identity)

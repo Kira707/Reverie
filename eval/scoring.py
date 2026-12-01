@@ -26,10 +26,16 @@ _ARTICLES_RE = re.compile(r"\b(a|an|the)\b", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _DOC_FILE_RE = re.compile(r"doc_([A-Za-z0-9_.-]+)\.md")
 
-_JUDGE_SYSTEM_PROMPT = """You are a strict, deterministic benchmark evaluator.
+JUDGE_SYSTEM_PROMPT = """You are a strict, deterministic benchmark evaluator.
 Compare the model's FINAL ANSWER against the GOLD ANSWER for the given question.
 Mark `correct` as true ONLY if the model's final answer explicitly states the exact entity, number, date, or fact required by the gold answer (minor formatting/unit differences are acceptable; hedging, guessing multiple conflicting candidates, or missing required parts is incorrect).
 Respond ONLY with valid JSON: {"correct": true|false, "reason": "<concise 1-sentence justification>"}."""
+JUDGE_USER_PROMPT = (
+    "Question: {query}\n"
+    "Gold Answer: {gold_answer}\n"
+    "Model Final Answer: {prediction}\n"
+    "Return JSON only."
+)
 
 
 def normalize_answer(text: str) -> str:
@@ -67,14 +73,11 @@ async def judge_answer(
         return False, "Empty prediction"
 
     messages = [
-        {"role": "system", "content": _JUDGE_SYSTEM_PROMPT},
+        {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
         {
             "role": "user",
-            "content": (
-                f"Question: {query}\n"
-                f"Gold Answer: {gold_answer}\n"
-                f"Model Final Answer: {prediction}\n"
-                "Return JSON only."
+            "content": JUDGE_USER_PROMPT.format(
+                query=query, gold_answer=gold_answer, prediction=prediction
             ),
         },
     ]

@@ -78,9 +78,9 @@ class Settings(BaseSettings):
     tavily_api_key: str = ""
     searxng_url: str = ""
 
-    # Offline eval runs directories (var/eval/runs holds local/private BrowseComp runs; eval/fixtures/runs holds Git-safe demos).
+    # Directories explicitly designated for redacted evaluation publications.
     eval_runs_dirs: list[Path] = Field(
-        default_factory=lambda: [Path("var/eval/runs"), Path("eval/fixtures/runs")]
+        default_factory=lambda: [Path("eval/fixtures/runs")]
     )
 
     @property

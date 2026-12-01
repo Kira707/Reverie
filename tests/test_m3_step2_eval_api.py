@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import httpx
+import pytest
 
 from backend.core.config import Settings
 from backend.core.database import DatabaseManager
@@ -13,9 +15,16 @@ from backend.core.redis import InMemoryCoordinator
 from backend.core.security import hash_invite_code
 from backend.main import create_app
 from backend.models import Base, InviteCode
+from backend.routers.deps import get_current_user
 
 
-async def test_eval_dashboard_api_endpoints_and_security(tmp_path: Path) -> None:
+def test_eval_publication_root_defaults_to_public_fixtures() -> None:
+    assert Settings(env="test").eval_runs_dirs == [Path("eval/fixtures/runs")]
+
+
+async def test_eval_dashboard_api_endpoints_and_security(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     runs_root = tmp_path / "eval_runs"
     run_dir = runs_root / "demo-run-01"
     traj_dir = run_dir / "trajectories"
@@ -26,7 +35,7 @@ async def test_eval_dashboard_api_endpoints_and_security(tmp_path: Path) -> None
         "created_at": "2026-11-28T06:00:00+00:00",
         "dataset": "Reverie Synthetic Fixture",
         "canary_protected": False,
-        "redacted": False,
+        "redacted": True,
         "num_tasks": 1,
         "num_docs": 12,
         "model_id": "deepseek-v4.1-flash",
@@ -110,6 +119,41 @@ async def test_eval_dashboard_api_endpoints_and_security(tmp_path: Path) -> None
         encoding="utf-8",
     )
 
+    secret = "PRIVATE_EVAL_PROBE"
+    for name, flags in {
+        "canary": {"redacted": True, "canary_protected": True},
+        "unredacted": {"redacted": False},
+        "string-redacted": {"redacted": "true"},
+        "numeric-redacted": {"redacted": 1},
+        "missing-redacted": {},
+        "string-canary": {"redacted": True, "canary_protected": "false"},
+        "missing-canary": {"redacted": True},
+    }.items():
+        blocked_run = runs_root / name
+        blocked_trajectories = blocked_run / "trajectories"
+        blocked_trajectories.mkdir(parents=True)
+        blocked_summary = {
+            key: value for key, value in summary_payload.items()
+            if key not in {"redacted", "canary_protected"}
+        }
+        if name != "missing-canary":
+            blocked_summary["canary_protected"] = False
+        blocked_summary.update(flags)
+        blocked_summary["tasks"] = [{
+            **summary_payload["tasks"][0], "query": secret, "gold_answer": secret,
+            "g2": {"final_answer": secret},
+        }]
+        (blocked_run / "summary.json").write_text(json.dumps(blocked_summary), encoding="utf-8")
+        (blocked_trajectories / "syn_01.json").write_text(secret, encoding="utf-8")
+
+    real_read_text = Path.read_text
+
+    def guard_trajectory_read(path: Path, *args, **kwargs):
+        assert "trajectories" not in path.parts or path.parent.parent == run_dir
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", guard_trajectory_read)
+
     db = DatabaseManager.from_url("sqlite+aiosqlite:///:memory:")
     async with db.engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -168,10 +212,12 @@ async def test_eval_dashboard_api_endpoints_and_security(tmp_path: Path) -> None
             r_list = await client.get("/api/eval/runs")
             assert r_list.status_code == 200
             runs = r_list.json()
-            assert len(runs) == 1
-            assert runs[0]["run_id"] == "demo-run-01"
-            assert runs[0]["has_trajectories"] is True
-            assert runs[0]["accuracy_delta"] == 1.0
+            runs = {run["run_id"]: run for run in runs}
+            assert set(runs) == {"demo-run-01", "canary"}
+            assert runs["demo-run-01"]["has_trajectories"] is True
+            assert runs["demo-run-01"]["accuracy_delta"] == 1.0
+            assert runs["canary"]["has_trajectories"] is False
+            assert secret.encode() not in r_list.content
 
             # 2. Get run detail (without bulky event streams)
             r_detail = await client.get("/api/eval/runs/demo-run-01")
@@ -188,8 +234,85 @@ async def test_eval_dashboard_api_endpoints_and_security(tmp_path: Path) -> None
             assert len(traj["g1_events"]) == 1
             assert len(traj["g2_events"]) == 2
 
-            # 4. Path traversal in run_id / task_id must be rejected cleanly with 400.
-            assert (await client.get("/api/eval/runs/demo-run-01/tasks/..evil")).status_code == 400
+            canary_detail = await client.get("/api/eval/runs/canary")
+            assert canary_detail.status_code == 200
+            assert canary_detail.json()["tasks"] == []
+            assert canary_detail.json()["has_trajectories"] is False
+            assert secret.encode() not in canary_detail.content
+            for name in ("canary", "unredacted", "string-redacted", "numeric-redacted",
+                         "missing-redacted", "string-canary", "missing-canary"):
+                if name != "canary":
+                    response = await client.get(f"/api/eval/runs/{name}")
+                    assert response.status_code == 404
+                    assert secret.encode() not in response.content
+                response = await client.get(f"/api/eval/runs/{name}/tasks/syn_01")
+                assert response.status_code == 404
+                assert secret.encode() not in response.content
+
+            assert (await client.get("/api/eval/runs/demo-run-01/tasks/..evil")).status_code == 404
             assert (await client.get("/api/eval/runs/nonexistent")).status_code == 404
 
     await db.dispose()
+
+
+async def test_eval_publication_rejects_out_of_bounds_symlinks(tmp_path: Path) -> None:
+    root = tmp_path / "public"
+    root.mkdir()
+    outside = tmp_path / "private"
+    outside.mkdir()
+    summary = {
+        "redacted": True, "canary_protected": False, "created_at": "", "dataset": "",
+        "model_id": "", "num_tasks": 0, "num_docs": 0, "env_stamp": {}, "pricing": {},
+        "arms": {}, "paired_bootstrap_accuracy": {}, "metric_comparisons": [],
+        "failure_attribution": {}, "outcome_counts": {}, "tasks": [],
+    }
+    secret = "OUTSIDE_PUBLICATION_PROBE"
+    (outside / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    (outside / "probe.json").write_text(secret, encoding="utf-8")
+    for name in ("summary-link", "trajectory-dir-link", "trajectory-link"):
+        (root / name).mkdir()
+    for name in ("trajectory-dir-link", "trajectory-link"):
+        (root / name / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    (root / "trajectory-link" / "trajectories").mkdir()
+    def link_directory(path: Path) -> None:
+        try:
+            path.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            if os.name != "nt":
+                raise
+            import _winapi
+
+            _winapi.CreateJunction(str(outside), str(path))
+
+    link_directory(root / "run-link")
+    link_directory(root / "trajectory-dir-link" / "trajectories")
+    for path, target in (
+        (root / "summary-link" / "summary.json", outside / "summary.json"),
+        (root / "trajectory-link" / "trajectories" / "probe.json", outside / "probe.json"),
+    ):
+        try:
+            path.symlink_to(target)
+        except OSError:
+            if os.name != "nt":
+                raise
+            # Exercise the same containment check at this path without symlink privileges.
+            link_directory(path)
+
+    settings = Settings(env="test", enable_eval_api=True, eval_runs_dirs=[root])
+    app = create_app(settings=settings, enable_process_pool=False)
+    app.state.settings = settings
+    app.dependency_overrides[get_current_user] = lambda: object()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://testserver") as client:
+        base = "/api/eval/runs"
+        listing = await client.get(base)
+        assert listing.status_code == 200
+        assert {item["run_id"]: item["has_trajectories"] for item in listing.json()} == {
+            "trajectory-dir-link": False, "trajectory-link": False,
+        }
+        for name in ("run-link", "summary-link"):
+            assert (await client.get(f"{base}/{name}")).status_code == 404
+        for name in ("run-link", "summary-link", "trajectory-dir-link", "trajectory-link"):
+            response = await client.get(f"{base}/{name}/tasks/probe")
+            assert response.status_code == 404
+            assert secret.encode() not in response.content

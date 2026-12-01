@@ -12,12 +12,16 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import time
 from collections import Counter, defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import numpy as np
 
@@ -29,9 +33,10 @@ from backend.reverie_runtime.events import (
     TURN_END,
     SessionEvent,
 )
-from backend.reverie_runtime.llm import OpenAICompatibleAdapter
-from backend.reverie_runtime.loop import HookBus, make_l3_artifact_offload_hook, run_turn
+from backend.reverie_runtime.llm import AnthropicCompatibleAdapter, OpenAICompatibleAdapter
+from backend.reverie_runtime.loop import HookBus, run_turn
 from backend.reverie_runtime.protocols import ModelAdapter, RetrievedChunk
+from backend.reverie_runtime.sandbox.workspace import contained_path
 from backend.reverie_runtime.session import MemoryEventStore
 from backend.reverie_runtime.tools import ToolRegistry
 from backend.reverie_runtime.tools.builtin.fs import HANDLERS as FS_HANDLERS
@@ -41,6 +46,7 @@ from backend.services.rag_service import (
     _make_snippet,
     chunk_parsed_markdown,
 )
+from eval import scoring
 from eval.pricing import compute_eval_cost
 from eval.scoring import (
     classify_failure,
@@ -63,6 +69,11 @@ Rules:
 
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]")
+_TASK_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+_EXPERIMENT_FINGERPRINT_VERSION = 1
+_EXECUTION_MODE = "standard"
+_RUNTIME_MODE = RuntimeMode.DETERMINISTIC
+_MODEL_OVERRIDES = {"temperature": 0.0}
 
 
 def _fast_tokenize(text: str) -> list[str]:
@@ -240,6 +251,7 @@ def build_arm_registry(arm: str) -> ToolRegistry:
 async def _run_single_arm(
     *,
     arm: str,
+    registry: ToolRegistry,
     task: dict[str, Any],
     workspace_root: Path,
     model: ModelAdapter,
@@ -249,9 +261,6 @@ async def _run_single_arm(
     max_steps: int,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     store = MemoryEventStore()
-    registry = build_arm_registry(arm)
-    hooks = HookBus()
-    hooks.on_post_tool(make_l3_artifact_offload_hook())
 
     ctx = RuntimeContext(
         session_id=f"{task['task_id']}_{arm}",
@@ -261,12 +270,13 @@ async def _run_single_arm(
         model=model,
         tools=registry,
         system_prompt=_STATIC_EVAL_SYSTEM_PROMPT,
-        execution_mode="standard",
-        runtime_mode=RuntimeMode.DETERMINISTIC,
+        execution_mode=_EXECUTION_MODE,
+        runtime_mode=_RUNTIME_MODE,
         max_steps=max_steps,
-        model_overrides={"temperature": 0.0},
+        model_overrides=dict(_MODEL_OVERRIDES),
         retriever=retriever if arm == "g2" else None,
-        hooks=hooks,
+        # Keep tool outputs in memory so L3 cannot write into the evaluation corpus.
+        hooks=HookBus(),
         corpus_fingerprint=corpus_sha256,
         metadata={"auto_compact": False},
     )
@@ -425,6 +435,147 @@ def redact_summary_for_git(summary: dict[str, Any]) -> dict[str, Any]:
     return redacted
 
 
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _json_sha256(value: Any) -> str:
+    canonical = json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    return _sha256(canonical.encode("utf-8"))
+
+
+def _corpus_sha256(workspace_root: Path) -> str:
+    files: dict[str, str] = {}
+    directories = [workspace_root]
+    while directories:
+        for entry in directories.pop().iterdir():
+            relative_path = entry.relative_to(workspace_root).as_posix()
+            path = contained_path(workspace_root, relative_path)
+            if path.is_dir():
+                if path != entry:
+                    raise ValueError(f"Evaluation corpus contains a directory link: {relative_path}")
+                directories.append(path)
+            elif path.is_file():
+                with path.open("rb") as source:
+                    files[relative_path] = hashlib.file_digest(source, "sha256").hexdigest()
+            else:
+                raise ValueError(f"Unsupported evaluation corpus entry: {relative_path}")
+    return _json_sha256(files)
+
+
+def _model_identity(model: ModelAdapter) -> dict[str, Any]:
+    # The CLI's credential rotation uses one protocol and the same parameters for every key.
+    adapter = getattr(model, "_eval_identity_adapter", model)
+    cls = type(adapter)
+    protocol = f"{cls.__module__}.{cls.__qualname__}"
+    if isinstance(adapter, OpenAICompatibleAdapter):
+        protocol = "openai"
+    elif isinstance(adapter, AnthropicCompatibleAdapter):
+        protocol = "anthropic"
+    base_url = getattr(adapter, "base_url", None)
+    endpoint_sha256 = None
+    if base_url:
+        url = urlsplit(base_url)
+        port = url.port
+        if (url.scheme, port) in {("http", 80), ("https", 443)}:
+            port = None
+        path = url.path.rstrip("/")
+        if protocol == "openai" and not path.endswith("/chat/completions"):
+            path += "/chat/completions"
+        if protocol == "anthropic" and not path.endswith("/messages"):
+            path += "/messages" if path.endswith("/v1") else "/v1/messages"
+        # Userinfo, query credentials, and fragments never enter the endpoint identifier.
+        endpoint_sha256 = _json_sha256([url.scheme, url.hostname, port, path])
+    return {
+        "model_id": model.model_id,
+        "protocol": protocol,
+        "endpoint_sha256": endpoint_sha256,
+        "context_window": model.context_window,
+        "default_overrides_sha256": _json_sha256(getattr(adapter, "_default_overrides", {})),
+    }
+
+
+def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.",
+            suffix=".tmp", delete=False,
+        ) as temporary:
+            tmp_path = Path(temporary.name)
+            json.dump(value, temporary, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def _manifest_lock(run_dir: Path) -> Iterator[None]:
+    # Hold the OS lock across validation and publication. Process exit releases it.
+    with contained_path(run_dir, ".run_manifest.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError("Evaluation run manifest is being checked by another process") from exc
+        yield
+
+
+def _read_run_json(path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        raise ValueError(f"Invalid evaluation run data: {path.name}") from None
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid evaluation run data: {path.name}")
+    return raw
+
+
+def _validate_checkpoints(
+    run_dir: Path, traj_dir: Path, run_manifest: dict[str, Any], task_digests: dict[str, str]
+) -> dict[str, dict[str, Any]]:
+    checkpoints = {}
+    with _manifest_lock(run_dir):
+        manifest_path = contained_path(run_dir, "run_manifest.json")
+        existing_paths = sorted(traj_dir.glob("*.json"))
+        if manifest_path.exists():
+            if _read_run_json(manifest_path) != run_manifest:
+                raise ValueError("Evaluation run manifest experiment_fingerprint mismatch")
+        elif existing_paths:
+            raise ValueError("Evaluation checkpoints exist without a run_manifest.json fingerprint")
+
+        for path in existing_paths:
+            task_id = path.stem
+            saved = _read_run_json(contained_path(traj_dir, path.name))
+            if saved.get("experiment_fingerprint") != run_manifest["experiment_fingerprint"]:
+                raise ValueError(f"Evaluation checkpoint experiment_fingerprint mismatch: {path.name}")
+            if (
+                task_id not in task_digests
+                or saved.get("task_sha256") != task_digests[task_id]
+                or saved.get("run_id") != run_manifest["run_id"]
+                or saved.get("task_id") != task_id
+                or not isinstance(saved.get("task_summary"), dict)
+                or saved["task_summary"].get("task_id") != task_id
+            ):
+                raise ValueError(f"Evaluation checkpoint task digest or identity mismatch: {path.name}")
+            checkpoints[task_id] = {
+                "task_summary": saved["task_summary"],
+                "env_stamps": saved.get("env_stamps"),
+            }
+        if not manifest_path.exists():
+            _write_json_atomic(manifest_path, run_manifest)
+    return checkpoints
+
+
 async def run_eval_ablation(
     *,
     dataset_dir: Path,
@@ -439,19 +590,68 @@ async def run_eval_ablation(
     n_bootstrap: int = 10_000,
     redacted_summary_out: Path | None = None,
 ) -> dict[str, Any]:
-    manifest = json.loads((dataset_dir / "manifest.json").read_text(encoding="utf-8"))
-    workspace_root = dataset_dir / "workspace"
-    tasks = [
-        json.loads(line)
-        for line in (dataset_dir / "tasks.jsonl").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    manifest_bytes = contained_path(dataset_dir, "manifest.json").read_bytes()
+    manifest = json.loads(manifest_bytes)
+    workspace_root = contained_path(dataset_dir, "workspace")
+    task_bytes = contained_path(dataset_dir, "tasks.jsonl").read_bytes()
+    records = [(json.loads(line), _sha256(line)) for line in task_bytes.splitlines() if line.strip()]
     if limit is not None:
-        tasks = tasks[:limit]
+        records = records[:limit]
 
+    normalized_ids: set[str] = set()
+    task_digests: dict[str, str] = {}
+    for task, digest in records:
+        task_id = str(task["task_id"])
+        if not _TASK_ID_RE.fullmatch(task_id) or ".." in task_id or task_id == ".":
+            raise ValueError("Invalid evaluation task ID")
+        normalized_id = os.path.normcase(task_id)
+        if normalized_id in normalized_ids:
+            raise ValueError(f"Duplicate evaluation task ID: {task_id}")
+        normalized_ids.add(normalized_id)
+        task_digests[task_id] = digest
+    tasks = [task for task, _ in records]
+
+    run_dir = run_dir.resolve()
+    if run_dir.is_relative_to(workspace_root) or (
+        redacted_summary_out is not None
+        and redacted_summary_out.resolve().is_relative_to(workspace_root)
+    ):
+        raise ValueError("Evaluation outputs must be outside the corpus workspace")
+    registries = {arm: build_arm_registry(arm) for arm in ("g1", "g2")}
+    corpus_sha256 = _corpus_sha256(workspace_root)
+    experiment = {
+        "version": _EXPERIMENT_FINGERPRINT_VERSION,
+        "model": _model_identity(model),
+        "judge_model": _model_identity(judge_model) if judge_model is not None else None,
+        "model_overrides": _MODEL_OVERRIDES,
+        "max_steps": max_steps,
+        "execution_mode": _EXECUTION_MODE,
+        "runtime_mode": _RUNTIME_MODE.value,
+        "arms": {
+            arm: {
+                "tools_sha256": registry.tools_hash(),
+                "tool_order": [schema["function"]["name"] for schema in registry.schemas()],
+            }
+            for arm, registry in registries.items()
+        },
+        "system_prompt_sha256": _sha256(_STATIC_EVAL_SYSTEM_PROMPT.encode("utf-8")),
+        "judge_prompt_sha256": (
+            _json_sha256([scoring.JUDGE_SYSTEM_PROMPT, scoring.JUDGE_USER_PROMPT])
+            if judge_model is not None else None
+        ),
+        "dataset_manifest_sha256": _sha256(manifest_bytes),
+        "tasks_sha256": _sha256(task_bytes),
+        "selected_task_count": len(tasks),
+        "corpus_sha256": corpus_sha256,
+    }
+    fingerprint = _json_sha256(experiment)
+    run_manifest = {"run_id": run_id, "experiment_fingerprint": fingerprint, "experiment": experiment}
     run_dir.mkdir(parents=True, exist_ok=True)
-    traj_dir = run_dir / "trajectories"
+    traj_dir = contained_path(run_dir, "trajectories")
+    if traj_dir.is_relative_to(workspace_root):
+        raise ValueError("Evaluation outputs must be outside the corpus workspace")
     traj_dir.mkdir(parents=True, exist_ok=True)
+    checkpoints = _validate_checkpoints(run_dir, traj_dir, run_manifest, task_digests)
 
     retriever = await InMemoryHybridRetriever.from_workspace(workspace_root)
     sem = asyncio.Semaphore(max(1, concurrency))
@@ -460,9 +660,9 @@ async def run_eval_ablation(
 
     async def _process_one(task: dict[str, Any]) -> None:
         tid = str(task["task_id"])
-        traj_path = traj_dir / f"{tid}.json"
-        if resume and traj_path.exists():
-            cached = json.loads(traj_path.read_text(encoding="utf-8"))
+        traj_path = contained_path(traj_dir, f"{tid}.json")
+        if resume and tid in checkpoints:
+            cached = checkpoints[tid]
             completed_tasks[tid] = cached["task_summary"]
             if cached.get("env_stamps"):
                 stamps_holder.update(cached["env_stamps"])
@@ -475,12 +675,13 @@ async def run_eval_ablation(
                     try:
                         return await _run_single_arm(
                             arm=arm_name,
+                            registry=registries[arm_name],
                             task=task,
                             workspace_root=workspace_root,
                             model=model,
                             judge_model=judge_model,
                             retriever=ret,
-                            corpus_sha256=manifest["corpus_sha256"],
+                            corpus_sha256=corpus_sha256,
                             max_steps=max_steps,
                         )
                     except Exception as exc:
@@ -504,19 +705,18 @@ async def run_eval_ablation(
         stamps = {"g1": g1_stamp, "g2": g2_stamp}
         stamps_holder.update(stamps)
         completed_tasks[tid] = task_summary
-        traj_path.write_text(
-            json.dumps(
-                {
-                    "run_id": run_id,
-                    "task_id": tid,
-                    "task_summary": task_summary,
-                    "env_stamps": stamps,
-                    "g1_events": g1_evs,
-                    "g2_events": g2_evs,
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
+        _write_json_atomic(
+            traj_path,
+            {
+                "experiment_fingerprint": fingerprint,
+                "task_sha256": task_digests[tid],
+                "run_id": run_id,
+                "task_id": tid,
+                "task_summary": task_summary,
+                "env_stamps": stamps,
+                "g1_events": g1_evs,
+                "g2_events": g2_evs,
+            },
         )
         print(
             f"[eval] {len(completed_tasks)}/{len(tasks)} {tid} | "
@@ -566,7 +766,7 @@ async def run_eval_ablation(
         "num_tasks": len(ordered_tasks),
         "num_docs": manifest["num_docs"],
         "model_id": model.model_id,
-        "runtime_mode": RuntimeMode.DETERMINISTIC.value,
+        "runtime_mode": _RUNTIME_MODE.value,
         "env_stamp": primary_stamp,
         "arm_env_stamps": stamps_holder,
         "pricing": pricing_rate.to_dict(),
@@ -589,19 +789,13 @@ async def run_eval_ablation(
         "tasks": ordered_tasks,
     }
 
-    (run_dir / "summary.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    _write_json_atomic(contained_path(run_dir, "summary.json"), summary)
     if redacted_summary_out is not None:
         redacted_summary_out.parent.mkdir(parents=True, exist_ok=True)
         redacted_payload = redact_summary_for_git(summary)
         if redacted_summary_out.name == "summary.json":
             redacted_payload["run_id"] = redacted_summary_out.parent.name
-        redacted_summary_out.write_text(
-            json.dumps(redacted_payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        _write_json_atomic(redacted_summary_out, redacted_payload)
     return summary
 
 
@@ -673,6 +867,7 @@ def main() -> int:
         class _RoundRobinAdapter:
             model_id = args.model
             context_window = adapters[0].context_window
+            _eval_identity_adapter = adapters[0]
 
             def __init__(self) -> None:
                 self._idx = 0
