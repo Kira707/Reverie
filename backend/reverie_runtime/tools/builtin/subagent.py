@@ -164,6 +164,14 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         turn_timeout_s=parent_rt.turn_timeout_s,
         hooks=child_hooks,
         metadata={
+            **{
+                key: parent_rt.metadata[key]
+                for key in (
+                    "bocha_api_key", "tavily_api_key", "searxng_url",
+                    "searxng_admin_url", "exa_api_key",
+                )
+                if key in parent_rt.metadata
+            },
             "subagent_depth": current_depth + 1,
             "subagent_budget": budget,
             "auto_compact": False,

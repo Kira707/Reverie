@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import ipaddress
 import secrets
 import time
@@ -39,6 +41,7 @@ from backend.models import InviteCode, Session, UsageLedger, User, UserApiKey, U
 from backend.reverie_runtime.llm.profiles import ModelProfile, match_model_profile
 from backend.reverie_runtime.tools.builtin.web import SSRFSafeAsyncHTTPTransport
 from backend.schemas.auth import (
+    WEB_SEARCH_KEY_FIELDS,
     ApiKeyCreate,
     ApiKeyOut,
     ApiKeyUpdate,
@@ -59,6 +62,7 @@ from backend.schemas.auth import (
 PLATFORM_PROVIDER_ID = "platform"
 _ANTHROPIC_VERSION = "2023-06-01"
 _BOOTSTRAP_QUOTA = Decimal("1.000000")
+_WEB_SEARCH_KEYS = "web_search_encrypted_keys"
 
 
 def _utcnow() -> datetime:
@@ -297,14 +301,63 @@ class QuotaService:
     def get_user_settings(self, user: User) -> UserPreferencesOut:
         return UserPreferencesOut.model_validate(user.preferences_json or {})
 
+    def resolve_web_search_keys(self, user_id: uuid.UUID, preferences: dict[str, Any]) -> dict[str, str]:
+        stored = preferences.get(_WEB_SEARCH_KEYS)
+        stored = stored if isinstance(stored, dict) else {}
+        resolved: dict[str, str] = {}
+        for field_name in WEB_SEARCH_KEY_FIELDS:
+            ciphertext = stored.get(field_name)
+            if isinstance(ciphertext, str) and ciphertext:
+                try:
+                    resolved[field_name] = decrypt_api_key(
+                        base64.b64decode(ciphertext, validate=True),
+                        self._settings.byok_master_key,
+                        aad=f"web-search:{user_id}:{field_name}".encode(),
+                    )
+                except (binascii.Error, AuthError, ValidationError):
+                    pass
+            if field_name not in resolved:
+                resolved[field_name] = getattr(self._settings, field_name)
+        return resolved
+
+    def web_search_metadata(self, user_id: uuid.UUID, preferences: dict[str, Any]) -> dict[str, str]:
+        user_url = preferences.get("searxng_url")
+        user_url = user_url.strip() if isinstance(user_url, str) else ""
+        return {
+            **self.resolve_web_search_keys(user_id, preferences),
+            "searxng_url": user_url or self._settings.searxng_url,
+            "searxng_admin_url": "" if user_url else self._settings.searxng_url,
+        }
+
     async def update_user_settings(
         self, db: AsyncSession, user: User, payload: UserSettingsUpdate
     ) -> UserPreferencesOut:
-        current = UserPreferencesOut.model_validate(user.preferences_json or {}).model_dump()
+        preferences = user.preferences_json or {}
+        current = UserPreferencesOut.model_validate(preferences).model_dump()
         updates = payload.model_dump(exclude_unset=True)
-        current.update({k: v for k, v in updates.items() if v is not None or k == "max_steps"})
+        stored = preferences.get(_WEB_SEARCH_KEYS)
+        keys = dict(stored) if isinstance(stored, dict) else {}
+        for field_name in WEB_SEARCH_KEY_FIELDS:
+            if field_name in updates:
+                secret = updates.pop(field_name)
+                value = secret.get_secret_value().strip() if secret is not None else ""
+                if len(value) > 512 or (value and not (value.isascii() and value.isprintable())):
+                    raise ValidationError("Invalid web search API key")
+                if value:
+                    ciphertext = encrypt_api_key(
+                        value, self._settings.byok_master_key,
+                        aad=f"web-search:{user.id}:{field_name}".encode(),
+                    )
+                    keys[field_name] = base64.b64encode(ciphertext).decode("ascii")
+                else:
+                    keys.pop(field_name, None)
+        current.update({
+            k: v for k, v in updates.items() if v is not None or k in {"max_steps", "searxng_url"}
+        })
         validated = UserPreferencesOut.model_validate(current)
         user.preferences_json = validated.model_dump()
+        if keys:
+            user.preferences_json[_WEB_SEARCH_KEYS] = keys
         await db.commit()
         await db.refresh(user)
         return validated

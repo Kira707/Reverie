@@ -24,6 +24,7 @@ from backend.reverie_runtime.llm import (
     LLMUsage,
     ParameterResolver,
 )
+from backend.routers import configs as account_routes
 from backend.services.quota_service import PLATFORM_PROVIDER_ID, ResolvedLLMCredentials
 
 
@@ -138,7 +139,9 @@ async def test_anthropic_adapter_streaming_thinking_and_cache() -> None:
     assert resolved_off == {}
 
 
-async def test_v2_product_refactor_full_gateway_flow(tmp_path: Path) -> None:
+async def test_v2_product_refactor_full_gateway_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     db = DatabaseManager.from_url("sqlite+aiosqlite:///:memory:")
     async with db.engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -250,11 +253,26 @@ async def test_v2_product_refactor_full_gateway_flow(tmp_path: Path) -> None:
             r_set = await client.patch(
                 "/api/account/settings",
                 headers=headers,
-                json={"theme": "dark", "language": "zh-CN", "default_thinking_effort": "low"},
+                json={
+                    "theme": "dark", "language": "zh-CN", "default_thinking_effort": "low",
+                    "bocha_api_key": "bocha-test-only",
+                },
             )
             assert r_set.status_code == 200
             assert r_set.json()["theme"] == "dark"
+            assert "bocha_api_key" not in r_set.json()
             assert (await client.get("/api/account/settings")).json()["default_thinking_effort"] == "low"
+
+            async def _probe(provider: str, metadata: dict[str, Any]) -> str:
+                assert provider == "bocha" and metadata["bocha_api_key"] == "bocha-test-only"
+                return "no_results"
+
+            monkeypatch.setattr(account_routes, "probe_web_search_provider", _probe)
+            r_probe = await client.post(
+                "/api/account/settings/web-search/test", headers=headers, json={"provider": "bocha"}
+            )
+            assert r_probe.status_code == 200
+            assert r_probe.json() == {"provider": "bocha", "reachable": True, "status": "no_results"}
 
             # --- 2. Two-Level Providers & Proxy Model Discovery ---
             r_provs = await client.get("/api/providers")

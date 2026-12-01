@@ -211,13 +211,17 @@ async def test_anti_ssrf_dns_rebinding_transport_and_web_tools(tmp_path: Path) -
             tmp_path,
             "c_ws",
             metadata={
-                "web_search_transport": httpx.MockTransport(
-                    lambda _r: httpx.Response(200, content=ddg_html.encode("utf-8"))
+                "web_search_transport": SSRFSafeAsyncHTTPTransport(
+                    resolver=fake_dns,
+                    inner_transport=httpx.MockTransport(
+                        lambda _r: httpx.Response(200, content=ddg_html.encode("utf-8"))
+                    ),
                 )
             },
         ),
     )
     assert not search_out.is_error
+    assert "[Provider: ddg_lite]" in search_out.content
     assert "Reverie Paper" in search_out.content and "https://example.org/r" in search_out.content
 
 

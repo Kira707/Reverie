@@ -6,11 +6,25 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    AliasChoices,
+    AnyHttpUrl,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    StringConstraints,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 
 ProviderProtocol = Literal["openai", "anthropic"]
 ThinkingEffort = Literal["off", "low", "medium", "high"]
 ThemePreference = Literal["system", "light", "dark"]
+WebSearchProvider = Literal["bocha", "tavily", "searxng", "exa", "bing_cn", "ddg_lite"]
+WEB_SEARCH_KEY_FIELDS = ("bocha_api_key", "tavily_api_key", "exa_api_key")
+_HTTP_URL = TypeAdapter(AnyHttpUrl)
 
 
 class UserPreferencesOut(BaseModel):
@@ -23,6 +37,7 @@ class UserPreferencesOut(BaseModel):
     auto_approve_exec: bool = False
     auto_compact: bool = True
     max_steps: int | None = Field(default=None, gt=0, strict=True)
+    searxng_url: str | None = None
 
 
 class UserSettingsUpdate(BaseModel):
@@ -35,6 +50,31 @@ class UserSettingsUpdate(BaseModel):
     auto_approve_exec: bool | None = None
     auto_compact: bool | None = None
     max_steps: int | None = Field(default=None, gt=0, strict=True)
+    searxng_url: str | None = Field(default=None, max_length=512)
+    # Search credentials are write-only. Null clears an account override.
+    bocha_api_key: SecretStr | None = Field(default=None, repr=False)
+    tavily_api_key: SecretStr | None = Field(default=None, repr=False)
+    exa_api_key: SecretStr | None = Field(default=None, repr=False)
+
+    @field_validator("searxng_url")
+    @classmethod
+    def _validate_searxng_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        url = _HTTP_URL.validate_python(value)
+        if any(part is not None for part in (url.username, url.password, url.query, url.fragment)):
+            raise ValueError("SearXNG URL must omit credentials, query and fragment")
+        return str(url)
+
+
+class WebSearchProbeRequest(BaseModel):
+    provider: WebSearchProvider
+
+
+class WebSearchProbeOut(BaseModel):
+    provider: WebSearchProvider
+    reachable: bool
+    status: str
 
 
 class ProfileUpdate(BaseModel):

@@ -79,8 +79,10 @@ class Settings(BaseSettings):
 
     # Dynamic skills directory override and optional web search provider credentials.
     skills_dir: Path | None = None
-    tavily_api_key: str = ""
+    bocha_api_key: str = Field(default="", repr=False)
+    tavily_api_key: str = Field(default="", repr=False)
     searxng_url: str = ""
+    exa_api_key: str = Field(default="", repr=False)
 
     # Directories explicitly designated for redacted evaluation publications.
     eval_runs_dirs: list[Path] = Field(

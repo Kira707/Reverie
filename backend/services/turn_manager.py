@@ -519,8 +519,7 @@ class TurnManager:
                 "resolved_skills": resolved_skills,
                 "skills_catalogue": l1_cat,
                 "auto_compact": bool(user_prefs.get("auto_compact", True)),
-                "tavily_api_key": self._settings.tavily_api_key,
-                "searxng_url": self._settings.searxng_url,
+                **self._quota.web_search_metadata(user_id, user_prefs),
                 "child_event_store": self.metered_store(user_id, creds),
                 "child_session_creator": self._make_child_session_creator(
                     user_id=user_id, project_id=project_id, parent_session_id=session_id

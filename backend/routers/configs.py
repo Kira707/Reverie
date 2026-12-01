@@ -14,6 +14,7 @@ from backend.core.config import Settings
 from backend.core.errors import NotFoundError
 from backend.models import RuntimeConfig, User
 from backend.reverie_runtime.context_engine import DEFAULT_SKILLS_DIR, scan_skills
+from backend.reverie_runtime.tools.builtin.web import probe_web_search_provider
 from backend.routers.deps import (
     get_current_user,
     get_db,
@@ -40,6 +41,8 @@ from backend.schemas.auth import (
     UserOut,
     UserPreferencesOut,
     UserSettingsUpdate,
+    WebSearchProbeOut,
+    WebSearchProbeRequest,
 )
 from backend.schemas.extensions import (
     ExtensionsOverviewOut,
@@ -102,6 +105,19 @@ async def update_settings(
     quota_service: QuotaService = Depends(get_quota_service),
 ) -> UserPreferencesOut:
     return await quota_service.update_user_settings(db, user, payload)
+
+
+@router.post("/api/account/settings/web-search/test", response_model=WebSearchProbeOut)
+async def test_search_provider(
+    payload: WebSearchProbeRequest,
+    user: User = Depends(get_current_user),
+    quota_service: QuotaService = Depends(get_quota_service),
+) -> WebSearchProbeOut:
+    metadata = quota_service.web_search_metadata(user.id, user.preferences_json or {})
+    status = await probe_web_search_provider(payload.provider, metadata)
+    return WebSearchProbeOut(
+        provider=payload.provider, reachable=status in {"ok", "no_results"}, status=status
+    )
 
 
 @router.get("/api/account/quota", response_model=QuotaOut)
