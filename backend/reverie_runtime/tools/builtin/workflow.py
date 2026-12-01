@@ -64,16 +64,22 @@ async def tool_submit_plan(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
 
 
 async def tool_complete_goal(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    runtime_ctx = ctx.metadata.get("runtime_context")
+    if runtime_ctx is not None and runtime_ctx.execution_mode != "goal":
+        raise ValueError("complete_goal requires an active Goal mode")
     summary = str(args["summary"]).strip()
-    evidence = [str(e).strip() for e in (args.get("evidence") or []) if str(e).strip()]
+    evidence = [str(item).strip() for item in (args.get("evidence") or [])]
     if not summary:
         raise ValueError("complete_goal requires a non-empty summary")
 
-    ctx.metadata["goal_completed"] = True
+    if any(not item for item in evidence):
+        raise ValueError("complete_goal evidence entries must be non-empty")
+
+    ctx.metadata["goal_completion"] = {"summary": summary, "evidence": evidence}
     ev_block = ("\nEvidence:\n" + "\n".join(f"- {e}" for e in evidence)) if evidence else ""
     return ToolOutput(
         content=f"Goal completed: {summary}{ev_block}",
-        stops_turn=True,
+        stops_turn=False,
     )
 
 

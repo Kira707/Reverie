@@ -1,8 +1,8 @@
 {
   "name": "complete_goal",
-  "description": "Declare that the active Goal Mode objective and all acceptance criteria have been verified and completed, ending the current turn.",
+  "description": "Declare that the active Goal Mode objective and all acceptance criteria have been verified and completed, then report the verified result to the user.",
   "permission": "read",
-  "stops_turn": true,
+  "stops_turn": false,
   "parameters": {
     "type": "object",
     "properties": {

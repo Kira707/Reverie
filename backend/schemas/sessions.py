@@ -98,11 +98,19 @@ class ProjectTreeResponse(BaseModel):
     projects: list[ProjectWithSessionsOut] = Field(default_factory=list)
 
 
+class GoalContractPayload(BaseModel):
+    objective: str = ""
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    max_steps: int | None = Field(default=None, gt=0, strict=True)
+    max_cost_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
+    max_consecutive_errors: int = Field(default=3, ge=1, le=20)
+
+
 class GoalProgressOut(BaseModel):
     steps_used: int = 0
-    max_steps: int = 12
+    max_steps: int | None = Field(default=None, gt=0, strict=True)
     cost_usd: float = 0.0
-    max_cost_usd: float = 1.0
+    max_cost_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     consecutive_errors: int = 0
     max_consecutive_errors: int = 3
     completed: bool = False
@@ -125,7 +133,7 @@ class SendMessageRequest(BaseModel):
     # Legacy alias kept for compatibility; temperature/max_tokens are ignored at gateway.
     model_overrides: dict[str, Any] | None = None
     api_key_id: uuid.UUID | None = None
-    goal_contract: dict[str, Any] | None = None
+    goal_contract: GoalContractPayload | None = None
 
 
 class QuickStartRequest(SendMessageRequest):

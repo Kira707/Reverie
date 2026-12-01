@@ -34,7 +34,7 @@ from backend.reverie_runtime.llm.profiles import (
     ModelProfile,
     match_model_profile,
 )
-from backend.reverie_runtime.loop.modes import GoalContract, compute_goal_progress
+from backend.reverie_runtime.loop.modes import GoalContract, compute_goal_progress, mode_epoch_events
 from backend.reverie_runtime.loop.runner import load_default_system_prompt
 from backend.reverie_runtime.session.compaction import compact_session as run_compaction
 from backend.reverie_runtime.session.compaction import latest_main_usage
@@ -123,7 +123,10 @@ def _derive_reconciled_status(log: list[SessionEvent]) -> str:
     }
     for ev in reversed(active):
         if ev.type == TURN_END:
-            return "error" if ev.data.get("stop_reason") == "error" else "idle"
+            return (
+                "error" if ev.data.get("outcome") == "failed" or ev.data.get("stop_reason") == "error"
+                else "idle"
+            )
         if ev.type == TOOL_APPROVAL:
             call_id = str(ev.data.get("tool_call_id") or "")
             if call_id and call_id not in resolved_calls:
@@ -502,7 +505,13 @@ class SessionService:
                 else GoalContract(objective=sess.title)
             )
             own_log = await self._store.read(str(sess.id))
-            gp = compute_goal_progress(own_log, contract)
+            epoch = mode_epoch_events(own_log)
+            if epoch and isinstance(epoch[0].data.get("goal_contract"), dict):
+                contract = GoalContract.from_dict(epoch[0].data["goal_contract"])
+            if epoch and (epoch[0].data.get("to_mode") or epoch[0].data.get("mode")) == "goal":
+                gp = compute_goal_progress(epoch, contract, epoch[0].data.get("mode_epoch_id"))
+            else:
+                gp = compute_goal_progress([], contract)
             goal_progress = GoalProgressOut(**gp.to_dict())
 
         return SessionDetailOut(

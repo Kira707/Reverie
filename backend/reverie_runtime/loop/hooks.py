@@ -16,6 +16,7 @@ from ..sandbox.workspace import WorkspaceQuotaError, WorkspaceQuotaManager
 
 if TYPE_CHECKING:
     from ..context import RuntimeContext
+    from .modes import GoalModePolicy, PlanModePolicy
 
 
 class HookPoint(str, Enum):
@@ -36,6 +37,7 @@ class ExecutionDecision:
 class StopDecision:
     allow_stop: bool = True
     synthetic_user_prompt: str | None = None
+    stop_reason: str | None = None
 
 
 PreTurnHook = Callable[["RuntimeContext", str], Awaitable[list[dict[str, Any]]]]
@@ -54,6 +56,10 @@ class HookBus:
         self._pre_execute: list[PreExecuteHook] = []
         self._post_tool: list[PostToolHook] = []
         self._stop_guard: list[StopGuardHook] = []
+        self.mode_policy: PlanModePolicy | GoalModePolicy | None = None
+
+    def set_mode_policy(self, policy: PlanModePolicy | GoalModePolicy | None) -> None:
+        self.mode_policy = policy
 
     def on_pre_turn(self, fn: PreTurnHook) -> None:
         self._pre_turn.append(fn)
@@ -86,6 +92,9 @@ class HookBus:
         return injections
 
     async def emit_pre_step(self, ctx: RuntimeContext, step: int) -> None:
+        mode_hook = getattr(self.mode_policy, "check_pre_step", None)
+        if mode_hook is not None:
+            await mode_hook(ctx, step)
         for fn in self._pre_step:
             await fn(ctx, step)
 
@@ -93,11 +102,16 @@ class HookBus:
         self, ctx: RuntimeContext, call: LLMToolCall, permission: str
     ) -> ExecutionDecision:
         decision = ExecutionDecision(action="allow")
+        mode_hook = self.mode_policy if callable(self.mode_policy) else None
+        if mode_hook is not None:
+            decision = await mode_hook(ctx, call, permission)
+            if decision.action == "deny":
+                return decision
         for fn in self._pre_execute:
             res = await fn(ctx, call, permission)
             if res.action == "deny":
                 return res
-            if res.action == "ask":
+            if res.action == "ask" and decision.action != "ask":
                 decision = res
         return decision
 
@@ -116,6 +130,9 @@ class HookBus:
             decision = await fn(ctx, step, result)
             if not decision.allow_stop:
                 return decision
+        mode_hook = getattr(self.mode_policy, "evaluate_stop", None)
+        if mode_hook is not None:
+            return await mode_hook(ctx, step, result)
         return StopDecision(allow_stop=True)
 
 

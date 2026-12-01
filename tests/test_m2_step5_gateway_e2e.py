@@ -142,6 +142,10 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
             finish_reason="tool_calls",
             usage=LLMUsage(prompt_tokens=350, completion_tokens=25, total_tokens=375, cost_usd=0.01),
         ),
+        LLMResult(
+            content="Verified the 94.2% metric against the knowledge base and the subagent report.",
+            finish_reason="stop",
+        ),
     ]
     model = _GatewayScriptedModel(script)
 
@@ -290,6 +294,11 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
             assert len(kb_res["data"]["citations"]) >= 1
             assert any(e["type"] == "user/message" and e["data"].get("is_synthetic") is True for e in evs_g)
 
+            assert evs_g[-1]["data"]["stop_reason"] == "goal_completed"
+            assert [e["data"]["report_status"] for e in evs_g if e["type"] == "goal/completion"] == [
+                "pending", "reported",
+            ]
+
             # Verify Goal progress in SessionDetailOut & persisted subagent child session in lineage list!
             detail_g = (await client.get(f"/api/sessions/{goal_sid}")).json()
             assert detail_g["goal_progress"]["completed"] is True
@@ -303,7 +312,7 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
                 entries = (await session.scalars(
                     select(UsageLedger).where(UsageLedger.root_session_id == uuid.UUID(goal_sid))
                 )).all()
-                assert sorted(entry.purpose for entry in entries) == ["step", "step", "step", "subagent"]
+                assert sorted(entry.purpose for entry in entries) == ["step", "step", "step", "step", "subagent"]
                 child_usage = next(entry for entry in entries if entry.purpose == "subagent")
                 assert child_usage.session_id == uuid.UUID(child_sessions[0]["id"])
                 assert float(child_usage.cost_usd) == 0.005 and not child_usage.is_byok

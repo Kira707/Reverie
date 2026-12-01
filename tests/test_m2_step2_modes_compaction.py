@@ -27,6 +27,7 @@ from backend.reverie_runtime.events import (
     TOOL_APPROVAL,
     TOOL_RESULT,
     TURN_END,
+    GOAL_COMPLETION,
     USER_MESSAGE,
     make_tool_result_data,
     make_user_message_data,
@@ -186,7 +187,7 @@ async def test_goal_mode_stop_guard_continuation_complete_goal_and_breakers(tmp_
                 finish_reason="stop",
                 usage=LLMUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120, cost_usd=0.05),
             ),
-            # Step 1: model responds to synthetic continuation and calls complete_goal -> stops turn!
+            # Step 1 submits verification, then step 2 writes the final report.
             LLMResult(
                 content="Verified all criteria.",
                 tool_calls=[
@@ -201,6 +202,7 @@ async def test_goal_mode_stop_guard_continuation_complete_goal_and_breakers(tmp_
                 finish_reason="tool_calls",
                 usage=LLMUsage(prompt_tokens=200, completion_tokens=30, total_tokens=230, cost_usd=0.05),
             ),
+            LLMResult(content="The report is complete and verified at report.md:1-10.", finish_reason="stop"),
         ]
     )
 
@@ -223,7 +225,12 @@ async def test_goal_mode_stop_guard_continuation_complete_goal_and_breakers(tmp_
     assert len(syn_msgs) == 1
     step_ends = [e for e in evs if e.type == STEP_END]
     assert all("goal_progress" in e.data for e in step_ends)
-    assert evs[-1].type == TURN_END and evs[-1].data["stop_reason"] == "tool_stop"
+    assert evs[-1].type == TURN_END and evs[-1].data["stop_reason"] == "goal_completed"
+    assert evs[-1].data["outcome"] == "completed"
+    assert [e.data["report_status"] for e in evs if e.type == GOAL_COMPLETION] == ["pending", "reported"]
+    assert next(e for e in reversed(evs) if e.type == ASSISTANT_MESSAGE).data["content"] == (
+        "The report is complete and verified at report.md:1-10."
+    )
     assert evs[-1].data["goal_progress"]["completed"] is True
 
     # Cost circuit breaker test.

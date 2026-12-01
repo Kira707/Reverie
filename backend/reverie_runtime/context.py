@@ -61,7 +61,7 @@ class RuntimeContext:
     system_prompt: str
     execution_mode: str = "standard"  # standard | plan | goal
     runtime_mode: RuntimeMode = RuntimeMode.LIVE
-    max_steps: int = 20
+    max_steps: int | None = None
     model_overrides: dict[str, Any] = field(default_factory=dict)
     sandbox: Sandbox | None = None
     retriever: KnowledgeRetriever | None = None
@@ -75,6 +75,8 @@ class RuntimeContext:
     turn_timeout_s: float | None = None
 
     def __post_init__(self) -> None:
+        if self.max_steps is not None and (type(self.max_steps) is not int or self.max_steps < 1):
+            raise ValueError("max_steps must be a positive integer")
         self.workspace_root = Path(self.workspace_root).resolve()
 
     def effective_system_prompt(self) -> str:

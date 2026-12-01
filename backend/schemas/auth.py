@@ -22,7 +22,7 @@ class UserPreferencesOut(BaseModel):
     auto_approve_writes: bool = True
     auto_approve_exec: bool = False
     auto_compact: bool = True
-    max_steps: int = Field(default=20, ge=1, le=100)
+    max_steps: int | None = Field(default=None, gt=0, strict=True)
 
 
 class UserSettingsUpdate(BaseModel):
@@ -34,7 +34,7 @@ class UserSettingsUpdate(BaseModel):
     auto_approve_writes: bool | None = None
     auto_approve_exec: bool | None = None
     auto_compact: bool | None = None
-    max_steps: int | None = Field(default=None, ge=1, le=100)
+    max_steps: int | None = Field(default=None, gt=0, strict=True)
 
 
 class ProfileUpdate(BaseModel):

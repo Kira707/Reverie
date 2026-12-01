@@ -5,14 +5,21 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
+from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..events import (
     AGENT_ERROR,
+    GOAL_COMPLETION,
     LLM_USAGE,
+    MODE_CHANGED,
+    STEP_END,
     STEP_START,
     TOOL_RESULT,
+    TURN_END,
+    TURN_START,
+    USER_MESSAGE,
     SessionEvent,
 )
 from ..llm.types import LLMResult, LLMToolCall
@@ -45,9 +52,20 @@ class GoalContract:
 
     objective: str
     acceptance_criteria: tuple[str, ...] = ()
-    max_steps: int = 12
-    max_cost_usd: float = 1.0
+    max_steps: int | None = None
+    max_cost_usd: float | None = None
     max_consecutive_errors: int = 3
+
+    def __post_init__(self) -> None:
+        if self.max_steps is not None and (type(self.max_steps) is not int or self.max_steps < 1):
+            raise ValueError("max_steps must be a positive integer")
+        cost = self.max_cost_usd
+        if cost is not None and (
+            type(cost) not in (int, float) or not isfinite(cost) or cost <= 0
+        ):
+            raise ValueError("max_cost_usd must be a positive finite amount")
+        if not 1 <= self.max_consecutive_errors <= 20:
+            raise ValueError("max_consecutive_errors must be between 1 and 20")
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> GoalContract:
@@ -56,8 +74,8 @@ class GoalContract:
         return cls(
             objective=str(raw.get("objective") or "").strip(),
             acceptance_criteria=criteria,
-            max_steps=max(1, min(100, int(raw.get("max_steps") or 12))),
-            max_cost_usd=max(0.01, float(raw.get("max_cost_usd") or 1.0)),
+            max_steps=raw.get("max_steps"),
+            max_cost_usd=raw.get("max_cost_usd"),
             max_consecutive_errors=max(1, min(20, int(raw.get("max_consecutive_errors") or 3))),
         )
 
@@ -76,9 +94,9 @@ class GoalProgress:
     """Deterministic progress snapshot exposed on step/end, turn/end, and SessionDetailOut."""
 
     steps_used: int
-    max_steps: int
+    max_steps: int | None
     cost_usd: float
-    max_cost_usd: float
+    max_cost_usd: float | None
     consecutive_errors: int
     max_consecutive_errors: int
     completed: bool = False
@@ -89,7 +107,7 @@ class GoalProgress:
             "steps_used": self.steps_used,
             "max_steps": self.max_steps,
             "cost_usd": round(self.cost_usd, 6),
-            "max_cost_usd": round(self.max_cost_usd, 6),
+            "max_cost_usd": self.max_cost_usd,
             "consecutive_errors": self.consecutive_errors,
             "max_consecutive_errors": self.max_consecutive_errors,
             "completed": self.completed,
@@ -97,9 +115,34 @@ class GoalProgress:
         }
 
 
-def is_plan_approved(log: Sequence[SessionEvent]) -> bool:
-    """True once an active ``submit_plan`` tool/result succeeded without error."""
+def mode_epoch_events(
+    log: Sequence[SessionEvent], mode_epoch_id: str | None = None,
+) -> list[SessionEvent]:
+    """Scope untagged legacy events by the surrounding turn/mode boundaries."""
     active = _filter_rolled_back(log)
+    boundaries = [i for i, ev in enumerate(active) if ev.type in (TURN_START, MODE_CHANGED)]
+    if mode_epoch_id is None and boundaries:
+        mode_epoch_id = active[boundaries[-1]].data.get("mode_epoch_id")
+    start = next((
+        i for i in reversed(boundaries) if active[i].data.get("mode_epoch_id") == mode_epoch_id
+    ), None)
+    if start is not None:
+        end = next((i for i in boundaries if i > start), len(active))
+        turn_id = active[start].data.get("turn_id")
+        active = active[start:end]
+        end = next((i + 1 for i, ev in enumerate(active) if ev.type == TURN_END), len(active))
+        if turn_id is not None:
+            active = [ev for ev in active[:end] if ev.data.get("turn_id") in (None, turn_id)]
+        else:
+            active = active[:end]
+    elif boundaries and mode_epoch_id is not None:
+        return [ev for ev in active if ev.data.get("mode_epoch_id") == mode_epoch_id]
+    return [ev for ev in active if ev.data.get("mode_epoch_id") in (None, mode_epoch_id)]
+
+
+def is_plan_approved(log: Sequence[SessionEvent], mode_epoch_id: str | None = None) -> bool:
+    """True once an active ``submit_plan`` tool/result succeeded in this mode epoch."""
+    active = mode_epoch_events(log, mode_epoch_id)
     return any(
         ev.type == TOOL_RESULT
         and ev.data.get("name") == "submit_plan"
@@ -109,37 +152,42 @@ def is_plan_approved(log: Sequence[SessionEvent]) -> bool:
 
 
 def compute_goal_progress(
-    log: Sequence[SessionEvent], contract: GoalContract
+    log: Sequence[SessionEvent], contract: GoalContract, mode_epoch_id: str | None = None,
 ) -> GoalProgress:
     """Pure deterministic computation of Goal Mode progress and circuit-breaker status."""
-    active = _filter_rolled_back(log)
+    active = mode_epoch_events(log, mode_epoch_id)
     steps_used = 0
     cost_usd = 0.0
     consecutive_errors = 0
     completed = False
 
+    epoch_is_tagged = any(
+        ev.type in (TURN_START, MODE_CHANGED) and ev.data.get("mode_epoch_id") for ev in active
+    ) or mode_epoch_id is not None
     for ev in active:
         if ev.type == STEP_START:
             steps_used += 1
         elif ev.type == LLM_USAGE:
             cost_usd += float(ev.data.get("cost_usd") or 0.0)
-        elif ev.type == TOOL_RESULT:
-            if ev.data.get("name") == "complete_goal" and not ev.data.get("is_error"):
-                completed = True
-            if ev.data.get("is_error"):
+        elif ev.type == GOAL_COMPLETION:
+            completed = True
+        elif ev.type == STEP_END and "failed_batch" in ev.data:
+            consecutive_errors = consecutive_errors + 1 if ev.data["failed_batch"] else 0
+        elif not epoch_is_tagged:
+            if ev.type == TOOL_RESULT:
+                if ev.data.get("name") == "complete_goal" and not ev.data.get("is_error"):
+                    completed = True
+                consecutive_errors = consecutive_errors + 1 if ev.data.get("is_error") else 0
+            elif ev.type == AGENT_ERROR:
                 consecutive_errors += 1
-            else:
-                consecutive_errors = 0
-        elif ev.type == AGENT_ERROR:
-            consecutive_errors += 1
 
     tripped: str | None = None
     if not completed:
-        if cost_usd >= contract.max_cost_usd:
+        if contract.max_cost_usd is not None and cost_usd >= contract.max_cost_usd:
             tripped = "max_cost_usd"
         elif consecutive_errors >= contract.max_consecutive_errors:
-            tripped = "max_consecutive_errors"
-        elif steps_used >= contract.max_steps:
+            tripped = "consecutive_errors"
+        elif contract.max_steps is not None and steps_used >= contract.max_steps:
             tripped = "max_steps"
 
     return GoalProgress(
@@ -160,12 +208,8 @@ class PlanModePolicy:
     async def __call__(
         self, ctx: RuntimeContext, call: LLMToolCall, permission: str
     ) -> ExecutionDecision:
-        if ctx.metadata.get("plan_approved"):
-            return ExecutionDecision(action="allow")
-
         log = await ctx.store.read(ctx.session_id)
-        if is_plan_approved(log):
-            ctx.metadata["plan_approved"] = True
+        if is_plan_approved(log, ctx.metadata.get("mode_epoch_id")):
             return ExecutionDecision(action="allow")
 
         if call.name == "submit_plan":
@@ -193,12 +237,12 @@ class GoalModePolicy:
 
     async def check_pre_step(self, ctx: RuntimeContext, _step: int) -> None:
         log = await ctx.store.read(ctx.session_id)
-        progress = compute_goal_progress(log, self.contract)
+        progress = compute_goal_progress(log, self.contract, ctx.metadata.get("mode_epoch_id"))
         ctx.metadata["goal_progress"] = progress.to_dict()
         # Note: steps_used is incremented when step/start is written right before PRE_STEP,
         # so check cost and consecutive_errors before running LLM; max_steps is enforced by loop cap.
         if not progress.completed:
-            if progress.cost_usd >= self.contract.max_cost_usd:
+            if progress.tripped_breaker == "max_cost_usd":
                 raise GoalCircuitBreakerTripped(
                     "max_cost_usd",
                     f"Goal circuit breaker tripped: cost ${progress.cost_usd:.4f} >= limit ${self.contract.max_cost_usd:.4f}",
@@ -206,7 +250,7 @@ class GoalModePolicy:
                 )
             if progress.consecutive_errors >= self.contract.max_consecutive_errors:
                 raise GoalCircuitBreakerTripped(
-                    "max_consecutive_errors",
+                    "consecutive_errors",
                     f"Goal circuit breaker tripped: {progress.consecutive_errors} consecutive errors >= limit {self.contract.max_consecutive_errors}",
                     progress,
                 )
@@ -215,25 +259,41 @@ class GoalModePolicy:
         self, ctx: RuntimeContext, _step: int, _result: LLMResult
     ) -> StopDecision:
         log = await ctx.store.read(ctx.session_id)
-        progress = compute_goal_progress(log, self.contract)
+        epoch_id = ctx.metadata.get("mode_epoch_id")
+        progress = compute_goal_progress(log, self.contract, epoch_id)
         ctx.metadata["goal_progress"] = progress.to_dict()
         if progress.completed:
-            return StopDecision(allow_stop=True)
+            return StopDecision()
         if progress.tripped_breaker is not None:
-            return StopDecision(allow_stop=True)
+            return StopDecision(stop_reason=progress.tripped_breaker)
+
+        seen = set()
+        nudges = 0
+        for event in mode_epoch_events(log, epoch_id):
+            if event.type == TOOL_RESULT and not event.data.get("is_error"):
+                fingerprint = event.data.get("fingerprint")
+                if fingerprint and fingerprint not in seen:
+                    seen.add(fingerprint)
+                    nudges = 0
+            elif event.type == USER_MESSAGE and event.data.get("source") == "goal_stop_guard":
+                nudges += 1
+        if nudges >= 3:
+            return StopDecision(stop_reason="no_progress")
 
         criteria_lines = (
             "\n".join(f"- {c}" for c in self.contract.acceptance_criteria)
             if self.contract.acceptance_criteria
             else "- Verify the stated objective thoroughly."
         )
+        cost_limit = "无限制" if progress.max_cost_usd is None else f"${progress.max_cost_usd:g}"
+        step_limit = "无限制" if progress.max_steps is None else str(progress.max_steps)
         prompt = (
             "[系统续跑反馈 / Goal Stop Guard]\n"
             f"你尚未调用 `complete_goal` 工具，当前目标未正式验收。\n"
             f"目标：{self.contract.objective or '(见首条用户消息)'}\n"
             f"验收条件：\n{criteria_lines}\n"
-            f"剩余预算：步数 {progress.steps_used}/{progress.max_steps}，"
-            f"费用 ${progress.cost_usd:.4f}/${progress.max_cost_usd:.2f}。\n"
+            f"剩余预算：步数 {progress.steps_used}/{step_limit}，"
+            f"费用 ${progress.cost_usd:.4f}/{cost_limit}。\n"
             "请核验所有未完成项；若已全部达成，请立即调用 `complete_goal(summary, evidence)` 提交证据并结束。"
         )
         return StopDecision(allow_stop=False, synthetic_user_prompt=prompt)
@@ -258,7 +318,7 @@ def render_mode_instructions(
                 f"- **Objective**: {goal_contract.objective}\n"
                 f"- **Acceptance Criteria**:\n{criteria}\n"
                 f"- **Budgets**: max_steps={goal_contract.max_steps}, "
-                f"max_cost_usd=${goal_contract.max_cost_usd:.2f}, "
+                f"max_cost_usd={goal_contract.max_cost_usd}, "
                 f"max_consecutive_errors={goal_contract.max_consecutive_errors}"
             )
         return extra
@@ -284,14 +344,10 @@ def attach_mode_hooks(
     *,
     goal_contract: GoalContract | None = None,
 ) -> GoalModePolicy | None:
-    """Register Plan or Goal hooks onto a HookBus."""
-    if mode == "plan":
-        bus.on_pre_execute(PlanModePolicy())
-        return None
+    """Replace the active mode policy while preserving independent hooks."""
     if mode == "goal":
-        contract = goal_contract or GoalContract(objective="Complete the user's request")
-        policy = GoalModePolicy(contract)
-        bus.on_pre_step(policy.check_pre_step)
-        bus.on_stop_guard(policy.evaluate_stop)
+        policy = GoalModePolicy(goal_contract or GoalContract(objective="Complete the user's request"))
+        bus.set_mode_policy(policy)
         return policy
+    bus.set_mode_policy(PlanModePolicy() if mode == "plan" else None)
     return None

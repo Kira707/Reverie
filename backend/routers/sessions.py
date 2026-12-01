@@ -121,7 +121,7 @@ async def quick_start_session(
         thinking_effort=payload.thinking_effort,
         model_overrides=payload.model_overrides,
         api_key_id=payload.api_key_id,
-        goal_contract=payload.goal_contract,
+        goal_contract=payload.goal_contract.model_dump() if payload.goal_contract else None,
     )
     headers = {
         **_SSE_HEADERS,
@@ -200,7 +200,7 @@ async def send_message(
         thinking_effort=payload.thinking_effort,
         model_overrides=payload.model_overrides,
         api_key_id=payload.api_key_id,
-        goal_contract=payload.goal_contract,
+        goal_contract=payload.goal_contract.model_dump() if payload.goal_contract else None,
     )
     return StreamingResponse(
         turn_manager.stream_sse(session_id, after_seq=cursor_seq),

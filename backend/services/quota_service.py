@@ -302,7 +302,7 @@ class QuotaService:
     ) -> UserPreferencesOut:
         current = UserPreferencesOut.model_validate(user.preferences_json or {}).model_dump()
         updates = payload.model_dump(exclude_unset=True)
-        current.update({k: v for k, v in updates.items() if v is not None})
+        current.update({k: v for k, v in updates.items() if v is not None or k == "max_steps"})
         validated = UserPreferencesOut.model_validate(current)
         user.preferences_json = validated.model_dump()
         await db.commit()

@@ -4,23 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from contextlib import aclosing
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
 from ...context import RuntimeContext
 from ...events import (
+    AGENT_ERROR,
+    ASSISTANT_CHUNK,
     ASSISTANT_MESSAGE,
     LLM_USAGE,
+    SESSION_FORKED,
     SESSION_START,
     STEP_START,
     SUBAGENT_END,
     SUBAGENT_START,
+    TURN_END,
 )
 from ...loop.hooks import HookBus, make_l3_artifact_offload_hook
 from ...loop.interrupt import InterruptController
 from ...loop.runner import run_turn
 from ...protocols import ToolContext, ToolOutput
+from ...session.projection import _filter_rolled_back
 from ..approval import StrictApprovalPolicy
 from ..registry import ToolRegistry
 
@@ -67,7 +73,14 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             is_error=True,
         )
 
-    spawns_used = int(parent_rt.metadata.get("subagent_spawns_used") or 0)
+    history = await parent_rt.store.read(parent_rt.session_id)
+    inherited_until = max((ev.seq for ev in history if ev.type == SESSION_FORKED), default=-1)
+    spawns_used = sum(
+        ev.type == SUBAGENT_START
+        and ev.seq > inherited_until
+        and ev.data.get("parent_session_id") in (None, parent_rt.session_id)
+        for ev in _filter_rolled_back(history)
+    )
     if spawns_used >= budget.max_spawns_per_session:
         return ToolOutput(
             content=(
@@ -76,7 +89,6 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             ),
             is_error=True,
         )
-    parent_rt.metadata["subagent_spawns_used"] = spawns_used + 1
 
     agent_role = str(args["agent_role"]).strip()[:64] or "assistant"
     task_text = str(args["task"]).strip()
@@ -109,6 +121,10 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             "child_session_id": child_session_id,
             "agent": agent_role,
             "task": task_text[:500],
+            "parent_session_id": parent_rt.session_id,
+            "turn_id": parent_rt.metadata.get("turn_id"),
+            "mode_epoch_id": parent_rt.metadata.get("mode_epoch_id"),
+            "call_id": ctx.call_id,
         },
     )
 
@@ -155,34 +171,71 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     )
 
     final_answer = ""
+    partial_answer = ""
+    chunks: list[str] = []
+    terminal = None
+    errors: list[str] = []
     steps = 0
     prompt_t = completion_t = cached_t = total_t = 0
     cost_usd = 0.0
-    timed_out = False
+    cancelled = False
 
     async def _consume_child() -> None:
-        nonlocal final_answer, steps, prompt_t, completion_t, cached_t, total_t, cost_usd
-        async for ev in run_turn(child_ctx, task_text):
-            if ev.type == STEP_START:
-                steps += 1
-            elif ev.type == ASSISTANT_MESSAGE:
-                content = str(ev.data.get("content") or "").strip()
-                if content:
-                    final_answer = content
-            elif ev.type == LLM_USAGE:
-                pt = int(ev.data.get("prompt_tokens") or 0)
-                ct = int(ev.data.get("completion_tokens") or 0)
-                prompt_t += pt
-                completion_t += ct
-                cached_t += int(ev.data.get("cached_tokens") or 0)
-                total_t += int(ev.data.get("total_tokens") or (pt + ct))
-                cost_usd += float(ev.data.get("cost_usd") or 0.0)
+        nonlocal final_answer, partial_answer, terminal, steps
+        nonlocal prompt_t, completion_t, cached_t, total_t, cost_usd
+        async with aclosing(run_turn(child_ctx, task_text)) as events:
+            async for ev in events:
+                if ev.type == STEP_START:
+                    steps += 1
+                    chunks.clear()
+                elif ev.type == ASSISTANT_CHUNK:
+                    chunks.append(str(ev.data.get("delta") or ""))
+                elif ev.type == ASSISTANT_MESSAGE:
+                    content = str(ev.data.get("content") or "").strip()
+                    if content:
+                        partial_answer = content
+                    final_answer = content if not ev.data.get("tool_calls") else ""
+                    chunks.clear()
+                elif ev.type == AGENT_ERROR:
+                    errors.append(str(ev.data.get("message") or ev.data.get("kind") or "Child error"))
+                elif ev.type == TURN_END:
+                    terminal = ev.data
+                elif ev.type == LLM_USAGE:
+                    pt = int(ev.data.get("prompt_tokens") or 0)
+                    ct = int(ev.data.get("completion_tokens") or 0)
+                    prompt_t += pt
+                    completion_t += ct
+                    cached_t += int(ev.data.get("cached_tokens") or 0)
+                    total_t += int(ev.data.get("total_tokens") or (pt + ct))
+                    cost_usd += float(ev.data.get("cost_usd") or 0.0)
 
+    status = "incomplete"
+    stop_reason = "missing_terminal"
     try:
-        await asyncio.wait_for(_consume_child(), timeout=budget.timeout_s)
-    except asyncio.TimeoutError:
-        timed_out = True
-        child_interrupt.trigger("subagent_timeout")
+        async with asyncio.timeout(budget.timeout_s):
+            await _consume_child()
+        if terminal is not None:
+            stop_reason = str(terminal.get("stop_reason") or "missing_stop_reason")
+            status = str(terminal.get("outcome") or "incomplete")
+            if stop_reason in ("step_timeout", "turn_timeout"):
+                status = "timed_out"
+            elif stop_reason in ("max_steps", "goal_breaker", "max_cost_usd"):
+                status = "budget_exhausted"
+            elif status == "completed":
+                if stop_reason not in ("stop", "goal_completed", "tool_stop"):
+                    status = "failed"
+                elif not final_answer:
+                    status, stop_reason = "failed", "empty_reply"
+    except TimeoutError:
+        status, stop_reason = "timed_out", "subagent_timeout"
+        child_interrupt.trigger(stop_reason)
+    except asyncio.CancelledError:
+        status, stop_reason = "interrupted", "interrupted"
+        child_interrupt.trigger(stop_reason)
+        cancelled = parent_rt.interrupt is None or not parent_rt.interrupt.is_set()
+    except Exception as exc:
+        status, stop_reason = "failed", "error"
+        errors.append(str(exc))
 
     usage_summary = {
         "prompt_tokens": prompt_t,
@@ -198,17 +251,23 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             "child_session_id": child_session_id,
             "agent": agent_role,
             "steps": steps,
-            "timed_out": timed_out,
+            "timed_out": status == "timed_out",
+            "status": status,
+            "stop_reason": stop_reason,
             "usage": usage_summary,
         },
     )
 
-    if timed_out:
+    if cancelled:
+        raise asyncio.CancelledError
+    if status != "completed":
+        detail = f"\nChild error: {errors[-1]}" if errors else ""
+        partial = "".join(chunks).strip() or partial_answer or "(none)"
         return ToolOutput(
             content=(
-                f"[Subagent '{agent_role}' timed out after {budget.timeout_s}s "
-                f"(child_session_id={child_session_id}, steps={steps})]\n"
-                f"Partial output: {final_answer or '(none)'}"
+                f"[Subagent '{agent_role}' {status} ({stop_reason}) | "
+                f"child_session_id={child_session_id} | steps={steps}]{detail}\n"
+                f"Partial output: {partial}"
             ),
             is_error=True,
         )
@@ -216,7 +275,7 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     summary_text = (
         f"[Subagent '{agent_role}' completed | child_session_id={child_session_id} | "
         f"steps={steps} | tokens={total_t} | cost=${cost_usd:.4f}]\n\n"
-        f"{final_answer or '(no text response produced)'}"
+        f"{final_answer}"
     )
     return ToolOutput(content=summary_text)
 

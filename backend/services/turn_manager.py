@@ -17,7 +17,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.core.config import Settings
-from backend.core.errors import ConflictError, NotFoundError
+from backend.core.errors import ConflictError, NotFoundError, ValidationError
 from backend.core.redis import CoordinationBackend
 from backend.models import Project, RuntimeConfig, Session, User
 from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
@@ -280,6 +280,19 @@ class TurnManager:
             merged_overrides = {**base_ov, **req_ov}
             if goal_contract is not None:
                 merged_overrides["goal_contract"] = dict(goal_contract)
+            active_goal_contract = None
+            raw_contract = merged_overrides.get("goal_contract")
+            if raw_contract is not None:
+                if not isinstance(raw_contract, dict):
+                    raise ValidationError("goal_contract must be an object")
+                try:
+                    validated_contract = GoalContract.from_dict(raw_contract)
+                except (ValueError, TypeError, OverflowError) as exc:
+                    raise ValidationError(f"Invalid goal_contract: {exc}") from exc
+                if (mode_override or sess.mode) == "goal":
+                    active_goal_contract = validated_contract
+            elif (mode_override or sess.mode) == "goal":
+                active_goal_contract = GoalContract(objective=sess.title)
 
             eff_provider = (
                 (provider_id or "").strip()
@@ -324,7 +337,7 @@ class TurnManager:
                     "to_mode": mode_override,
                     "trigger": "user",
                     "reason": "User switched execution mode",
-                    "goal_contract": dict(goal_contract) if goal_contract else None,
+                    "goal_contract": active_goal_contract.to_dict() if active_goal_contract else None,
                 }
             elif mode_override:
                 sess.mode = mode_override
@@ -344,7 +357,6 @@ class TurnManager:
             project_rag_enabled = bool(project.rag_enabled)
             project_settings = dict(project.settings_json or {})
             exec_mode = sess.mode
-            sess_title = sess.title
             preset_id = sess.preset_id
 
             # Resolve latest per-item fine-grained extensions (Skills, Lorebooks, Presets, MCPs).
@@ -408,15 +420,6 @@ class TurnManager:
                 except ValueError:
                     continue
 
-        active_goal_contract: GoalContract | None = None
-        if exec_mode == "goal":
-            raw_gc = merged_overrides.get("goal_contract")
-            active_goal_contract = (
-                GoalContract.from_dict(raw_gc)
-                if isinstance(raw_gc, dict)
-                else GoalContract(objective=sess_title)
-            )
-
         system_prompt = compose_mode_system_prompt(
             "\n\n".join(sys_parts),
             exec_mode,
@@ -468,7 +471,7 @@ class TurnManager:
         if eff_effort is not None:
             param_overrides["thinking_effort"] = eff_effort
 
-        pref_max_steps = int(user_prefs.get("max_steps") or 20)
+        pref_max_steps = user_prefs.get("max_steps")
         metadata: dict[str, Any] = {
             "skills_dir": str(skills_dir),
             "resolved_skills": resolved_skills,
@@ -493,7 +496,7 @@ class TurnManager:
             system_prompt=system_prompt,
             execution_mode=exec_mode,
             runtime_mode=RuntimeMode.LIVE,
-            max_steps=active_goal_contract.max_steps if active_goal_contract else pref_max_steps,
+            max_steps=pref_max_steps,
             model_overrides=param_overrides,
             sandbox=self._build_sandbox(project_id),
             retriever=self._rag if include_rag else None,
@@ -513,7 +516,6 @@ class TurnManager:
         session_id: uuid.UUID,
         event_stream: AsyncIterator[SessionEvent],
         mcp_bridge: MCPBridge,
-        pre_events: list[tuple[str, dict[str, Any]]] | None = None,
     ) -> None:
         sid_str = str(session_id)
         final_status = "idle"
@@ -532,10 +534,6 @@ class TurnManager:
 
         hb_task = asyncio.create_task(_lock_heartbeat())
         try:
-            for ev_type, ev_data in pre_events or []:
-                ev_pre = await self._store.append(sid_str, ev_type, ev_data)
-                self._broadcast(sid_str, ev_pre)
-
             async for ev in event_stream:
                 if ev.type == MODE_CHANGED:
                     to_mode = str(ev.data.get("to_mode") or "")
@@ -549,7 +547,10 @@ class TurnManager:
                     saw_error = True
                 elif ev.type == TURN_END:
                     saw_turn_end = True
-                    if ev.data.get("stop_reason") == "error":
+                    outcome = ev.data.get("outcome")
+                    if outcome is not None:
+                        saw_error = outcome == "failed"
+                    elif ev.data.get("stop_reason") == "error":
                         saw_error = True
 
                 self._broadcast(sid_str, ev)
@@ -629,15 +630,13 @@ class TurnManager:
             goal_contract=goal_contract,
         )
         sid_str = str(session_id)
-        gen = run_turn(ctx, clean_content, attachments=attachments)
-        pre_events = [(MODE_CHANGED, mode_ev)] if mode_ev is not None else None
+        gen = run_turn(ctx, clean_content, attachments=attachments, mode_change=mode_ev)
         task = asyncio.create_task(
             self._run_background(
                 user_id=user_id,
                 session_id=session_id,
                 event_stream=gen,
                 mcp_bridge=mcp_bridge,
-                pre_events=pre_events,
             )
         )
         self._tasks[sid_str] = task
