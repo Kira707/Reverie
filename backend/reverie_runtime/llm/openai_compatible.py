@@ -183,6 +183,11 @@ class OpenAICompatibleAdapter:
             payload["tools"] = tools
         return payload, profile
 
+    def request_output_limit(self, overrides: dict[str, Any]) -> int:
+        merged = {**self._default_overrides, **overrides}
+        resolved, _, profile = ParameterResolver.resolve(self.model_id, merged, profile=self.profile)
+        return int(resolved.get(profile.token_limit_key) or profile.max_output_tokens)
+
     async def stream(
         self,
         messages: list[dict[str, Any]],
@@ -231,7 +236,7 @@ class OpenAICompatibleAdapter:
 
                     if chunk.get("model"):
                         response_model = str(chunk["model"])
-                    if chunk.get("usage"):
+                    if isinstance(chunk.get("usage"), dict):
                         raw_usage = chunk["usage"]
 
                     choices = chunk.get("choices") or []
@@ -271,28 +276,41 @@ class OpenAICompatibleAdapter:
                         )
         except LLMError as exc:
             exc.semantic_output_started |= semantic_started
+            if raw_usage:
+                exc.usage = _extract_usage(raw_usage, response_model, profile)
             raise
         except (httpx.HTTPError, ConnectionError) as exc:
-            raise transport_error(exc, started=semantic_started) from exc
+            error = transport_error(exc, started=semantic_started)
+            if raw_usage:
+                error.usage = _extract_usage(raw_usage, response_model, profile)
+            raise error from exc
         finally:
             if owns_client:
                 await client.aclose()
 
+        usage = _extract_usage(raw_usage, response_model, profile) if raw_usage else None
         if finish_reason is None:
             raise LLMError(
                 "OpenAI stream ended without finish_reason",
                 kind="incomplete_stream",
                 semantic_output_started=semantic_started,
+                usage=usage,
             )
 
         content = "".join(content_parts)
         reasoning = "".join(reasoning_parts)
-        tool_calls = acc.finalize()
+        try:
+            tool_calls = acc.finalize()
+        except LLMError as exc:
+            exc.semantic_output_started |= semantic_started
+            exc.usage = usage
+            raise
         if finish_reason == "tool_calls" and not tool_calls:
             raise LLMError(
                 "OpenAI stream finished with tool_calls but no calls",
                 kind="invalid_tool_call",
                 semantic_output_started=semantic_started,
+                usage=usage,
             )
 
         # Reasoning-model empty content guard: surface truncation explicitly instead of silent empty text.
@@ -303,15 +321,15 @@ class OpenAICompatibleAdapter:
                 "increase max_tokens or lower reasoning_effort.",
                 kind="length_exhausted",
                 semantic_output_started=semantic_started,
+                usage=usage,
             )
 
-        usage = _extract_usage(raw_usage, response_model, profile)
         result = LLMResult(
             content=content,
             reasoning=reasoning,
             tool_calls=tool_calls,
             finish_reason=finish_reason,
-            usage=usage,
+            usage=usage or LLMUsage(),
             model=response_model,
         )
         yield LLMDelta(finish_reason=finish_reason, result=result)
@@ -364,15 +382,16 @@ class OpenAICompatibleAdapter:
             )
             tool_calls.append(_validate_tool_call(call, i))
 
+        response_model = str(data.get("model") or self.model_id)
+        usage = _extract_usage(data.get("usage"), response_model, profile)
         if finish_reason == "length" and not content.strip() and not tool_calls:
             raise LLMError(
                 "Model stopped with finish_reason='length' and empty content "
                 "(output token budget exhausted).",
                 kind="length_exhausted",
+                usage=usage if data.get("usage") else None,
             )
 
-        response_model = str(data.get("model") or self.model_id)
-        usage = _extract_usage(data.get("usage"), response_model, profile)
         return LLMResult(
             content=content,
             reasoning=reasoning,

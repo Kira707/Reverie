@@ -16,12 +16,14 @@ class LLMError(RuntimeError):
         kind: str = "upstream",
         retry_after_ms: int | None = None,
         semantic_output_started: bool = False,
+        usage: LLMUsage | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.kind = kind
         self.retry_after_ms = retry_after_ms
         self.semantic_output_started = semantic_output_started
+        self.usage = usage
 
 
 @dataclass(frozen=True, slots=True)

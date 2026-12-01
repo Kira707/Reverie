@@ -1,11 +1,12 @@
-"""Cache-Aware 3-tier context compaction (L3 offload hook + L1 batch prune + L2 rolling summary).
-
-Never deletes historical events and never mutates the frozen static system prefix.
-Deterministic mode disables automatic mid-turn compaction to guarantee eval reproducibility.
-"""
+"""Cache-aware compaction and pre-call context budgeting."""
 
 from __future__ import annotations
 
+import asyncio
+import json
+import math
+import uuid
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -15,16 +16,28 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..events import (
     ASSISTANT_MESSAGE,
     COMPACTION_SUMMARY,
+    CONFIG_SNAPSHOT,
     LLM_USAGE,
+    STEP_START,
     TOOL_RESULT,
+    TURN_END,
     USER_MESSAGE,
     SessionEvent,
+    make_failed_llm_usage_data,
+    make_llm_usage_data,
 )
 from ..llm.profiles import DEFAULT_AUTO_COMPACT_THRESHOLD
+from ..llm.types import LLMError
 from .projection import (
     _filter_rolled_back,
+    _format_user_content,
+    _normalize_tool_calls,
+    _resolve_pruned_map,
+    covered_sequence,
     derive_messages,
-    estimate_tokens,
+    latest_compaction,
+    latest_snapshot,
+    pair_tool_results,
 )
 
 if TYPE_CHECKING:
@@ -47,81 +60,157 @@ class CompactionResult:
     pruned_calls: dict[str, str] = field(default_factory=dict)
     summary: str = ""
     estimated_saved_tokens: int = 0
-    event: SessionEvent | None = None
+    events: tuple[SessionEvent, ...] = ()
+    error: LLMError | None = None
+
+    @property
+    def event(self) -> SessionEvent | None:
+        return next((ev for ev in reversed(self.events) if ev.type == COMPACTION_SUMMARY), None)
 
 
-def _latest_baseline(active: Sequence[SessionEvent]) -> tuple[int, dict[str, str], str]:
-    covers_to_seq = -1
-    pruned: dict[str, str] = {}
-    summary = ""
-    for ev in active:
-        if ev.type == COMPACTION_SUMMARY:
-            raw_cover = ev.data.get("covers_to_seq", ev.data.get("covered_to_seq", -1))
-            if isinstance(raw_cover, int):
-                covers_to_seq = raw_cover
-            raw_pruned = ev.data.get("pruned_calls")
-            if isinstance(raw_pruned, dict):
-                pruned = {str(k): str(v) for k, v in raw_pruned.items()}
-            elif isinstance(raw_pruned, list):
-                pruned = {str(k): "[已折叠：早期工具输出已压缩]" for k in raw_pruned}
-            summary = str(ev.data.get("summary") or "")
-    return covers_to_seq, pruned, summary
+def conservative_tokens(text: str) -> int:
+    non_ascii = sum(not char.isascii() for char in text) if not text.isascii() else 0
+    ascii_chars = len(text) - non_ascii
+    return math.ceil(max(len(text.encode("utf-8")) / 4, ascii_chars / 4 + 1.2 * non_ascii) * 1.2)
 
 
-def _safe_user_boundary(active: Sequence[SessionEvent], *, keep_recent_users: int = 2) -> int:
-    """Return the last seq strictly before the N-th-from-last active user/message.
-
-    Cutting immediately before a ``user/message`` guarantees we never split an
-    ``assistant/message`` from its paired ``tool/result`` messages.
-    """
-    user_seqs = [ev.seq for ev in active if ev.type == USER_MESSAGE]
-    if len(user_seqs) < keep_recent_users:
-        return -1
-    cutoff_user_seq = user_seqs[-keep_recent_users]
-    earlier = [ev.seq for ev in active if ev.seq < cutoff_user_seq]
-    return earlier[-1] if earlier else -1
+def _json_tokens(value: Any) -> int:
+    return conservative_tokens(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
 
-def _latest_prompt_tokens(active: Sequence[SessionEvent]) -> int:
-    for ev in reversed(active):
-        if ev.type == LLM_USAGE:
-            pt = int(ev.data.get("prompt_tokens") or 0)
-            if pt > 0:
-                return pt
-    # Fallback estimate when no llm/usage has been recorded yet.
-    msgs = derive_messages(active)
-    return sum(estimate_tokens(str(m.get("content") or "")) for m in msgs)
+def request_size(messages: Sequence[dict], tools: Sequence[dict]) -> int:
+    return sum(_json_tokens(message) for message in messages) + (_json_tokens(tools) if tools else 0)
 
 
-def _collect_l1_candidates(
-    active: Sequence[SessionEvent],
+def latest_main_usage(active: Sequence[SessionEvent]) -> SessionEvent | None:
+    return next((
+        ev for ev in reversed(active)
+        if ev.type == LLM_USAGE and ev.data.get("purpose", "step") == "step"
+        and not ev.data.get("failed") and int(ev.data.get("prompt_tokens") or 0) > 0
+    ), None)
+
+
+def usage_request_sequence(active: Sequence[SessionEvent], usage: SessionEvent) -> int:
+    request_seq = usage.data.get("request_seq")
+    if isinstance(request_seq, int):
+        return request_seq
+    # Older events were written just after the assistant response. Prefer the step marker
+    # when present. Usage-only imported logs can still supply a measurement at their own seq.
+    step = next((ev for ev in reversed(active) if ev.seq < usage.seq and ev.type == STEP_START), None)
+    return step.seq if step else usage.seq
+
+
+def estimate_prompt_tokens(
+    log: Sequence[SessionEvent],
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
     *,
-    covers_to_seq: int,
-    existing_pruned: dict[str, str],
-    boundary_seq: int,
-) -> tuple[dict[str, str], int]:
-    """Identify older verbose tool/result observations eligible for zero-LLM L1 folding."""
-    new_pruned: dict[str, str] = {}
-    saved_tokens = 0
+    model_id: str | None = None,
+    replay_source: str | None = None,
+) -> int:
+    active = _filter_rolled_back(log)
+    usage = latest_main_usage(active)
+    if usage is not None and (
+        not model_id or (usage.data.get("model_id") or usage.data.get("model") or model_id) == model_id
+    ):
+        request_seq = usage_request_sequence(active, usage)
+        before = [ev for ev in active if ev.seq <= request_seq]
+        anchor = derive_messages(before, reasoning_replay_source=replay_source)
+        snapshot = latest_snapshot(before)
+        previous_tools = snapshot.data.get("effective_tools") if snapshot else None
+        if messages[:len(anchor)] == anchor:
+            additional_tools = tools if previous_tools != tools else []
+            return int(usage.data["prompt_tokens"]) + request_size(messages[len(anchor):], additional_tools)
+    return request_size(messages, tools)
+
+
+@dataclass(frozen=True, slots=True)
+class ContextBudget:
+    output_reserve: int
+    safety_margin: int
+    hard: int
+    soft: int
+    target: int
+
+
+def context_budget(ctx: RuntimeContext, threshold: float | None = None) -> ContextBudget:
+    window = ctx.model.context_window
+    profile = getattr(ctx.model, "profile", None)
+    get_limit = getattr(ctx.model, "request_output_limit", None)
+    if get_limit is not None:
+        reserve = get_limit(ctx.model_overrides)
+    elif profile is not None:
+        reserve = profile.default_request_output_tokens or profile.max_output_tokens
+    else:
+        reserve = min(2048, max(1, window // 8))
+    margin = min(1024, max(1, window // 100))
+    hard = max(0, window - reserve - margin)
+    fraction = threshold if threshold is not None else DEFAULT_AUTO_COMPACT_THRESHOLD
+    configured_soft = getattr(profile, "auto_compact_soft_tokens", None) if threshold is None else None
+    target = getattr(profile, "auto_compact_target_tokens", None) if threshold is None else None
+    soft = configured_soft if configured_soft is not None else int(window * fraction)
+    if target is None:
+        target = soft * 3 // 4 if configured_soft is not None else int(window * max(0.5, fraction - 0.10))
+    return ContextBudget(reserve, margin, hard, soft, min(target, hard))
+
+
+def _real_users(active: Sequence[SessionEvent]) -> list[int]:
+    return [ev.seq for ev in active if ev.type == USER_MESSAGE and not ev.data.get("is_synthetic")]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolBatch:
+    start: int
+    end: int | None
+    results: tuple[SessionEvent, ...]
+
+
+def _tool_batches(active: Sequence[SessionEvent], covered: int) -> list[ToolBatch]:
+    paired = pair_tool_results(active)
+    batches = []
     for ev in active:
-        if ev.seq <= covers_to_seq or ev.seq > boundary_seq:
+        if ev.seq <= covered or ev.type != ASSISTANT_MESSAGE:
             continue
-        if ev.type != TOOL_RESULT:
-            continue
-        call_id = str(ev.data.get("tool_call_id") or "")
-        if not call_id or call_id in existing_pruned:
-            continue
-        content = str(ev.data.get("content") or "")
-        if len(content) < _L1_PRUNE_MIN_CHARS:
-            continue
-        name = str(ev.data.get("name") or "tool")
-        first_line = (content.splitlines()[0] if content.splitlines() else "")[:100]
-        folded = f"[已折叠 {name} 输出 (原 {len(content)} 字符) | 预览: {first_line}]"
-        gain = max(0, estimate_tokens(content) - estimate_tokens(folded))
-        if gain > 0:
-            new_pruned[call_id] = folded
-            saved_tokens += gain
-    return new_pruned, saved_tokens
+        calls = _normalize_tool_calls(ev.data.get("tool_calls") or [])
+        if calls:
+            results = tuple(paired[key] for call in calls if (key := (ev.seq, call["id"])) in paired)
+            end = max(result.seq for result in results) if len(results) == len(calls) else None
+            batches.append(ToolBatch(ev.seq, end, results))
+    return batches
+
+
+def _safe_cut(cut: int, batches: list[ToolBatch]) -> int:
+    for batch in reversed(batches):
+        if batch.start <= cut and (batch.end is None or batch.end > cut):
+            cut = batch.start - 1
+    return cut
+
+
+def _l1_folds(
+    batches: list[ToolBatch], historical_cut: int, current_user: int | None,
+    existing: dict[str, str],
+) -> tuple[dict[str, str], dict[str, int]]:
+    closed = [batch for batch in batches if batch.end is not None]
+    recent = [batch for batch in closed if current_user is not None and batch.start > current_user]
+    eligible = [batch for batch in closed if batch.end <= historical_cut or batch in recent[:-1]]
+    call_counts = Counter(
+        str(result.data["tool_call_id"]) for batch in batches for result in batch.results
+    )
+    folded: dict[str, str] = {}
+    result_seqs: dict[str, int] = {}
+    for batch in eligible:
+        for ev in batch.results:
+            call_id = str(ev.data["tool_call_id"])
+            body = str(ev.data.get("content") or "")
+            if call_id in existing or call_counts[call_id] > 1 or len(body) < _L1_PRUNE_MIN_CHARS:
+                continue
+            label = str(ev.data.get("name") or "tool")
+            preview = body[:100].split("\n", 1)[0]
+            replacement = f"[Folded {label} output ({len(body)} chars) | Preview: {preview}]"
+            if conservative_tokens(replacement) < conservative_tokens(body):
+                folded[call_id] = replacement
+                result_seqs[call_id] = ev.seq
+    return folded, result_seqs
 
 
 def should_auto_compact(
@@ -132,78 +221,75 @@ def should_auto_compact(
     min_net_gain: int = 800,
     soft_tokens: int | None = None,
 ) -> bool:
-    """Return True when real prompt_tokens crossed threshold AND meaningful savings exist."""
-    if context_window <= 0:
-        return False
     active = _filter_rolled_back(log)
-    prompt_tokens = _latest_prompt_tokens(active)
-    if prompt_tokens < (soft_tokens if soft_tokens is not None else int(context_window * threshold)):
+    snapshot = latest_snapshot(active)
+    tools = (snapshot.data.get("effective_tools") or []) if snapshot else []
+    prompt_tokens = estimate_prompt_tokens(active, derive_messages(active), tools)
+    soft = soft_tokens if soft_tokens is not None else int(context_window * threshold)
+    if context_window <= 0 or prompt_tokens < soft:
         return False
+    covered = covered_sequence(latest_compaction(active))
+    users = _real_users(active)
+    batches = _tool_batches(active, covered)
+    closed = [batch.end for batch in batches if batch.end is not None]
+    cutoff = max(users[-2] - 1 if len(users) >= 2 else -1, closed[-2] if len(closed) >= 2 else -1)
+    cutoff = _safe_cut(cutoff, batches)
+    return sum(
+        conservative_tokens(str(ev.data.get("content") or ""))
+        for ev in active
+        if covered < ev.seq <= cutoff and ev.type in (USER_MESSAGE, ASSISTANT_MESSAGE, TOOL_RESULT)
+    ) >= min_net_gain
 
-    covers_to_seq, existing_pruned, _ = _latest_baseline(active)
-    boundary_seq = _safe_user_boundary(active, keep_recent_users=2)
-    if boundary_seq <= covers_to_seq:
-        return False
 
-    _, l1_gain = _collect_l1_candidates(
-        active,
-        covers_to_seq=covers_to_seq,
-        existing_pruned=existing_pruned,
-        boundary_seq=boundary_seq,
-    )
-    if l1_gain >= min_net_gain:
-        return True
-
-    # Estimate L2 compressible span tokens.
-    span_tokens = 0
+def _summary_messages(
+    active: Sequence[SessionEvent], *, covered: int, cutoff: int, pinned: int | None,
+    previous_pin: int | None, previous_summary: str, keep_hint: str, input_budget: int,
+) -> list[dict[str, Any]]:
+    lines = []
+    if previous_summary:
+        lines.append(f"[Previous Summary]\n{previous_summary}")
     for ev in active:
-        if covers_to_seq < ev.seq <= boundary_seq and ev.type in (
-            USER_MESSAGE,
-            ASSISTANT_MESSAGE,
-            TOOL_RESULT,
-        ):
-            span_tokens += estimate_tokens(str(ev.data.get("content") or ""))
-    # Assume rolling summary consumes ~300 tokens.
-    return (span_tokens - 300) >= min_net_gain
-
-
-def _format_transcript_for_summary(
-    active: Sequence[SessionEvent], *, after_seq: int, up_to_seq: int, prev_summary: str
-) -> str:
-    lines: list[str] = []
-    if prev_summary:
-        lines.append(f"[Previous Summary]\n{prev_summary}\n")
-    for ev in active:
-        if ev.seq <= after_seq or ev.seq > up_to_seq:
+        if ev.seq == pinned or not (covered < ev.seq <= cutoff or ev.seq == previous_pin):
             continue
         if ev.type == USER_MESSAGE:
-            lines.append(f"USER (seq={ev.seq}): {ev.data.get('content', '')}")
+            lines.append(f"USER (seq={ev.seq}): {_format_user_content(ev.data)[:2400]}")
         elif ev.type == ASSISTANT_MESSAGE:
-            content = str(ev.data.get("content") or "")
-            calls = ev.data.get("tool_calls") or []
-            call_names = [
-                str((c.get("function") or {}).get("name") or c.get("name") or "")
-                for c in calls
-            ]
-            suffix = f" [called tools: {', '.join(call_names)}]" if call_names else ""
-            lines.append(f"ASSISTANT (seq={ev.seq}): {content}{suffix}")
+            calls = _normalize_tool_calls(ev.data.get("tool_calls") or [])
+            names = ", ".join(call["function"]["name"] for call in calls)
+            lines.append(f"ASSISTANT: {str(ev.data.get('content') or '')[:2400]} [tools: {names}]")
         elif ev.type == TOOL_RESULT:
-            name = str(ev.data.get("name") or "tool")
-            body = str(ev.data.get("content") or "")
-            if len(body) > 1200:
-                body = body[:1200] + "... [truncated for summarization]"
-            lines.append(f"TOOL[{name}] (seq={ev.seq}): {body}")
-    return "\n\n".join(lines)
+            lines.append(f"TOOL[{ev.data.get('name', 'tool')}]: {str(ev.data.get('content') or '')[:1200]}")
+    if not lines:
+        return []
 
+    intro = f"Transcript to compact (through seq={cutoff}):\n\n"
+    suffix = f"\n\n[User Retention Instruction]\n{keep_hint}" if keep_hint else ""
 
-def _has_compressible_dialogue(
-    active: Sequence[SessionEvent], *, after_seq: int, up_to_seq: int
-) -> bool:
-    return any(
-        after_seq < ev.seq <= up_to_seq
-        and ev.type in (USER_MESSAGE, ASSISTANT_MESSAGE, TOOL_RESULT)
-        for ev in active
-    )
+    def project(transcript: str) -> list[dict[str, Any]]:
+        return derive_messages([
+            SessionEvent(0, CONFIG_SNAPSHOT, 0, {"system_prompt": _load_compaction_prompt()}),
+            SessionEvent(1, USER_MESSAGE, 0, {"content": intro + transcript + suffix}),
+        ])
+
+    transcript = "\n\n".join(lines)
+    messages = project(transcript)
+    if request_size(messages, []) <= input_budget:
+        return messages
+    # Fit the summary request as well. Preserve the start (including the prior summary)
+    # and the latest evidence, with an explicit marker for the omitted middle.
+    lo, hi = 0, len(transcript)
+    fitted = []
+    while lo <= hi:
+        count = (lo + hi) // 2
+        head = count // 2
+        tail = count - head
+        candidate = project(transcript[:head] + "\n[... omitted ...]\n" + transcript[len(transcript)-tail:])
+        if request_size(candidate, []) <= input_budget:
+            fitted = candidate if count else []
+            lo = count + 1
+        else:
+            hi = count - 1
+    return fitted
 
 
 async def compact_session(
@@ -211,133 +297,183 @@ async def compact_session(
     *,
     keep_hint: str = "",
     force: bool = False,
+    emergency: bool = False,
     threshold: float | None = None,
     min_net_gain: int = 800,
+    turn_id: str | None = None,
+    tools_schema: list[dict[str, Any]] | None = None,
 ) -> CompactionResult:
-    """Execute Cache-Aware compaction: L1 batch prune first, escalating to L2 rolling summary."""
+    """Fold old observations first, then summarize a safe prefix if necessary."""
     from ..context import RuntimeMode
 
-    if ctx.runtime_mode == RuntimeMode.DETERMINISTIC and not force:
-        return CompactionResult(compacted=False)
+    if ctx.runtime_mode == RuntimeMode.DETERMINISTIC and not (force or emergency):
+        return CompactionResult(False)
 
-    log = await ctx.store.read(ctx.session_id)
-    active = _filter_rolled_back(log)
-    profile = getattr(ctx.model, "profile", None) if threshold is None else None
-    threshold = threshold if threshold is not None else DEFAULT_AUTO_COMPACT_THRESHOLD
-    soft_tokens = profile.auto_compact_soft_tokens if profile is not None else None
-    if not force and not should_auto_compact(
-        active,
-        ctx.model.context_window,
-        threshold=threshold,
-        min_net_gain=min_net_gain,
-        soft_tokens=soft_tokens,
+    log = _filter_rolled_back(await ctx.store.read(ctx.session_id))
+    tools = tools_schema if tools_schema is not None else ctx.tools.schemas()
+    replay_source = getattr(ctx.model, "reasoning_replay_source", None)
+    messages = derive_messages(log, reasoning_replay_source=replay_source)
+    budget = context_budget(ctx, threshold)
+    prompt = estimate_prompt_tokens(log, messages, tools, model_id=ctx.model.model_id, replay_source=replay_source)
+    hard = prompt > budget.hard
+    if not (force or emergency or hard) and prompt < budget.soft:
+        return CompactionResult(False)
+
+    baseline = latest_compaction(log)
+    covered = covered_sequence(baseline)
+    previous = baseline.data if baseline else {}
+    previous_pin = previous.get("pinned_user_seq")
+    summary = str(previous.get("summary") or "")
+    pruned = _resolve_pruned_map(previous.get("pruned_calls"))
+    pruned_result_seqs = dict(previous.get("pruned_result_seqs") or {})
+    users = _real_users(log)
+    current_user = users[-1] if users else None
+    batches = _tool_batches(log, covered)
+    history_cut = _safe_cut(users[-2] - 1 if len(users) >= 2 else -1, batches)
+    if force and current_user is not None and not any(
+        covered < ev.seq <= history_cut and ev.type in (USER_MESSAGE, ASSISTANT_MESSAGE, TOOL_RESULT)
+        for ev in log
     ):
-        return CompactionResult(compacted=False)
+        history_cut = _safe_cut(current_user - 1, batches)
+        if history_cut <= covered or len(users) == 1:
+            if any(ev.seq > current_user and ev.type == TURN_END for ev in log):
+                history_cut = _safe_cut(log[-1].seq, batches)
 
-    covers_to_seq, existing_pruned, prev_summary = _latest_baseline(active)
-    boundary_seq = _safe_user_boundary(active, keep_recent_users=2)
-    if force and (
-        boundary_seq <= covers_to_seq
-        or not _has_compressible_dialogue(active, after_seq=covers_to_seq, up_to_seq=boundary_seq)
-    ):
-        # Manual /compact on 2-turn sessions: keep the latest user turn intact and compact earlier turn(s).
-        boundary_seq = _safe_user_boundary(active, keep_recent_users=1)
-    if boundary_seq <= covers_to_seq or not _has_compressible_dialogue(
-        active, after_seq=covers_to_seq, up_to_seq=boundary_seq
-    ):
-        return CompactionResult(compacted=False)
+    closed_current = [
+        batch for batch in batches
+        if current_user is not None and batch.start > current_user and batch.end is not None
+    ]
+    # Keep the most recent closed batch, plus every open batch and all its results.
+    intra_cut = -1
+    if len(closed_current) >= 2:
+        last_kept = closed_current[-1]
+        intra_cut = max(batch.end for batch in closed_current[:-1])
+        intra_cut = _safe_cut(min(intra_cut, last_kept.start - 1), batches)
 
-    # Tier L1: zero-LLM batch folding of verbose historical tool results.
-    l1_new, l1_saved = _collect_l1_candidates(
-        active,
-        covers_to_seq=covers_to_seq,
-        existing_pruned=existing_pruned,
-        boundary_seq=boundary_seq,
-    )
-    merged_pruned = {**existing_pruned, **l1_new}
-    prompt_tokens = _latest_prompt_tokens(active)
-    target_tokens = profile.auto_compact_target_tokens if profile is not None else None
-    if target_tokens is None:
-        target_tokens = int(ctx.model.context_window * max(0.5, threshold - 0.10))
+    initial_size = request_size(messages, tools)
+    current_size = initial_size
+    events: list[SessionEvent] = []
+    result = CompactionResult(False)
+    required_gain = 1 if emergency or hard else min_net_gain
+    keep_hint = keep_hint.strip()
+    fallback_l1 = None
 
-    use_l1_only = (
-        bool(l1_new)
-        and not keep_hint.strip()
-        and (
-            (not force and (prompt_tokens - l1_saved) <= target_tokens and l1_saved >= min_net_gain)
-            or (force and (prompt_tokens - l1_saved) <= target_tokens and l1_saved >= min_net_gain)
-        )
-    )
-
-    if use_l1_only:
-        ev = await ctx.store.append(
-            ctx.session_id,
-            COMPACTION_SUMMARY,
-            {
-                "covers_to_seq": covers_to_seq,
-                "pruned_calls": merged_pruned,
-                "summary": prev_summary,
-                "tier": "l1",
-                "estimated_saved_tokens": l1_saved,
-            },
-        )
+    async def publish(data: dict[str, Any], tier: Literal["l1", "l2"]) -> CompactionResult:
+        event = await ctx.store.append(ctx.session_id, COMPACTION_SUMMARY, data)
+        events.append(event)
+        log.append(event)
         return CompactionResult(
-            compacted=True,
-            tier="l1",
-            covers_to_seq=covers_to_seq,
-            pruned_calls=merged_pruned,
-            summary=prev_summary,
-            estimated_saved_tokens=l1_saved,
-            event=ev,
+            True, tier, data["covers_to_seq"], data["pruned_calls"], data["summary"],
+            data["estimated_saved_tokens"], tuple(events),
         )
 
-    # Tier L2: structured rolling summary up to safe user/message boundary.
-    transcript = _format_transcript_for_summary(
-        active,
-        after_seq=covers_to_seq,
-        up_to_seq=boundary_seq,
-        prev_summary=prev_summary,
+    def projected_size(data: dict[str, Any]) -> int:
+        seq = log[-1].seq + 1 if log else 0
+        candidate = [*log, SessionEvent(seq, COMPACTION_SUMMARY, 0, data)]
+        return request_size(derive_messages(candidate, reasoning_replay_source=replay_source), tools)
+
+    if not keep_hint:
+        folds, result_seqs = _l1_folds(batches, history_cut, current_user, pruned)
+        if folds:
+            l1_data = {
+                "covers_to_seq": covered, "pruned_calls": {**pruned, **folds},
+                "pruned_result_seqs": {**pruned_result_seqs, **result_seqs},
+                "summary": summary, "pinned_user_seq": previous_pin, "tier": "l1",
+            }
+            folded_size = projected_size(l1_data)
+            gain = current_size - folded_size
+            if gain >= required_gain:
+                l1_data["estimated_saved_tokens"] = gain
+                after_l1 = max(folded_size, prompt - gain)
+                if not force and (emergency or hard or history_cut <= covered or after_l1 <= budget.target):
+                    result = await publish(l1_data, "l1")
+                    current_size = folded_size
+                    pruned = l1_data["pruned_calls"]
+                    pruned_result_seqs = l1_data["pruned_result_seqs"]
+                    if emergency or hard:
+                        folded_messages = derive_messages(log, reasoning_replay_source=replay_source)
+                        folded_prompt = estimate_prompt_tokens(
+                            log, folded_messages, tools,
+                            model_id=ctx.model.model_id, replay_source=replay_source,
+                        )
+                        if folded_prompt <= budget.hard:
+                            return result
+                    elif after_l1 <= budget.target:
+                        return result
+                elif force and after_l1 <= budget.target:
+                    return await publish(l1_data, "l1")
+                else:
+                    fallback_l1 = l1_data
+
+    cutoff = max(history_cut, intra_cut if emergency or hard else -1)
+    if cutoff <= covered or not any(
+        covered < ev.seq <= cutoff and ev.type in (USER_MESSAGE, ASSISTANT_MESSAGE, TOOL_RESULT)
+        for ev in log
+    ):
+        return await publish(fallback_l1, "l1") if fallback_l1 else result
+
+    pinned = current_user if current_user is not None and current_user <= cutoff else None
+    l2_data = {
+        "covers_to_seq": cutoff, "pruned_calls": pruned, "pinned_user_seq": pinned,
+        "pruned_result_seqs": pruned_result_seqs,
+        "summary": "...", "tier": "l2", "keep_hint": keep_hint or None,
+    }
+    # A summary has framing overhead even before the model adds any content.
+    if not force and current_size - projected_size(l2_data) < required_gain:
+        return await publish(fallback_l1, "l1") if fallback_l1 else result
+
+    summary_reserve = min(1024, max(1, ctx.model.context_window // 8))
+    summary_messages = _summary_messages(
+        log, covered=covered, cutoff=cutoff, pinned=pinned, previous_pin=previous_pin,
+        previous_summary=summary, keep_hint=keep_hint,
+        input_budget=ctx.model.context_window - summary_reserve - budget.safety_margin,
     )
-    if not transcript.strip():
-        return CompactionResult(compacted=False)
+    if not summary_messages:
+        return await publish(fallback_l1, "l1") if fallback_l1 else result
+    usage_turn = turn_id or uuid.uuid4().hex
+    mode_epoch_id = ctx.metadata.get("mode_epoch_id") if turn_id else None
 
-    user_prompt = f"Transcript to compact (through seq={boundary_seq}):\n\n{transcript}"
-    if keep_hint.strip():
-        user_prompt += f"\n\n[User Retention Instruction — MUST PRESERVE]\n{keep_hint.strip()}"
+    async def record_failure(error: LLMError) -> None:
+        events.append(await ctx.store.append(
+            ctx.session_id, LLM_USAGE, make_failed_llm_usage_data(
+                error, model_id=ctx.model.model_id, turn_id=usage_turn,
+                purpose="compaction", mode_epoch_id=mode_epoch_id,
+            ),
+        ))
 
-    summary_res = await ctx.model.complete(
-        [
-            {"role": "system", "content": _load_compaction_prompt()},
-            {"role": "user", "content": user_prompt},
-        ],
-        max_tokens=1024,
+    try:
+        response = await ctx.model.complete(summary_messages, max_tokens=summary_reserve)
+    except asyncio.CancelledError:
+        await record_failure(LLMError("Summary request interrupted", kind="interrupted"))
+        raise
+    except LLMError as error:
+        await record_failure(error)
+        if force:
+            raise
+        if fallback_l1:
+            return await publish(fallback_l1, "l1")
+        return CompactionResult(
+            result.compacted, result.tier, result.covers_to_seq, result.pruned_calls,
+            result.summary, result.estimated_saved_tokens, tuple(events), error,
+        )
+
+    usage = await ctx.store.append(
+        ctx.session_id, LLM_USAGE,
+        make_llm_usage_data(
+            response, model_id=ctx.model.model_id, turn_id=usage_turn,
+            purpose="compaction", mode_epoch_id=mode_epoch_id,
+        ),
     )
-    summary_text = summary_res.content.strip()
-    if not summary_text:
-        return CompactionResult(compacted=False)
-
-    before_tokens = estimate_tokens(transcript)
-    after_tokens = estimate_tokens(summary_text)
-    saved = max(0, before_tokens - after_tokens) + l1_saved
-
-    ev = await ctx.store.append(
-        ctx.session_id,
-        COMPACTION_SUMMARY,
-        {
-            "covers_to_seq": boundary_seq,
-            "pruned_calls": merged_pruned,
-            "summary": summary_text,
-            "tier": "l2",
-            "keep_hint": keep_hint.strip() or None,
-            "estimated_saved_tokens": saved,
-        },
-    )
+    events.append(usage)
+    log.append(usage)
+    l2_data["summary"] = response.content.strip()
+    after = projected_size(l2_data)
+    if l2_data["summary"] and (force or current_size - after >= required_gain):
+        l2_data["estimated_saved_tokens"] = max(0, initial_size - after)
+        return await publish(l2_data, "l2")
+    if fallback_l1:
+        return await publish(fallback_l1, "l1")
     return CompactionResult(
-        compacted=True,
-        tier="l2",
-        covers_to_seq=boundary_seq,
-        pruned_calls=merged_pruned,
-        summary=summary_text,
-        estimated_saved_tokens=saved,
-        event=ev,
+        result.compacted, result.tier, result.covers_to_seq, result.pruned_calls,
+        result.summary, result.estimated_saved_tokens, tuple(events),
     )

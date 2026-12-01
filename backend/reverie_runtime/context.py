@@ -9,6 +9,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .events import UsagePurpose
 from .protocols import EventStore, KnowledgeRetriever, ModelAdapter, Sandbox, ToolExecutor
 
 if TYPE_CHECKING:
@@ -66,6 +67,7 @@ class RuntimeContext:
     hooks: HookBus | None = None
     corpus_fingerprint: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    usage_purpose: UsagePurpose = "step"
 
     def __post_init__(self) -> None:
         self.workspace_root = Path(self.workspace_root).resolve()

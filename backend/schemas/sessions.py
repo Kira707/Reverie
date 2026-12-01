@@ -221,6 +221,8 @@ class TurnTraceBlockOut(BaseModel):
 
 class TurnTraceOut(BaseModel):
     session_id: uuid.UUID
+    schema_status: Literal["available", "unavailable"] = "unavailable"
+    effective_tools: list[dict[str, Any]] = Field(default_factory=list)
     turn_index: int
     user_seq: int
     model_id: str = ""
@@ -246,6 +248,8 @@ class PromptBlockOut(BaseModel):
 
 class StructuredPromptViewOut(BaseModel):
     session_id: uuid.UUID
+    schema_status: Literal["available", "unavailable"] = "unavailable"
+    effective_tools: list[dict[str, Any]] = Field(default_factory=list)
     messages: list[dict[str, Any]]
     blocks: list[PromptBlockOut]
     total_estimated_tokens: int

@@ -33,14 +33,17 @@ from ..events import (
     TURN_START,
     USER_MESSAGE,
     SessionEvent,
+    make_context_injected_data,
+    make_failed_llm_usage_data,
+    make_llm_usage_data,
     make_tool_result_data,
     make_user_message_data,
 )
 from ..llm._streaming import RETRYABLE_STATUS_CODES, transport_error
 from ..llm.types import LLMDelta, LLMError, LLMResult, LLMToolCall
 from ..protocols import ToolContext, ToolOutput
-from ..session.compaction import compact_session
-from ..session.projection import _filter_rolled_back, derive_messages
+from ..session.compaction import compact_session, context_budget, estimate_prompt_tokens, request_size
+from ..session.projection import _filter_rolled_back, derive_messages, latest_snapshot
 from .hooks import HookBus, make_default_hook_bus
 from .modes import (
     GoalCircuitBreakerTripped,
@@ -68,21 +71,17 @@ async def _append_yield(
     return await ctx.store.append(ctx.session_id, ev_type, data)
 
 
-def _needs_config_snapshot(log: list[SessionEvent], ctx: RuntimeContext) -> bool:
-    active = _filter_rolled_back(log)
-    latest: SessionEvent | None = None
-    for ev in active:
-        if ev.type == CONFIG_SNAPSHOT:
-            latest = ev
-    current_prompt = ctx.effective_system_prompt()
-    current_hash = ctx.tools.tools_hash()
-    if latest is None:
-        return True
-    return (
-        latest.data.get("system_prompt") != current_prompt
-        or latest.data.get("tools_hash") != current_hash
-        or latest.data.get("mode") != ctx.execution_mode
-    )
+async def _append_injections(ctx: RuntimeContext, injections: list[dict[str, Any]]) -> list[SessionEvent]:
+    entries = []
+    for injection in injections:
+        data = make_context_injected_data(
+            str(injection.get("source") or "context"),
+            str(injection.get("key") or ""),
+            str(injection.get("content") or ""),
+            revoked=bool(injection.get("revoked")),
+        )
+        entries.append((CONTEXT_INJECTED, data))
+    return await ctx.store.append_many(ctx.session_id, entries) if entries else []
 
 
 async def _is_interrupted(ctx: RuntimeContext) -> bool:
@@ -218,7 +217,7 @@ async def _execute_tool_calls(
                     ev_inj = await _append_yield(
                         ctx,
                         CONTEXT_INJECTED,
-                        {"source": "mode", "key": new_mode, "content": instructions},
+                        make_context_injected_data("mode", new_mode, instructions),
                     )
                     yield ("event", ev_inj)
 
@@ -267,14 +266,23 @@ async def _append_turn_end(
 
 
 class _LLMRetryInterrupted(Exception):
-    pass
+    def __init__(self, phase: str = "retry") -> None:
+        self.phase = phase
 
 
 async def _stream_with_retry(
-    ctx: RuntimeContext, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
-) -> AsyncIterator[LLMDelta]:
+    ctx: RuntimeContext, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+    *, turn_id: str, request_seq: int,
+) -> AsyncIterator[LLMDelta | SessionEvent]:
+    async def record_failure(error: LLMError) -> SessionEvent:
+        return await _append_yield(ctx, LLM_USAGE, make_failed_llm_usage_data(
+            error, model_id=ctx.model.model_id, turn_id=turn_id, purpose=ctx.usage_purpose,
+            mode_epoch_id=ctx.metadata.get("mode_epoch_id"), request_seq=request_seq,
+        ))
+
     for attempt in range(_MAX_LLM_RETRIES + 1):
         semantic_started = False
+        finished = False
         try:
             stream = ctx.model.stream(
                 messages, tools=tools or None, overrides=ctx.model_overrides or None
@@ -284,8 +292,13 @@ async def _stream_with_retry(
                     semantic_started |= bool(
                         delta.content_delta or delta.reasoning_delta or delta.tool_delta
                     )
+                    finished = delta.result is not None
+                    if not finished and await _is_interrupted(ctx):
+                        finished = True
+                        yield await record_failure(LLMError("Model request interrupted", kind="interrupted"))
+                        raise _LLMRetryInterrupted("stream")
                     yield delta
-                    if delta.result is not None:
+                    if finished:
                         return
                 raise LLMError(
                     "Model stream ended without final LLMResult",
@@ -296,12 +309,17 @@ async def _stream_with_retry(
                 close = getattr(stream, "aclose", None)
                 if close is not None:
                     await close()
+        except (GeneratorExit, asyncio.CancelledError):
+            if not finished:
+                await record_failure(LLMError("Model request interrupted", kind="interrupted"))
+            raise
         except (LLMError, httpx.TransportError, ConnectionError) as exc:
             error = (
                 exc if isinstance(exc, LLMError) else transport_error(exc, started=semantic_started)
             )
             error.semantic_output_started |= semantic_started
-            retryable = (
+            yield await record_failure(error)
+            retryable = error.kind != "context_overflow" and (
                 error.status_code in RETRYABLE_STATUS_CODES
                 or error.kind in ("rate_limit", "transient")
             )
@@ -337,27 +355,6 @@ async def _run_steps(
                 yield ev
             return
 
-        # Passive cache-aware compaction when live prompt_tokens exceed threshold (disabled in DETERMINISTIC).
-        if ctx.runtime_mode == RuntimeMode.LIVE and ctx.metadata.get("auto_compact", True):
-            comp = await compact_session(ctx)
-            if comp.compacted and comp.event is not None:
-                yield comp.event
-
-        log = await ctx.store.read(ctx.session_id)
-
-        if _needs_config_snapshot(log, ctx):
-            snap = await _append_yield(
-                ctx,
-                CONFIG_SNAPSHOT,
-                {
-                    "system_prompt": ctx.effective_system_prompt(),
-                    "tools_hash": ctx.tools.tools_hash(),
-                    "mode": ctx.execution_mode,
-                },
-            )
-            yield snap
-            log.append(snap)
-
         ev_step_start = await _append_yield(ctx, STEP_START, {"step": step})
         yield ev_step_start
         try:
@@ -381,9 +378,114 @@ async def _run_steps(
             return
 
         replay_source = getattr(ctx.model, "reasoning_replay_source", None)
-        messages = derive_messages(log, reasoning_replay_source=replay_source)
-        tools_schema = ctx.tools.schemas()
+        profile = getattr(ctx.model, "profile", None)
+        tools_schema = ctx.tools.schemas() if getattr(profile, "supports_tools", True) else []
+        snapshot_data = {
+            "system_prompt": ctx.effective_system_prompt(),
+            "tools_hash": ctx.tools.tools_hash(),
+            "effective_tools": tools_schema,
+            "mode": ctx.execution_mode,
+            "model_id": ctx.model.model_id,
+            "context_window": ctx.model.context_window,
+        }
+        if replay_source:
+            snapshot_data["reasoning_replay_source"] = replay_source
+        if "skills_catalogue" in ctx.metadata:
+            snapshot_data["skills_catalogue"] = ctx.metadata["skills_catalogue"]
+        log = await ctx.store.read(ctx.session_id)
+        snapshot = latest_snapshot(_filter_rolled_back(log))
+        if snapshot is None or snapshot.data != snapshot_data:
+            log.append(await _append_yield(ctx, CONFIG_SNAPSHOT, snapshot_data))
+            yield log[-1]
 
+        budget = context_budget(ctx)
+
+        async def refresh_injections() -> list[SessionEvent]:
+            user = next((
+                ev for ev in reversed(_filter_rolled_back(log))
+                if ev.type == USER_MESSAGE and not ev.data.get("is_synthetic")
+            ), None)
+            if user is None:
+                return []
+            injections = await hooks.emit_context_refresh(ctx, str(user.data.get("content") or ""))
+            return await _append_injections(ctx, injections)
+
+        def estimate(messages: list[dict[str, Any]]) -> int:
+            return estimate_prompt_tokens(
+                log, messages, tools_schema, model_id=ctx.model.model_id, replay_source=replay_source
+            )
+
+        async def requests() -> AsyncIterator[LLMDelta | SessionEvent]:
+            nonlocal log, request_seq
+            if step == start_step and start_step > 0:
+                for event in await refresh_injections():
+                    log.append(event)
+                    yield event
+            messages = derive_messages(log, reasoning_replay_source=replay_source)
+            prompt_tokens = estimate(messages)
+            if ctx.runtime_mode == RuntimeMode.LIVE and (
+                prompt_tokens > budget.hard
+                or (ctx.metadata.get("auto_compact", True) and prompt_tokens >= budget.soft)
+            ):
+                comp = await compact_session(ctx, turn_id=turn_id, tools_schema=tools_schema)
+                for event in comp.events:
+                    log.append(event)
+                    yield event
+                if comp.tier == "l2":
+                    for event in await refresh_injections():
+                        log.append(event)
+                        yield event
+                messages = derive_messages(log, reasoning_replay_source=replay_source)
+                prompt_tokens = estimate(messages)
+                if comp.error is not None and prompt_tokens > budget.hard:
+                    raise LLMError(
+                        f"Context compaction failed: {comp.error}", kind="context_overflow"
+                    ) from comp.error
+
+            for attempt in range(2):
+                if prompt_tokens > budget.hard and ctx.runtime_mode == RuntimeMode.LIVE:
+                    raise LLMError(
+                        f"Estimated prompt exceeds the hard input budget ({budget.hard} tokens)",
+                        kind="context_overflow",
+                    )
+                if await _is_interrupted(ctx):
+                    raise _LLMRetryInterrupted
+                request_seq = log[-1].seq
+                try:
+                    async with aclosing(_stream_with_retry(
+                        ctx, messages, tools_schema, turn_id=turn_id, request_seq=request_seq
+                    )) as stream:
+                        async for item in stream:
+                            yield item
+                    return
+                except LLMError as exc:
+                    if (
+                        exc.kind != "context_overflow" or exc.semantic_output_started or attempt
+                        or ctx.runtime_mode != RuntimeMode.LIVE
+                    ):
+                        raise
+                    original_size = request_size(messages, tools_schema)
+                    log = await ctx.store.read(ctx.session_id)
+                    comp = await compact_session(
+                        ctx, emergency=True, turn_id=turn_id, tools_schema=tools_schema
+                    )
+                    for event in comp.events:
+                        log.append(event)
+                        yield event
+                    if comp.tier == "l2":
+                        for event in await refresh_injections():
+                            log.append(event)
+                            yield event
+                    messages = derive_messages(log, reasoning_replay_source=replay_source)
+                    prompt_tokens = estimate(messages)
+                    if request_size(messages, tools_schema) >= original_size:
+                        detail = f": {comp.error}" if comp.error else ""
+                        raise LLMError(
+                            f"No smaller request available after context overflow{detail}",
+                            kind="context_overflow", status_code=exc.status_code,
+                        ) from exc
+
+        request_seq = log[-1].seq
         pending_c: list[str] = []
         pending_r: list[str] = []
         last_flush = time.monotonic()
@@ -404,15 +506,11 @@ async def _run_steps(
             )
 
         try:
-            async with aclosing(_stream_with_retry(ctx, messages, tools_schema)) as stream:
+            async with aclosing(requests()) as stream:
                 async for delta in stream:
-                    if await _is_interrupted(ctx):
-                        for ev_chunk in await _flush_chunks():
-                            yield ev_chunk
-                        async for ev in _emit_interrupted(ctx, turn_id, f"step_{step}_stream"):
-                            yield ev
-                        return
-
+                    if isinstance(delta, SessionEvent):
+                        yield delta
+                        continue
                     if delta.result is not None:
                         final_result = delta.result
                         break
@@ -429,15 +527,15 @@ async def _run_steps(
                         for ev_chunk in await _flush_chunks():
                             yield ev_chunk
 
-            for ev_chunk in await _flush_chunks():
-                yield ev_chunk
             if final_result is None:
                 raise LLMError(
                     "Model stream ended without final LLMResult", kind="incomplete_stream"
                 )
-        except _LLMRetryInterrupted:
+        except _LLMRetryInterrupted as exc:
+            for ev_chunk in await _flush_chunks():
+                yield ev_chunk
             yield await _append_step_end(ctx, step, stopped=True)
-            async for ev in _emit_interrupted(ctx, turn_id, f"step_{step}_retry"):
+            async for ev in _emit_interrupted(ctx, turn_id, f"step_{step}_{exc.phase}"):
                 yield ev
             return
         except LLMError as exc:
@@ -463,40 +561,28 @@ async def _run_steps(
             yield ev_end
             return
 
-        ev_msg = await _append_yield(
-            ctx,
-            ASSISTANT_MESSAGE,
-            {
-                "content": final_result.content,
-                "reasoning": final_result.reasoning,
-                **(
-                    {
-                        "reasoning_content": final_result.reasoning,
-                        "reasoning_replay_source": replay_source,
-                    }
-                    if replay_source and final_result.reasoning
-                    else {}
-                ),
-                "tool_calls": [tc.to_openai_dict() for tc in final_result.tool_calls],
-                "finish_reason": final_result.finish_reason,
-            },
+        message_data = {
+            "content": final_result.content,
+            "reasoning": final_result.reasoning,
+            "tool_calls": [tc.to_openai_dict() for tc in final_result.tool_calls],
+            "finish_reason": final_result.finish_reason,
+        }
+        if replay_source and final_result.reasoning:
+            message_data["reasoning_content"] = final_result.reasoning
+            message_data["reasoning_replay_source"] = replay_source
+        usage_data = make_llm_usage_data(
+            final_result, model_id=ctx.model.model_id, turn_id=turn_id,
+            mode_epoch_id=ctx.metadata.get("mode_epoch_id"), request_seq=request_seq,
+            purpose=ctx.usage_purpose,
         )
-        yield ev_msg
-
-        usage = final_result.usage
-        ev_usage = await _append_yield(
-            ctx,
-            LLM_USAGE,
-            {
-                "model": final_result.model or ctx.model.model_id,
-                "prompt_tokens": usage.prompt_tokens,
-                "completion_tokens": usage.completion_tokens,
-                "cached_tokens": usage.cached_tokens,
-                "total_tokens": usage.total_tokens,
-                "cost_usd": usage.cost_usd,
-            },
-        )
-        yield ev_usage
+        entries = []
+        if pending_c or pending_r:
+            entries.append((ASSISTANT_CHUNK, {
+                "delta": "".join(pending_c), "reasoning_delta": "".join(pending_r),
+            }))
+        entries.extend([(ASSISTANT_MESSAGE, message_data), (LLM_USAGE, usage_data)])
+        for event in await ctx.store.append_many(ctx.session_id, entries):
+            yield event
 
         if final_result.tool_calls:
             batch_status = "completed"
@@ -577,18 +663,8 @@ async def run_turn(
     )
     yield ev_turn_start
 
-    injections = await hooks.emit_pre_turn(ctx, user_text)
-    for inj in injections:
-        ev_inj = await _append_yield(
-            ctx,
-            CONTEXT_INJECTED,
-            {
-                "source": str(inj.get("source") or "context"),
-                "key": str(inj.get("key") or ""),
-                "content": str(inj.get("content") or ""),
-            },
-        )
-        yield ev_inj
+    for event in await _append_injections(ctx, await hooks.emit_pre_turn(ctx, user_text)):
+        yield event
 
     async for ev in _run_steps(ctx, hooks, turn_id, start_step=0):
         yield ev

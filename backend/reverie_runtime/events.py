@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import time
+import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from .llm.types import LLMError, LLMResult
+
+UsagePurpose = Literal["step", "compaction", "subagent", "goal_report"]
 
 # --- 1. Session lifecycle ---
 SESSION_START = "session/start"
@@ -137,6 +144,70 @@ def make_user_message_data(
         "attachments": list(attachments or []),
         "is_synthetic": bool(is_synthetic),
     }
+
+
+def context_content_hash(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+
+
+def make_context_injected_data(
+    source: str, key: str, content: str, *, revoked: bool = False
+) -> dict[str, Any]:
+    data = {
+        "source": source,
+        "key": key,
+        "content": content,
+        "content_hash": context_content_hash(content),
+    }
+    if revoked:
+        data["revoked"] = True
+    return data
+
+
+def make_llm_usage_data(
+    result: LLMResult,
+    *,
+    model_id: str,
+    turn_id: str,
+    purpose: UsagePurpose,
+    mode_epoch_id: str | None = None,
+    request_seq: int | None = None,
+) -> dict[str, Any]:
+    usage = result.usage
+    return {
+        "usage_id": uuid.uuid4().hex,
+        "turn_id": turn_id,
+        "mode_epoch_id": mode_epoch_id,
+        "purpose": purpose,
+        "model": result.model or model_id,
+        "model_id": model_id,
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "cached_tokens": usage.cached_tokens,
+        "total_tokens": usage.total_tokens or usage.prompt_tokens + usage.completion_tokens,
+        "cost_usd": usage.cost_usd,
+        "request_seq": request_seq,
+    }
+
+
+def make_failed_llm_usage_data(
+    error: LLMError,
+    *,
+    model_id: str,
+    turn_id: str,
+    purpose: UsagePurpose,
+    mode_epoch_id: str | None = None,
+    request_seq: int | None = None,
+) -> dict[str, Any]:
+    from .llm.types import LLMResult, LLMUsage
+
+    data = make_llm_usage_data(
+        LLMResult(content="", usage=error.usage or LLMUsage()),
+        model_id=model_id, turn_id=turn_id, purpose=purpose,
+        mode_epoch_id=mode_epoch_id, request_seq=request_seq,
+    )
+    data.update(failed=True, usage_available=error.usage is not None, error_kind=error.kind)
+    return data
 
 
 def make_tool_result_data(

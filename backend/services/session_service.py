@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -36,11 +37,13 @@ from backend.reverie_runtime.llm.profiles import (
 from backend.reverie_runtime.loop.modes import GoalContract, compute_goal_progress
 from backend.reverie_runtime.loop.runner import load_default_system_prompt
 from backend.reverie_runtime.session.compaction import compact_session as run_compaction
+from backend.reverie_runtime.session.compaction import latest_main_usage
 from backend.reverie_runtime.session.projection import (
     _filter_rolled_back,
     build_structured_prompt_view,
     build_turn_trace,
     list_session_turns,
+    unique_usage,
 )
 from backend.reverie_runtime.tools import build_default_registry
 from backend.schemas.auth import QuotaOut
@@ -94,6 +97,17 @@ def _compute_task_state(sess: Session) -> SessionTaskState:
     if sess.has_unread:
         return "unread"
     return "idle"
+
+
+def _total_tokens(data: dict[str, Any]) -> int:
+    return int(data.get("total_tokens") or (
+        int(data.get("prompt_tokens") or 0) + int(data.get("completion_tokens") or 0)
+    ))
+
+
+def _sum_usage_tokens(log: Iterable[SessionEvent]) -> int:
+    seen: set[str] = set()
+    return sum(_total_tokens(ev.data) for ev in log if ev.type == LLM_USAGE and unique_usage(ev.data, seen))
 
 
 def _derive_reconciled_status(log: list[SessionEvent]) -> str:
@@ -260,19 +274,13 @@ class SessionService:
         token_totals: dict[uuid.UUID, int] = defaultdict(int)
         user_texts: dict[uuid.UUID, list[str]] = defaultdict(list)
 
+        seen_usage: dict[uuid.UUID, set[str]] = defaultdict(set)
         for sid, ev_type, data in ev_rows:
             payload = data or {}
             if ev_type == STEP_START:
                 step_counts[sid] += 1
-            elif ev_type == LLM_USAGE:
-                total = int(
-                    payload.get("total_tokens")
-                    or (
-                        int(payload.get("prompt_tokens") or 0)
-                        + int(payload.get("completion_tokens") or 0)
-                    )
-                )
-                token_totals[sid] += total
+            elif ev_type == LLM_USAGE and unique_usage(payload, seen_usage[sid]):
+                token_totals[sid] += _total_tokens(payload)
             elif ev_type == USER_MESSAGE and q:
                 user_texts[sid].append(str(payload.get("content") or ""))
 
@@ -367,7 +375,7 @@ class SessionService:
         await db.refresh(sess)
         log = await self._store.read(str(sess.id))
         steps = sum(1 for e in log if e.type == STEP_START)
-        tokens = sum(int(e.data.get("total_tokens") or 0) for e in log if e.type == LLM_USAGE)
+        tokens = _sum_usage_tokens(log)
         return self._to_session_out(sess, step_count=steps, total_tokens=tokens)
 
     async def mark_read(
@@ -409,18 +417,11 @@ class SessionService:
         user_id: uuid.UUID,
         sess: Session,
     ) -> tuple[SessionUsageSummary, int, int, int, int]:
-        child_ids = list(
-            (
-                await db.execute(
-                    select(Session.id).where(
-                        Session.parent_id == sess.id, Session.user_id == user_id
-                    )
-                )
-            )
-            .scalars()
-            .all()
+        tree = select(Session.id).where(Session.id == sess.id).cte(recursive=True)
+        tree = tree.union(
+            select(Session.id).join(tree, Session.parent_id == tree.c.id).where(Session.user_id == user_id)
         )
-        all_ids = [sess.id, *child_ids]
+        all_ids = list((await db.execute(select(tree.c.id))).scalars())
 
         rows = (
             await db.execute(
@@ -437,6 +438,8 @@ class SessionService:
         cost_usd = 0.0
         latest_seq = -1
 
+        seen_tree: set[str] = set()
+        seen_own: set[str] = set()
         for sid, seq, ev_type, data in rows:
             if sid == sess.id and seq > latest_seq:
                 latest_seq = seq
@@ -446,17 +449,19 @@ class SessionService:
                 if sid == sess.id:
                     own_steps += 1
             elif ev_type == LLM_USAGE:
+                tt = _total_tokens(payload)
+                if sid == sess.id and unique_usage(payload, seen_own):
+                    own_tokens += tt
+                if not unique_usage(payload, seen_tree):
+                    continue
                 pt = int(payload.get("prompt_tokens") or 0)
                 ct = int(payload.get("completion_tokens") or 0)
                 ca = int(payload.get("cached_tokens") or 0)
-                tt = int(payload.get("total_tokens") or (pt + ct))
                 prompt_t += pt
                 completion_t += ct
                 cached_t += ca
                 total_t += tt
                 cost_usd += float(payload.get("cost_usd") or 0.0)
-                if sid == sess.id:
-                    own_tokens += tt
 
         cache_rate = round(cached_t / prompt_t, 4) if prompt_t > 0 else 0.0
         usage = SessionUsageSummary(
@@ -467,7 +472,7 @@ class SessionService:
             cache_hit_rate=cache_rate,
             cost_usd=round(cost_usd, 8),
             step_count=step_c,
-            child_session_count=len(child_ids),
+            child_session_count=len(all_ids) - 1,
         )
         return usage, own_steps, own_tokens, latest_seq, cached_t
 
@@ -547,22 +552,16 @@ class SessionService:
         )
         usage, _, _, _, _ = await self._collect_session_metrics(db, user_id, sess)
         log = await self._store.read(str(sess.id))
-        registry = build_default_registry()
-        view = build_structured_prompt_view(log, tools_schema=registry.schemas())
+        view = build_structured_prompt_view(log)
 
         provider_id, model_id, profile = await self._session_model_profile(db, sess, quota_service)
         effort = (sess.model_overrides_json or {}).get("thinking_effort")
         if effort not in ("off", "low", "medium", "high"):
             effort = None
 
-        # Prefer latest live prompt_tokens when available, else estimated projected tokens.
-        latest_prompt = 0
-        latest_cached = 0
-        for ev in reversed(log):
-            if ev.type == LLM_USAGE:
-                latest_prompt = int(ev.data.get("prompt_tokens") or 0)
-                latest_cached = int(ev.data.get("cached_tokens") or 0)
-                break
+        anchor = latest_main_usage(_filter_rolled_back(log))
+        latest_prompt = int(anchor.data["prompt_tokens"]) if anchor else 0
+        latest_cached = int(anchor.data.get("cached_tokens") or 0) if anchor else 0
 
         used_tokens = latest_prompt if latest_prompt > 0 else int(view["total_estimated_tokens"])
         limit_tokens = profile.context_window
@@ -701,17 +700,17 @@ class SessionService:
         records = [
             SessionEventRecord(
                 session_id=cloned.id,
-                seq=idx,
+                seq=ev.seq,
                 type=ev.type,
                 time_ms=ev.time_ms,
                 data=dict(ev.data),
             )
-            for idx, ev in enumerate(copied_events)
+            for ev in copied_events
         ]
         records.append(
             SessionEventRecord(
                 session_id=cloned.id,
-                seq=len(copied_events),
+                seq=copied_events[-1].seq + 1 if copied_events else 0,
                 type=SESSION_FORKED,
                 time_ms=now_ms(),
                 data={"from_session_id": str(source.id), "at_seq": at_seq, "kind": kind},
@@ -722,11 +721,7 @@ class SessionService:
         await db.refresh(cloned)
 
         step_count = sum(1 for ev in copied_events if ev.type == STEP_START)
-        total_tokens = sum(
-            int(ev.data.get("total_tokens") or 0)
-            for ev in copied_events
-            if ev.type == LLM_USAGE
-        )
+        total_tokens = _sum_usage_tokens(copied_events)
         return self._to_session_out(cloned, step_count=step_count, total_tokens=total_tokens)
 
     async def compact_session(
@@ -748,7 +743,7 @@ class SessionService:
         ov = sess.model_overrides_json or {}
         eff_provider = provider_id or ov.get("provider_id")
         eff_model = model_id or ov.get("model_id") or ov.get("model")
-        adapter = await turn_manager.build_model_adapter(
+        adapter, creds = await turn_manager.build_model_adapter(
             db,
             user_id,
             provider_id=str(eff_provider) if eff_provider else None,
@@ -759,7 +754,7 @@ class SessionService:
             session_id=str(sess.id),
             project_id=str(sess.project_id),
             workspace_root=turn_manager.workspace_dir(sess.project_id),
-            store=self._store,
+            store=turn_manager.metered_store(user_id, creds),
             model=adapter,
             tools=build_default_registry(),
             system_prompt=load_default_system_prompt(),
@@ -828,8 +823,7 @@ class SessionService:
     ) -> TurnTraceOut:
         sess = await self.get_owned_session(db, user_id, session_id)
         log = await self._store.read(str(sess.id))
-        registry = build_default_registry()
-        trace = build_turn_trace(log, turn_index, tools_schema=registry.schemas())
+        trace = build_turn_trace(log, turn_index)
         if trace is None:
             raise NotFoundError(f"Turn {turn_index} not found in session")
         return TurnTraceOut(
@@ -844,6 +838,8 @@ class SessionService:
             cache_hit_rate=trace["cache_hit_rate"],
             cost_usd=trace["cost_usd"],
             blocks=[TurnTraceBlockOut(**b) for b in trace["blocks"]],
+            schema_status=trace["schema_status"],
+            effective_tools=trace["effective_tools"],
         )
 
     async def get_prompt_view(
@@ -856,8 +852,7 @@ class SessionService:
     ) -> StructuredPromptViewOut:
         sess = await self.get_owned_session(db, user_id, session_id)
         log = await self._store.read(str(sess.id))
-        registry = build_default_registry()
-        view = build_structured_prompt_view(log, tools_schema=registry.schemas())
+        view = build_structured_prompt_view(log)
 
         _, _, profile = await self._session_model_profile(db, sess, quota_service)
         return StructuredPromptViewOut(
@@ -866,5 +861,7 @@ class SessionService:
             blocks=[PromptBlockOut(**b) for b in view["blocks"]],
             total_estimated_tokens=view["total_estimated_tokens"],
             cached_prefix_tokens=view["cached_prefix_tokens"],
-            context_window=profile.context_window,
+            context_window=view["context_window"] or profile.context_window,
+            schema_status=view["schema_status"],
+            effective_tools=view["effective_tools"],
         )

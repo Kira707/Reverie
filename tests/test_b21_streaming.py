@@ -170,7 +170,10 @@ async def test_pre_semantic_failures_retry_same_request(tmp_path, monkeypatch, f
 
     assert len(requests) == 2 and requests[0] == requests[1]
     assert [event.type for event in events].count(ASSISTANT_MESSAGE) == 1
-    assert [event.type for event in events].count(LLM_USAGE) == 1
+    calls = [event.data for event in events if event.type == LLM_USAGE]
+    assert len(calls) == len({call["usage_id"] for call in calls}) == 2
+    assert calls[0]["failed"] and not calls[0]["usage_available"]
+    assert not calls[1].get("failed")
     assert [event.type for event in events].count(STEP_END) == 1
     assert all(event.type != AGENT_ERROR for event in events)
 
@@ -252,7 +255,9 @@ async def test_semantic_output_blocks_retry_and_persists_terminal_events(tmp_pat
     assert [event.type for event in events[-3:]] == [AGENT_ERROR, STEP_END, TURN_END]
     assert events[-3].data["semantic_output_started"]
     assert events[-1].data["stop_reason"] == "error"
-    assert not {ASSISTANT_MESSAGE, TOOL_CALL, LLM_USAGE}.intersection(event.type for event in events)
+    assert not {ASSISTANT_MESSAGE, TOOL_CALL}.intersection(event.type for event in events)
+    calls = [event.data for event in events if event.type == LLM_USAGE]
+    assert len(calls) == 1 and calls[0]["failed"]
     if output in ("content", "reasoning", "reset_after_content"):
         chunk = next(event for event in events if event.type == ASSISTANT_CHUNK)
         assert chunk.data["reasoning_delta" if output == "reasoning" else "delta"] == "partial"
@@ -416,7 +421,9 @@ async def test_1m_profile_drives_soft_compaction_and_hysteresis(tmp_path, monkey
     monkeypatch.setattr(model, "complete", summarize)
     ctx = _runtime(tmp_path, model, runtime_mode=RuntimeMode.LIVE)
     await ctx.store.append_many(ctx.session_id, [
+        ("config/snapshot", {"effective_tools": ctx.tools.schemas()}),
         (USER_MESSAGE, {"content": "old"}),
+        (ASSISTANT_MESSAGE, {"tool_calls": [{"id": "old-call", "name": "read"}]}),
         (TOOL_RESULT, {"tool_call_id": "old-call", "name": "read", "content": " word" * words}),
         (USER_MESSAGE, {"content": "recent"}),
         (USER_MESSAGE, {"content": "latest"}),

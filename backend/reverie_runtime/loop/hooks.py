@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..context_engine.injector import ContextInjectionEngine
 from ..llm.types import LLMResult, LLMToolCall
 from ..protocols import ToolOutput
 from ..sandbox.workspace import contained_path
@@ -75,6 +76,13 @@ class HookBus:
             items = await fn(ctx, user_text)
             if items:
                 injections.extend(items)
+        return injections
+
+    async def emit_context_refresh(self, ctx: RuntimeContext, user_text: str) -> list[dict[str, Any]]:
+        injections = []
+        for fn in self._pre_turn:
+            if isinstance(fn, ContextInjectionEngine):
+                injections.extend(await fn(ctx, user_text))
         return injections
 
     async def emit_pre_step(self, ctx: RuntimeContext, step: int) -> None:

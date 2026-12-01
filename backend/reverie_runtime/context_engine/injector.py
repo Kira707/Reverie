@@ -6,8 +6,8 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..events import CONTEXT_INJECTED
-from ..session.projection import _filter_rolled_back
+from ..events import CONTEXT_INJECTED, context_content_hash, make_context_injected_data
+from ..session.projection import _filter_rolled_back, covered_sequence, latest_compaction
 from .presets import LorebookEntry
 from .skills import DEFAULT_SKILLS_DIR, SkillRecord, scan_skills
 
@@ -59,59 +59,62 @@ class ContextInjectionEngine:
         self._max_per_turn = max(1, max_injections_per_turn)
 
     async def __call__(self, ctx: RuntimeContext, user_text: str) -> list[dict[str, Any]]:
-        if not user_text.strip():
-            return []
-
-        # Deduplicate against already-active injections in the current session log.
-        log = await ctx.store.read(ctx.session_id)
-        active = _filter_rolled_back(log)
-        already_injected: set[tuple[str, str]] = {
-            (str(ev.data.get("source") or ""), str(ev.data.get("key") or ""))
+        active = _filter_rolled_back(await ctx.store.read(ctx.session_id))
+        covered = covered_sequence(latest_compaction(active))
+        visible = {
+            (ev.data.get("source"), ev.data.get("key")): ev.data
             for ev in active
-            if ev.type == CONTEXT_INJECTED
+            if ev.type == CONTEXT_INJECTED and ev.seq > covered
         }
 
-        injections: list[dict[str, Any]] = []
+        if not self._auto_inject_skills:
+            skills = ()
+        elif self._resolved_skills is not None:
+            skills = self._resolved_skills
+        elif self._skills_dir is not None:
+            skills = scan_skills(self._skills_dir).skills
+        else:
+            skills = ()
 
-        if self._auto_inject_skills:
-            if self._resolved_skills is not None:
-                candidate_skills = self._resolved_skills
-            elif self._skills_dir is not None:
-                candidate_skills = scan_skills(self._skills_dir).skills
-            else:
-                candidate_skills = ()
-
-            for skill in candidate_skills:
-                if skill.mode != "auto":
-                    continue
-                if ("skill", skill.name) in already_injected:
-                    continue
-                should_inject = (not skill.triggers) or _matches_triggers(user_text, skill.triggers)
-                if should_inject:
-                    injections.append(
-                        {"source": "skill", "key": skill.name, "content": skill.body}
-                    )
-                    already_injected.add(("skill", skill.name))
-                    if len(injections) >= self._max_per_turn:
-                        return injections
-
-        for entry in self._lorebook:
-            if not entry.enabled or entry.injection_mode != "auto":
-                continue
-            if ("lorebook", entry.key) in already_injected:
-                continue
-            matched = entry.always_inject or _matches_triggers(
-                user_text,
-                entry.keywords,
-                case_sensitive=entry.case_sensitive,
-                is_regex=entry.is_regex,
+        candidates = {
+            ("skill", skill.name): (
+                skill.body,
+                not skill.triggers or _matches_triggers(user_text, skill.triggers),
             )
-            if matched:
-                injections.append(
-                    {"source": "lorebook", "key": entry.key, "content": entry.content}
-                )
-                already_injected.add(("lorebook", entry.key))
-                if len(injections) >= self._max_per_turn:
-                    return injections
+            for skill in skills
+            if skill.mode == "auto"
+        }
+        candidates.update({
+            ("lorebook", entry.key): (
+                entry.content,
+                entry.always_inject or _matches_triggers(
+                    user_text, entry.keywords,
+                    case_sensitive=entry.case_sensitive, is_regex=entry.is_regex,
+                ),
+            )
+            for entry in self._lorebook
+            if entry.enabled and entry.injection_mode == "auto"
+        })
 
+        injections = [
+            make_context_injected_data(source, key, "", revoked=True)
+            for (source, key), payload in visible.items()
+            if source in ("skill", "lorebook") and key
+            and (source, key) not in candidates and not payload.get("revoked")
+        ]
+        added = 0
+        for (source, key), (content, matched) in candidates.items():
+            previous = visible.get((source, key), {})
+            was_active = bool(previous) and not previous.get("revoked")
+            if not was_active and (not user_text.strip() or not matched):
+                continue
+            previous_hash = previous.get("content_hash") or context_content_hash(
+                str(previous.get("content") or "")
+            )
+            if was_active and previous_hash == context_content_hash(content):
+                continue
+            injections.append(make_context_injected_data(source, key, content))
+            added += 1
+            if added >= self._max_per_turn:
+                break
         return injections

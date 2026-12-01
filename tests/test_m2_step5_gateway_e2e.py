@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import json
+import uuid
 import shutil
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import httpx
+from sqlalchemy import select
 
 from backend.core.config import Settings
 from backend.core.database import DatabaseManager
 from backend.core.redis import InMemoryCoordinator
 from backend.core.security import hash_invite_code
 from backend.main import create_app
-from backend.models import Base, InviteCode
+from backend.models import Base, InviteCode, UsageLedger
 from backend.reverie_runtime.context_engine import DEFAULT_SKILLS_DIR
 from backend.reverie_runtime.llm.types import LLMDelta, LLMResult, LLMToolCall, LLMUsage
 
@@ -297,6 +299,14 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
             child_sessions = [s for s in all_sessions if s["parent_id"] == goal_sid]
             assert len(child_sessions) == 1
             assert child_sessions[0]["agent_role"] == "verifier"
+            async with db.session_factory() as session:
+                entries = (await session.scalars(
+                    select(UsageLedger).where(UsageLedger.root_session_id == uuid.UUID(goal_sid))
+                )).all()
+                assert sorted(entry.purpose for entry in entries) == ["step", "step", "step", "subagent"]
+                child_usage = next(entry for entry in entries if entry.purpose == "subagent")
+                assert child_usage.session_id == uuid.UUID(child_sessions[0]["id"])
+                assert float(child_usage.cost_usd) == 0.005 and not child_usage.is_byok
 
             # Clean up runtime config via DELETE.
             assert (await client.delete(f"/api/runtime/configs/{cfg_id}", headers=headers)).status_code == 204

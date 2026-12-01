@@ -356,7 +356,10 @@ async def test_three_tier_compaction_l1_l2_deterministic_and_api_route(tmp_path:
             LLMResult(content="A1", finish_reason="stop"),
             LLMResult(content="A2", finish_reason="stop"),
         ],
-        complete_steps=[LLMResult(content="API compacted summary preserving keep_hint.")],
+        complete_steps=[LLMResult(
+            content="API compacted summary preserving keep_hint.",
+            usage=LLMUsage(prompt_tokens=150, completion_tokens=20, cost_usd=0.04),
+        )],
     )
     app = create_app(
         settings=Settings(
@@ -406,6 +409,10 @@ async def test_three_tier_compaction_l1_l2_deterministic_and_api_route(tmp_path:
             assert body["compacted"] is True
             assert body["tier"] == "l2"
             assert "API compacted summary" in body["summary"]
+            quota = (await client.get("/api/account/quota")).json()
+            assert quota["quota_usd_used"] == pytest.approx(0.04)
+            usage = (await client.get(f"/api/sessions/{sid_api}")).json()["usage"]
+            assert usage["total_tokens"] == 170
 
             sid_goal = (
                 await client.post(

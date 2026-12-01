@@ -138,6 +138,7 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         execution_mode="standard",
         runtime_mode=parent_rt.runtime_mode,
         max_steps=child_max_steps,
+        usage_purpose="subagent",
         model_overrides=dict(parent_rt.model_overrides),
         sandbox=parent_rt.sandbox,
         retriever=parent_rt.retriever,

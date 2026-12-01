@@ -35,7 +35,7 @@ from backend.core.security import (
     mask_api_key,
     verify_password,
 )
-from backend.models import InviteCode, User, UserApiKey, UserQuota
+from backend.models import InviteCode, Session, UsageLedger, User, UserApiKey, UserQuota
 from backend.reverie_runtime.llm.profiles import ModelProfile, match_model_profile
 from backend.reverie_runtime.tools.builtin.web import SSRFSafeAsyncHTTPTransport
 from backend.schemas.auth import (
@@ -329,19 +329,45 @@ class QuotaService:
                 "体验额度已用尽，请在模型设置中配置自定义模型服务后继续使用。"
             )
 
-    async def charge_usage(self, db: AsyncSession, user_id: uuid.UUID, cost_usd: float) -> None:
-        if cost_usd <= 0:
-            return
-        delta = Decimal(str(round(cost_usd, 6)))
-        await db.execute(
-            update(UserQuota)
-            .where(UserQuota.user_id == user_id)
-            .values(
-                quota_usd_used=UserQuota.quota_usd_used + delta,
-                updated_at=_utcnow(),
+    async def record_usage(
+        self, db: AsyncSession, session_id: uuid.UUID, data: dict[str, Any], *,
+        user_id: uuid.UUID, is_byok: bool,
+    ) -> bool:
+        """Insert one physical call and charge its owner in the caller's transaction."""
+        usage_id = data.get("usage_id")
+        if not usage_id:
+            return False
+        session = await db.get(Session, session_id)
+        if session is None or session.user_id != user_id:
+            raise NotFoundError("Session not found for usage accounting")
+        root = session
+        while root.parent_id is not None:
+            parent = await db.get(Session, root.parent_id)
+            if parent is None or parent.user_id != user_id:
+                break
+            root = parent
+
+        insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+        cost = Decimal(str(data.get("cost_usd") or 0)).quantize(Decimal("0.000001"))
+        row = insert(UsageLedger).values(
+            usage_id=usage_id, user_id=user_id, session_id=session_id, root_session_id=root.id,
+            turn_id=data["turn_id"], mode_epoch_id=data.get("mode_epoch_id"),
+            purpose=data["purpose"], model_id=data.get("model_id") or data["model"], is_byok=is_byok,
+            prompt_tokens=data["prompt_tokens"], completion_tokens=data["completion_tokens"],
+            cached_tokens=data["cached_tokens"], cost_usd=cost,
+        ).on_conflict_do_nothing(index_elements=[UsageLedger.usage_id]).returning(UsageLedger.usage_id)
+        if (await db.execute(row)).scalar_one_or_none() is None:
+            return False
+
+        if not is_byok and cost > 0:
+            quota = insert(UserQuota).values(
+                user_id=user_id, quota_usd_limit=Decimal("0"), quota_usd_used=cost, updated_at=_utcnow()
+            ).on_conflict_do_update(
+                index_elements=[UserQuota.user_id],
+                set_={"quota_usd_used": UserQuota.quota_usd_used + cost, "updated_at": _utcnow()},
             )
-        )
-        await db.commit()
+            await db.execute(quota)
+        return True
 
     def _aad(self, user_id: uuid.UUID) -> bytes:
         return f"reverie:byok:{user_id}".encode("utf-8")

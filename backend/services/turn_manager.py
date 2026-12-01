@@ -9,6 +9,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -30,7 +31,6 @@ from backend.reverie_runtime.context_engine import (
 )
 from backend.reverie_runtime.events import (
     AGENT_ERROR,
-    LLM_USAGE,
     MODE_CHANGED,
     SESSION_START,
     TOOL_APPROVAL,
@@ -50,6 +50,7 @@ from backend.reverie_runtime.loop import (
 )
 from backend.reverie_runtime.protocols import ModelAdapter, Sandbox
 from backend.reverie_runtime.sandbox import LocalRestrictedSandbox, SandboxWorkerClient
+from backend.reverie_runtime.session.projection import _filter_rolled_back, latest_snapshot
 from backend.reverie_runtime.tools import (
     ApprovalPolicy,
     MCPBridge,
@@ -163,7 +164,7 @@ class TurnManager:
         model_id: str | None = None,
         api_key_id: uuid.UUID | None = None,
         model_override: str | None = None,
-    ) -> ModelAdapter:
+    ) -> tuple[ModelAdapter, ResolvedLLMCredentials]:
         user = await db.get(User, user_id)
         prefs = dict(user.preferences_json or {}) if user is not None else None
         creds = await self._quota.resolve_llm_credentials(
@@ -175,7 +176,11 @@ class TurnManager:
             model_override=model_override,
             user_preferences=prefs,
         )
-        return self._model_factory(creds, self._http_client)
+        return self._model_factory(creds, self._http_client), creds
+
+    def metered_store(self, user_id: uuid.UUID, creds: ResolvedLLMCredentials) -> PgEventStore:
+        record = partial(self._quota.record_usage, user_id=user_id, is_byok=creds.is_byok)
+        return PgEventStore(self._session_factory, record_usage=record)
 
     async def request_interrupt(self, session_id: str) -> bool:
         await self._coordinator.publish_interrupt(session_id)
@@ -252,7 +257,7 @@ class TurnManager:
         model_overrides: dict[str, Any] | None = None,
         api_key_id: uuid.UUID | None = None,
         goal_contract: dict[str, Any] | None = None,
-    ) -> tuple[RuntimeContext, ResolvedLLMCredentials, MCPBridge, dict[str, Any] | None]:
+    ) -> tuple[RuntimeContext, MCPBridge, dict[str, Any] | None]:
         await self._coordinator.check_rate_limit(
             str(user_id), limit=self._settings.rate_limit_per_min, window_s=60
         )
@@ -374,7 +379,15 @@ class TurnManager:
         # Assemble static prefix from base prompt + enabled skills L1 catalogue + optional preset.
         skills_dir = self._settings.skills_dir or DEFAULT_SKILLS_DIR
         sys_parts = [load_default_system_prompt()]
-        l1_cat = build_l1_catalogue(resolved_skills)
+        snapshot = latest_snapshot(_filter_rolled_back(await self._store.read(sid_str)))
+        if snapshot is None:
+            l1_cat = build_l1_catalogue(resolved_skills)
+        elif "skills_catalogue" in snapshot.data:
+            l1_cat = snapshot.data["skills_catalogue"]
+        else:
+            # Older snapshots embedded the catalogue directly in the system prompt.
+            sections = str(snapshot.data.get("system_prompt") or "").split("\n\n")
+            l1_cat = next((part for part in sections if part.startswith("## Available Skills (")), "")
         if l1_cat:
             sys_parts.append(l1_cat)
 
@@ -428,13 +441,10 @@ class TurnManager:
                 continue
 
         hooks = make_default_hook_bus()
-        hooks.on_pre_turn(
-            ContextInjectionEngine(
-                skills_dir=None,
-                skills=resolved_skills,
-                lorebook_entries=lore_entries,
-            )
+        context_injector = ContextInjectionEngine(
+            skills_dir=None, skills=resolved_skills, lorebook_entries=lore_entries,
         )
+        hooks.on_pre_turn(context_injector)
         attach_mode_hooks(hooks, exec_mode, goal_contract=active_goal_contract)
         auto_writes = bool(
             project_settings.get(
@@ -463,6 +473,7 @@ class TurnManager:
         metadata: dict[str, Any] = {
             "skills_dir": str(skills_dir),
             "resolved_skills": resolved_skills,
+            "skills_catalogue": l1_cat,
             "auto_compact": bool(user_prefs.get("auto_compact", True)),
             "tavily_api_key": self._settings.tavily_api_key,
             "searxng_url": self._settings.searxng_url,
@@ -477,7 +488,7 @@ class TurnManager:
             session_id=sid_str,
             project_id=str(project_id),
             workspace_root=self._projects.workspace_dir(project_id),
-            store=self._store,
+            store=self.metered_store(user_id, creds),
             model=adapter,
             tools=registry,
             system_prompt=system_prompt,
@@ -491,14 +502,13 @@ class TurnManager:
             hooks=hooks,
             metadata=metadata,
         )
-        return ctx, creds, mcp_bridge, user_mode_switch_ev
+        return ctx, mcp_bridge, user_mode_switch_ev
 
     async def _run_background(
         self,
         *,
         user_id: uuid.UUID,
         session_id: uuid.UUID,
-        creds: ResolvedLLMCredentials,
         event_stream: AsyncIterator[SessionEvent],
         mcp_bridge: MCPBridge,
         pre_events: list[tuple[str, dict[str, Any]]] | None = None,
@@ -525,12 +535,7 @@ class TurnManager:
                 self._broadcast(sid_str, ev_pre)
 
             async for ev in event_stream:
-                if ev.type == LLM_USAGE and not creds.is_byok:
-                    cost = float(ev.data.get("cost_usd") or 0.0)
-                    if cost > 0:
-                        async with self._session_factory() as db:
-                            await self._quota.charge_usage(db, user_id, cost)
-                elif ev.type == MODE_CHANGED:
+                if ev.type == MODE_CHANGED:
                     to_mode = str(ev.data.get("to_mode") or "")
                     if to_mode in ("standard", "plan", "goal"):
                         latest_mode = to_mode
@@ -610,7 +615,7 @@ class TurnManager:
         existing = await self._store.read(str(session_id))
         cursor_seq = existing[-1].seq if existing else -1
 
-        ctx, creds, mcp_bridge, mode_ev = await self._prepare_turn(
+        ctx, mcp_bridge, mode_ev = await self._prepare_turn(
             user_id=user_id,
             session_id=session_id,
             mode_override=parsed_mode,
@@ -628,7 +633,6 @@ class TurnManager:
             self._run_background(
                 user_id=user_id,
                 session_id=session_id,
-                creds=creds,
                 event_stream=gen,
                 mcp_bridge=mcp_bridge,
                 pre_events=pre_events,
@@ -649,7 +653,7 @@ class TurnManager:
         existing = await self._store.read(str(session_id))
         cursor_seq = existing[-1].seq if existing else -1
 
-        ctx, creds, mcp_bridge, _ = await self._prepare_turn(
+        ctx, mcp_bridge, _ = await self._prepare_turn(
             user_id=user_id,
             session_id=session_id,
         )
@@ -659,7 +663,6 @@ class TurnManager:
             self._run_background(
                 user_id=user_id,
                 session_id=session_id,
-                creds=creds,
                 event_stream=gen,
                 mcp_bridge=mcp_bridge,
             )

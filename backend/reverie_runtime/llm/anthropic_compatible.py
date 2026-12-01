@@ -206,16 +206,7 @@ class AnthropicCompatibleAdapter:
         profile = self.profile
         system_prompt, anthropic_msgs = _convert_messages(messages)
 
-        # Anthropic /v1/messages requires max_tokens; use model default unless internally specified.
-        max_tokens = min(
-            profile.max_output_tokens,
-            int(
-                fallback_max_tokens
-                or merged.get("max_tokens")
-                or profile.default_request_output_tokens
-                or 8192
-            ),
-        )
+        max_tokens, thinking_budget = self._output_limits(merged, fallback_max_tokens)
         payload: dict[str, Any] = {
             "model": self.model_id,
             "messages": anthropic_msgs,
@@ -224,25 +215,33 @@ class AnthropicCompatibleAdapter:
         }
         if system_prompt:
             payload["system"] = system_prompt
-
-        effort = str(
-            merged.get("thinking_effort") or merged.get("reasoning_effort") or ""
-        ).strip().lower()
-        if effort in _THINKING_BUDGETS:
-            budget = _THINKING_BUDGETS[effort]
-            if self._explicit_output_limit is not None:
-                budget = min(budget, self._explicit_output_limit - 1)
-            if budget >= 1024:
-                payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
-                # Messages requires max_tokens to exceed thinking.budget_tokens.
-                if max_tokens <= budget:
-                    expanded = max(budget + 4096, min(profile.max_output_tokens, 32768))
-                    payload["max_tokens"] = min(expanded, self._explicit_output_limit or expanded)
+        if thinking_budget >= 1024:
+            payload["thinking"] = {"type": "enabled", "budget_tokens": thinking_budget}
 
         anth_tools = _convert_tools(tools)
         if anth_tools and profile.supports_tools:
             payload["tools"] = anth_tools
         return payload, profile
+
+    def _output_limits(
+        self, merged: dict[str, Any], fallback_max_tokens: int | None = None
+    ) -> tuple[int, int]:
+        profile = self.profile
+        max_tokens = min(
+            profile.max_output_tokens,
+            int(fallback_max_tokens or merged.get("max_tokens") or profile.default_request_output_tokens or 8192),
+        )
+        effort = str(merged.get("thinking_effort") or merged.get("reasoning_effort") or "").strip().lower()
+        budget = _THINKING_BUDGETS.get(effort, 0)
+        if self._explicit_output_limit is not None:
+            budget = min(budget, self._explicit_output_limit - 1)
+        if budget >= 1024 and max_tokens <= budget:
+            expanded = max(budget + 4096, min(profile.max_output_tokens, 32768))
+            max_tokens = min(expanded, self._explicit_output_limit or expanded)
+        return max_tokens, budget
+
+    def request_output_limit(self, overrides: dict[str, Any]) -> int:
+        return self._output_limits({**self._default_overrides, **overrides})[0]
 
     async def stream(
         self,
@@ -384,18 +383,25 @@ class AnthropicCompatibleAdapter:
                         raise stream_error(evt.get("error") or evt)
         except LLMError as exc:
             exc.semantic_output_started |= semantic_started
+            if usage_acc:
+                exc.usage = _extract_anthropic_usage(usage_acc, response_model, profile)
             raise
         except (httpx.HTTPError, ConnectionError) as exc:
-            raise transport_error(exc, started=semantic_started) from exc
+            error = transport_error(exc, started=semantic_started)
+            if usage_acc:
+                error.usage = _extract_anthropic_usage(usage_acc, response_model, profile)
+            raise error from exc
         finally:
             if owns_client:
                 await client.aclose()
 
+        usage = _extract_anthropic_usage(usage_acc, response_model, profile) if usage_acc else None
         if stop_reason is None or not message_stopped or open_blocks:
             raise LLMError(
                 "Anthropic stream ended without stop_reason, message_stop, or all blocks closed",
                 kind="incomplete_stream",
                 semantic_output_started=semantic_started,
+                usage=usage,
             )
 
         content = "".join(content_parts)
@@ -417,6 +423,7 @@ class AnthropicCompatibleAdapter:
                     f"Anthropic tool block at index {idx} requires a name and complete JSON object input",
                     kind="incomplete_stream",
                     semantic_output_started=True,
+                    usage=usage,
                 )
             tool_calls.append(LLMToolCall(id=slot["id"], name=name, arguments=arguments))
 
@@ -426,6 +433,7 @@ class AnthropicCompatibleAdapter:
                 "Anthropic stream stopped for tool_use without a tool block",
                 kind="incomplete_stream",
                 semantic_output_started=semantic_started,
+                usage=usage,
             )
         if finish_reason == "length" and not content.strip() and not tool_calls:
             raise LLMError(
@@ -433,15 +441,15 @@ class AnthropicCompatibleAdapter:
                 "(output token budget exhausted by thinking).",
                 kind="length_exhausted",
                 semantic_output_started=semantic_started,
+                usage=usage,
             )
 
-        usage = _extract_anthropic_usage(usage_acc or None, response_model, profile)
         result = LLMResult(
             content=content,
             reasoning=reasoning,
             tool_calls=tool_calls,
             finish_reason=finish_reason,
-            usage=usage,
+            usage=usage or LLMUsage(),
             model=response_model,
         )
         yield LLMDelta(finish_reason=finish_reason, result=result)
@@ -497,15 +505,16 @@ class AnthropicCompatibleAdapter:
         finish_reason = _map_stop_reason(data.get("stop_reason"))
         content = "".join(content_parts)
         reasoning = "".join(reasoning_parts)
+        response_model = str(data.get("model") or self.model_id)
+        usage = _extract_anthropic_usage(data.get("usage"), response_model, profile)
         if finish_reason == "length" and not content.strip() and not tool_calls:
             raise LLMError(
                 "Model stopped with finish_reason='length' and empty content "
                 "(output token budget exhausted).",
                 kind="length_exhausted",
+                usage=usage if data.get("usage") else None,
             )
 
-        response_model = str(data.get("model") or self.model_id)
-        usage = _extract_anthropic_usage(data.get("usage"), response_model, profile)
         return LLMResult(
             content=content,
             reasoning=reasoning,

@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.models import Session, SessionEventRecord
-from backend.reverie_runtime.events import CONVERSATION_EVENT_TYPES, SessionEvent, now_ms
+from backend.reverie_runtime.events import CONVERSATION_EVENT_TYPES, LLM_USAGE, SessionEvent, now_ms
 
 
 class PgEventStore:
     """Append-only SQLAlchemy 2.0 EventStore with per-session serialized ``seq`` allocation."""
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self, session_factory: async_sessionmaker[AsyncSession],
+        record_usage: Callable[[AsyncSession, uuid.UUID, dict[str, Any]], Awaitable[bool]] | None = None,
+    ) -> None:
         self._session_factory = session_factory
+        self._record_usage = record_usage
 
     @staticmethod
     def _to_uuid(session_id: str | uuid.UUID) -> uuid.UUID:
@@ -63,6 +68,10 @@ class PgEventStore:
                 events.append(SessionEvent(seq=seq, type=ev_type, time_ms=ts, data=dict(data)))
 
             db.add_all(records)
+            if self._record_usage is not None:
+                for event in events:
+                    if event.type == LLM_USAGE:
+                        await self._record_usage(db, sid, event.data)
             await db.commit()
             return events
 
