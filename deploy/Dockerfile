@@ -20,6 +20,7 @@ RUN pip install --no-cache-dir -r /app/backend/requirements.txt
 
 COPY backend /app/backend
 COPY eval /app/eval
+COPY alembic.ini /app/alembic.ini
 
 RUN mkdir -p /app/var/workspaces /app/var/eval/runs /run/reverie-sandbox \
     && chown -R reverie:reverie /app /run/reverie-sandbox
@@ -29,7 +30,7 @@ USER reverie
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8000/api/health || exit 1
+    CMD curl -fsS http://127.0.0.1:8000/api/health/ready || exit 1
 
 # Single Uvicorn worker + ProcessPoolExecutor(max_workers=1) tuned for 2C4G hosts.
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

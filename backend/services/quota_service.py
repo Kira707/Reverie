@@ -13,7 +13,10 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
-from sqlalchemy import or_, select, update
+from sqlalchemy import exists, literal, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import Settings
@@ -53,6 +56,7 @@ from backend.schemas.auth import (
 
 PLATFORM_PROVIDER_ID = "platform"
 _ANTHROPIC_VERSION = "2023-06-01"
+_BOOTSTRAP_QUOTA = Decimal("1.000000")
 
 
 def _utcnow() -> datetime:
@@ -138,6 +142,31 @@ class QuotaService:
         await db.refresh(invite)
         return code, invite
 
+    async def seed_admin_bootstrap_invite(self, db: AsyncSession) -> None:
+        code = self._settings.admin_bootstrap_invite
+        if not code:
+            return
+
+        code_hash = hash_invite_code(code)
+        invite = InviteCode.__table__
+        insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+        await db.execute(
+            insert(invite)
+            .from_select(
+                ["code_hash", "initial_quota_usd", "max_uses", "used_count", "grant_role", "created_at"],
+                select(
+                    literal(code_hash),
+                    literal(_BOOTSTRAP_QUOTA),
+                    literal(1),
+                    literal(0),
+                    literal("admin"),
+                    literal(_utcnow(), type_=invite.c.created_at.type),
+                ).where(~exists().select_from(User)),
+            )
+            .on_conflict_do_nothing(index_elements=[invite.c.code_hash])
+        )
+        await db.commit()
+
     async def register_user(
         self,
         db: AsyncSession,
@@ -146,36 +175,48 @@ class QuotaService:
         display_name: str | None = None,
         email: str,
         password: str,
-        invite_code: str,
-        role: str = "user",
+        invite_code: str | None = None,
     ) -> User:
-        code_hash = hash_invite_code(invite_code)
-        invite = await db.get(InviteCode, code_hash)
-        if invite is None:
-            raise AuthError("Invalid invite code")
-        now = _utcnow()
-        exp = _as_utc(invite.expires_at)
-        if exp is not None and exp <= now:
-            raise AuthError("Invite code has expired")
-        if invite.used_count >= invite.max_uses:
-            raise AuthError("Invite code has reached its usage limit")
+        """Stage the user, quota and invite redemption in the caller's transaction."""
+        if invite_code is None and (
+            self._settings.env == "prod" or not self._settings.bootstrap_open_first_admin
+        ):
+            raise AuthError("An invite code is required")
 
-        existing = await db.execute(
-            select(User).where(or_(User.username == username, User.email == email))
-        )
-        if existing.scalar_one_or_none() is not None:
-            raise ConflictError("Username or email is already registered")
+        password_hash = hash_password(password)
+        code_hash = hash_invite_code(invite_code) if invite_code is not None else None
+        # SQLite serializes writers; reserve the write transaction before any eligibility read.
+        dialect = db.get_bind().dialect.name
+        if dialect == "sqlite":
+            await db.execute(text("BEGIN IMMEDIATE"))
 
-        res = await db.execute(
-            update(InviteCode)
-            .where(
-                InviteCode.code_hash == code_hash,
-                InviteCode.used_count < InviteCode.max_uses,
+        if code_hash is None:
+            if dialect == "postgresql":
+                # Conflicts with concurrent user inserts, including ordinary registrations.
+                await db.execute(text("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE"))
+            if await db.scalar(select(exists().select_from(User))):
+                raise AuthError("An invite code is required")
+            role, initial_quota = "admin", _BOOTSTRAP_QUOTA
+        else:
+            result = await db.execute(
+                update(InviteCode)
+                .where(
+                    InviteCode.code_hash == code_hash,
+                    InviteCode.used_count < InviteCode.max_uses,
+                    or_(InviteCode.expires_at.is_(None), InviteCode.expires_at > _utcnow()),
+                )
+                .values(used_count=InviteCode.used_count + 1)
+                .returning(InviteCode.grant_role, InviteCode.initial_quota_usd)
             )
-            .values(used_count=InviteCode.used_count + 1)
-        )
-        if res.rowcount != 1:
-            raise AuthError("Invite code has already been exhausted")
+            claim = result.one_or_none()
+            if claim is None:
+                raise AuthError("Invite code is invalid, expired, or exhausted")
+            role, initial_quota = claim
+            if role == "admin":
+                if dialect == "postgresql":
+                    await db.execute(text("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE"))
+                if await db.scalar(select(exists().where(User.role == "admin"))):
+                    raise AuthError("An administrator has already been registered")
 
         clean_username = username.strip()
         clean_display = (display_name or "").strip() or clean_username
@@ -183,22 +224,23 @@ class QuotaService:
             username=clean_username,
             display_name=clean_display,
             email=email.strip().lower(),
-            password_hash=hash_password(password),
+            password_hash=password_hash,
             role=role,
             status="active",
             preferences_json=UserPreferencesOut().model_dump(),
         )
         db.add(user)
-        await db.flush()
+        try:
+            await db.flush()
+        except IntegrityError as exc:
+            raise ConflictError("Username or email is already registered") from exc
 
         quota = UserQuota(
             user_id=user.id,
-            quota_usd_limit=invite.initial_quota_usd,
+            quota_usd_limit=initial_quota,
             quota_usd_used=Decimal("0"),
         )
         db.add(quota)
-        await db.commit()
-        await db.refresh(user)
         return user
 
     async def authenticate_user(

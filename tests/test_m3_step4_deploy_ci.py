@@ -13,7 +13,11 @@ def test_docker_compose_2c4g_security_invariants() -> None:
     compose_raw = (REPO_ROOT / "deploy" / "docker-compose.yml").read_text(encoding="utf-8")
     compose = yaml.safe_load(compose_raw)
     services = compose["services"]
-    assert {"nginx", "backend", "sandbox-worker", "postgres", "redis"} <= set(services.keys())
+    assert {"nginx", "backend", "migrate", "sandbox-worker", "postgres", "redis"} <= set(services)
+    assert services["migrate"]["command"] == ["alembic", "upgrade", "head"]
+    assert services["backend"]["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
+    assert services["backend"]["environment"]["REVERIE_AUTO_INIT_SCHEMA"] == "false"
+    assert services["backend"]["healthcheck"]["test"][-1].endswith("/api/health/ready")
 
     # Hard invariant: no service may mount host Docker socket.
     for svc_name, svc_cfg in services.items():

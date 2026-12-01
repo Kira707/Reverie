@@ -71,7 +71,7 @@ async def register(
         password=payload.password,
         invite_code=payload.invite_code,
     )
-    # Seed the user's default project folder so quick-start conversations work immediately.
+    # Project creation commits the account, quota, invite and default project together.
     await project_service.create_project(
         db,
         user.id,

@@ -19,12 +19,14 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     env: Literal["dev", "test", "prod"] = "dev"
     app_name: str = "Reverie"
 
     database_url: str = "postgresql+asyncpg://reverie:reverie@localhost:5432/reverie"
+    auto_init_schema: bool = True
     redis_url: str = "redis://localhost:6379/0"
 
     jwt_secret: str = _DEV_JWT_PLACEHOLDER
@@ -54,6 +56,7 @@ class Settings(BaseSettings):
 
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
     admin_bootstrap_invite: str = ""
+    bootstrap_open_first_admin: bool = True
     enable_eval_api: bool = False
 
     # Sandbox configuration: 'auto' resolves to 'worker' in prod and 'local' in dev/test.
@@ -99,6 +102,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_production_invariants(self) -> Settings:
+        self.admin_bootstrap_invite = self.admin_bootstrap_invite.strip()
         if self.env == "prod":
             if self.jwt_secret == _DEV_JWT_PLACEHOLDER or len(self.jwt_secret) < 32:
                 raise ValueError("REVERIE_JWT_SECRET must be set to >=32 random chars in prod")
@@ -110,6 +114,8 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "REVERIE_SANDBOX_MODE='local' is forbidden in prod; use 'worker' (network_mode: none)"
                 )
+        if self.admin_bootstrap_invite and not 4 <= len(self.admin_bootstrap_invite) <= 128:
+            raise ValueError("REVERIE_ADMIN_BOOTSTRAP_INVITE must contain 4 to 128 characters")
         return self
 
 

@@ -35,6 +35,9 @@ class KnowledgeChunk(Base):
         GUID(), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
     )
     doc_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_path: Mapped[str] = mapped_column(String(512), default="", server_default="")
+    source_sha256: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     page_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)

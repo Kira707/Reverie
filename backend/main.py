@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
 
 import httpx
+from asyncpg import InterfaceError as AsyncpgInterfaceError
+from asyncpg import PostgresError
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.core.config import Settings, get_settings
 from backend.core.database import DatabaseManager
@@ -46,6 +50,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if cfg.env == "prod" and not cfg.admin_bootstrap_invite:
+            raise RuntimeError("REVERIE_ADMIN_BOOTSTRAP_INVITE must be configured in prod")
         owns_db = db is None
         db_mgr = db or DatabaseManager.from_url(cfg.database_url)
         owns_coord = coordinator is None
@@ -91,6 +97,11 @@ def create_app(
         app.state.turn_manager = turn_manager
 
         try:
+            if cfg.auto_init_schema:
+                await db_mgr.init_schema()
+            if cfg.admin_bootstrap_invite:
+                async with db_mgr.session_factory() as session:
+                    await quota_service.seed_admin_bootstrap_invite(session)
             yield
         finally:
             await turn_manager.shutdown()
@@ -150,8 +161,36 @@ def create_app(
         )
 
     @app.get("/api/health", tags=["health"])
-    async def health() -> dict[str, str]:
+    async def health(request: Request) -> dict[str, str | bool]:
+        return {
+            "status": "ok",
+            "service": "reverie",
+            "live": True,
+            "ready": await readiness_failure(request) is None,
+        }
+
+    async def readiness_failure(request: Request) -> str | None:
+        manager = getattr(request.app.state, "db", None)
+        if manager is None:
+            return "startup_pending"
+        try:
+            async with asyncio.timeout(3):
+                if not await manager.schema_is_ready():
+                    return "schema_incomplete"
+        except (SQLAlchemyError, PostgresError, AsyncpgInterfaceError, OSError):
+            return "database_unavailable"
+        return None
+
+    @app.get("/api/health/live", tags=["health"])
+    async def health_live() -> dict[str, str]:
         return {"status": "ok", "service": "reverie"}
+
+    @app.get("/api/health/ready", tags=["health"])
+    async def health_ready(request: Request) -> JSONResponse:
+        reason = await readiness_failure(request)
+        if reason is not None:
+            return JSONResponse({"status": "unavailable", "reason": reason}, status_code=503)
+        return JSONResponse({"status": "ok", "service": "reverie"})
 
     app.include_router(auth_router.router)
     app.include_router(configs_router.router)

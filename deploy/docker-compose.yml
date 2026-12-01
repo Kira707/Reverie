@@ -18,15 +18,32 @@ services:
     mem_limit: 96m
     cpus: 0.25
 
-  backend:
-    build:
+  migrate:
+    build: &backend-build
       context: ..
       dockerfile: deploy/Dockerfile
+    restart: "no"
+    env_file:
+      - ../.env
+    environment:
+      REVERIE_ENV: prod
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    security_opt:
+      - no-new-privileges:true
+
+  backend:
+    build: *backend-build
     restart: unless-stopped
     env_file:
       - ../.env
     environment:
       REVERIE_ENV: prod
+      REVERIE_AUTO_INIT_SCHEMA: "false"
       REVERIE_SANDBOX_MODE: worker
       REVERIE_SANDBOX_SOCKET_PATH: /run/reverie-sandbox/worker.sock
       REVERIE_SANDBOX_CONTAINER_WORKSPACE_BASE: /workspace
@@ -35,12 +52,20 @@ services:
       - ../var:/app/var
       - sandbox-sock:/run/reverie-sandbox
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
       sandbox-worker:
         condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health/ready"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     mem_limit: 1024m
     cpus: 1.0
     security_opt:

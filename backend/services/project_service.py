@@ -121,7 +121,7 @@ class ProjectService:
         self._parse_pool = parse_pool
 
     def workspace_dir(self, project_id: uuid.UUID) -> Path:
-        root = self._settings.data_dir.resolve() / str(project_id)
+        root = contained_path(self._settings.data_dir, str(project_id))
         root.mkdir(parents=True, exist_ok=True)
         return root
 
@@ -133,13 +133,13 @@ class ProjectService:
 
     def _seed_demo_paper(self, project_id: uuid.UUID) -> None:
         ws = self.workspace_dir(project_id)
-        parsed_dir = ws / ".parsed"
+        parsed_dir = contained_path(ws, ".parsed")
         parsed_dir.mkdir(parents=True, exist_ok=True)
-        paper_path = ws / "papers" / "reverie_architecture_paper.md"
+        paper_path = contained_path(ws, "papers/reverie_architecture_paper.md")
         paper_path.parent.mkdir(parents=True, exist_ok=True)
         paper_path.write_text(_DEMO_PAPER_MD, encoding="utf-8")
 
-        parsed_md = parsed_dir / "reverie_architecture_paper.md"
+        parsed_md = contained_path(ws, ".parsed/reverie_architecture_paper.md")
         parsed_md.write_text(_DEMO_PAPER_MD, encoding="utf-8")
         catalog = {
             "documents": {
@@ -153,7 +153,7 @@ class ProjectService:
                 }
             }
         }
-        (parsed_dir / "catalog.json").write_text(
+        contained_path(ws, ".parsed/catalog.json").write_text(
             json.dumps(catalog, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
@@ -169,12 +169,18 @@ class ProjectService:
             settings_json=dict(payload.settings_json),
         )
         db.add(project)
-        await db.commit()
-        await db.refresh(project)
+        await db.flush()
 
-        await asyncio.to_thread(self.workspace_dir, project.id)
-        if payload.seed_demo_paper:
-            await asyncio.to_thread(self._seed_demo_paper, project.id)
+        workspace = contained_path(self._settings.data_dir, str(project.id))
+        await asyncio.to_thread(workspace.mkdir, parents=True)
+        try:
+            if payload.seed_demo_paper:
+                await asyncio.to_thread(self._seed_demo_paper, project.id)
+            await db.commit()
+        except Exception:
+            await asyncio.to_thread(shutil.rmtree, workspace, True)
+            raise
+        await db.refresh(project)
         return project
 
     async def ensure_default_project(

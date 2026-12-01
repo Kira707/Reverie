@@ -14,6 +14,8 @@ from typing import Any
 import httpx
 import pymupdf
 import pytest
+from asyncpg import InvalidPasswordError
+from sqlalchemy import select
 
 from backend.core.config import Settings
 from backend.core.database import DatabaseManager
@@ -23,6 +25,7 @@ from backend.main import create_app
 from backend.models import Base, InviteCode, Session, SessionEventRecord, User
 from backend.reverie_runtime.events import LLM_USAGE, STEP_START, now_ms
 from backend.reverie_runtime.llm.types import LLMDelta, LLMResult, LLMToolCall, LLMUsage
+from backend.services.project_service import ProjectService
 from backend.services.quota_service import ResolvedLLMCredentials
 
 
@@ -80,6 +83,172 @@ def _make_sample_pdf_bytes(text: str) -> bytes:
     pdf_bytes = doc.tobytes()
     doc.close()
     return pdf_bytes
+
+
+@pytest.mark.parametrize("production", [False, True])
+async def test_cold_start_first_admin_turn_and_download(tmp_path: Path, production: bool) -> None:
+    invite = "test-bootstrap-admin"
+    production_settings = {
+        "jwt_secret": "test-production-secret-across-workers",
+        "byok_master_key": "f" * 64,
+        "cookie_secure": True,
+        "admin_bootstrap_invite": invite,
+    } if production else {"admin_bootstrap_invite": ""}
+    cfg = Settings(
+        _env_file=None,
+        env="prod" if production else "dev",
+        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'cold.db').as_posix()}",
+        data_dir=tmp_path / "workspaces",
+        default_llm_base_url="https://mock.llm.local/v1",
+        default_llm_api_key="test-platform-key",
+        **production_settings,
+    )
+    adapter = QueuedModelAdapter([
+        LLMResult(
+            content="Saving the first result.",
+            tool_calls=[
+                LLMToolCall("write-1", "write", json.dumps({"path": "first.md", "content": "Ready"})),
+            ],
+            finish_reason="tool_calls",
+        ),
+        LLMResult(content="Saved the first result."),
+    ])
+    app = create_app(
+        settings=cfg, coordinator=InMemoryCoordinator(), model_factory=lambda *_: adapter,
+        enable_process_pool=False,
+    )
+    assert not (tmp_path / "cold.db").exists()
+    transport = httpx.ASGITransport(app=app)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=transport, base_url="https://testserver",
+    ) as client:
+        assert (await client.get("/api/health/live")).status_code == 200
+        assert (await client.get("/api/health/ready")).status_code == 200
+        assert (await client.get("/api/health")).json()["ready"] is True
+        credentials = {"password": "FirstAdminPass123!"}
+        if production:
+            response = await client.post(
+                "/api/auth/register",
+                json={**credentials, "username": "uninvited", "email": "uninvited@example.com"},
+            )
+            assert response.status_code == 401
+            credentials["invite_code"] = invite
+
+        registrations = await asyncio.gather(*(
+            client.post("/api/auth/register", json={
+                **credentials, "username": name, "email": f"{name}@example.com",
+            })
+            for name in ("first", "second")
+        ))
+        assert sorted(response.status_code for response in registrations) == [201, 401]
+        winner = next(response.json()["user"] for response in registrations if response.status_code == 201)
+        assert winner["role"] == "admin"
+
+        client.cookies.clear()
+        login = await client.post("/api/auth/login", json={
+            "username_or_email": winner["username"], "password": credentials["password"],
+        })
+        assert login.status_code == 200
+        assert login.json()["user"]["role"] == "admin"
+        headers = {"X-CSRF-Token": login.json()["csrf_token"]}
+        projects = await client.get("/api/projects")
+        assert projects.status_code == 200
+        default_project, = projects.json()
+        assert default_project["is_default"] is True
+        created = await client.post("/api/projects", headers=headers, json={"name": "First task"})
+        assert created.status_code == 201
+        project_id = created.json()["id"]
+        assert (await client.get(f"/api/projects/{project_id}")).status_code == 200
+        session = await client.post("/api/sessions", headers=headers, json={"project_id": project_id})
+        assert session.status_code == 201
+        turn = await client.post(
+            f"/api/sessions/{session.json()['id']}/messages", headers=headers,
+            json={"content": "Save the first result as a file."},
+        )
+        assert turn.status_code == 200
+        events, done = _parse_sse_events(turn.text)
+        assert done
+        assert any(event["type"] == "turn/end" for event in events)
+        download = await client.get(
+            f"/api/projects/{project_id}/files/download", params={"path": "first.md"},
+        )
+        assert download.status_code == 200
+        assert download.content == b"Ready"
+
+    if production:
+        async with app.router.lifespan_context(app):
+            async with app.state.db.session_factory() as db:
+                record = (await db.scalars(select(InviteCode))).one()
+                assert record.code_hash == hash_invite_code(invite)
+                assert (record.grant_role, record.max_uses, record.used_count) == ("admin", 1, 1)
+
+
+async def test_bootstrap_rolls_back_if_workspace_seed_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invite = "test-bootstrap-admin"
+    cfg = Settings(
+        _env_file=None, env="test", bootstrap_open_first_admin=False, admin_bootstrap_invite=invite,
+        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'rollback.db').as_posix()}",
+        data_dir=tmp_path / "workspaces",
+    )
+    app = create_app(settings=cfg, coordinator=InMemoryCoordinator(), enable_process_pool=False)
+
+    def fail_seed(*_args: object) -> None:
+        raise OSError("simulated workspace failure")
+
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://testserver",
+    ) as client:
+        payload = {"username": "first", "email": "first@example.com", "password": "TestPassword1!"}
+        assert (await client.post("/api/auth/register", json=payload)).status_code == 401
+        payload["invite_code"] = invite
+        with monkeypatch.context() as patch:
+            patch.setattr(ProjectService, "_seed_demo_paper", fail_seed)
+            assert (await client.post("/api/auth/register", json=payload)).status_code == 500
+        assert list(cfg.data_dir.iterdir()) == []
+        retry = await client.post("/api/auth/register", json=payload)
+        assert retry.status_code == 201
+        assert retry.json()["user"]["role"] == "admin"
+
+
+async def test_live_and_ready_distinguish_missing_schema_and_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = Settings(
+        _env_file=None, env="test", auto_init_schema=False, admin_bootstrap_invite="",
+        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'uninitialized.db').as_posix()}",
+    )
+    app = create_app(settings=cfg, coordinator=InMemoryCoordinator(), enable_process_pool=False)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+    ) as client:
+        ready = await client.get("/api/health/ready")
+        assert ready.status_code == 503
+        assert ready.json()["reason"] == "schema_incomplete"
+        assert (await client.get("/api/health/live")).status_code == 200
+        assert (await client.get("/api/health")).json()["ready"] is False
+
+        async def unavailable(_db: DatabaseManager) -> bool:
+            raise InvalidPasswordError("private connection details")
+
+        monkeypatch.setattr(DatabaseManager, "schema_is_ready", unavailable)
+        ready = await client.get("/api/health/ready")
+        assert ready.status_code == 503
+        assert ready.json() == {"status": "unavailable", "reason": "database_unavailable"}
+        assert (await client.get("/api/health/live")).status_code == 200
+
+
+async def test_production_startup_requires_bootstrap_invite() -> None:
+    cfg = Settings(
+        _env_file=None, env="prod", jwt_secret="a" * 40, byok_master_key="f" * 64,
+        cookie_secure=True, admin_bootstrap_invite="",
+    )
+    app = create_app(settings=cfg, enable_process_pool=False)
+    with pytest.raises(RuntimeError, match="REVERIE_ADMIN_BOOTSTRAP_INVITE"):
+        async with app.router.lifespan_context(app):
+            pytest.fail("Production startup accepted an empty bootstrap invite")
 
 
 async def test_full_m1_backend_gateway_flow(tmp_path: Path) -> None:

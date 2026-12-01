@@ -1,4 +1,4 @@
-"""Step 1 verification: core utilities, path security, coordinator, and 9 ORM tables."""
+"""Step 1 verification: core utilities, path security, coordinator, and ORM tables."""
 
 from __future__ import annotations
 
@@ -29,12 +29,14 @@ from backend.core.security import (
     verify_password,
 )
 from backend.models import (
-    Base,
     InviteCode,
+    KnowledgeChunk,
     Project,
     Session,
     SessionEventRecord,
+    UsageLedger,
     User,
+    UserApiKey,
     UserQuota,
 )
 
@@ -136,10 +138,12 @@ async def test_coordinator_rate_limit_and_locks() -> None:
     assert not await coord.has_interrupt("s1")
 
 
-async def test_nine_tables_schema_and_constraints() -> None:
+async def test_ten_tables_schema_and_constraints() -> None:
     db = DatabaseManager.from_url("sqlite+aiosqlite:///:memory:")
+    await db.init_schema()
+    await db.init_schema()
+    assert await db.schema_is_ready()
     async with db.engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
         tables = await conn.run_sync(lambda sync_conn: set(inspect(sync_conn).get_table_names()))
 
     expected_tables = {
@@ -152,6 +156,7 @@ async def test_nine_tables_schema_and_constraints() -> None:
         "session_events",
         "knowledge_chunks",
         "runtime_configs",
+        "usage_ledger",
     }
     assert tables == expected_tables
 
@@ -161,7 +166,12 @@ async def test_nine_tables_schema_and_constraints() -> None:
         await s.flush()
 
         s.add(UserQuota(user_id=user.id, quota_usd_limit=Decimal("5.0"), quota_usd_used=Decimal("0")))
-        s.add(InviteCode(code_hash=hash_invite_code("CODE-1"), created_by=user.id))
+        invite = InviteCode(code_hash=hash_invite_code("CODE-1"), created_by=user.id)
+        api_key = UserApiKey(
+            user_id=user.id, provider="mock", label="Test", base_url="https://example.com",
+            encrypted_key=b"placeholder",
+        )
+        s.add_all([invite, api_key])
         proj = Project(owner_id=user.id, name="Demo Paper")
         s.add(proj)
         await s.flush()
@@ -171,8 +181,28 @@ async def test_nine_tables_schema_and_constraints() -> None:
         await s.flush()
 
         now_ms = int(time.time() * 1000)
+        chunk = KnowledgeChunk(
+            project_id=proj.id, doc_name="example.txt", chunk_index=0, content="example",
+        )
+        usage = UsageLedger(
+            usage_id="test-usage", user_id=user.id, session_id=sess.id, root_session_id=sess.id,
+            turn_id="first-turn", model_id="mock", is_byok=False, prompt_tokens=5,
+            completion_tokens=1, cached_tokens=2, cost_usd=Decimal("0.123456"),
+        )
+        s.add_all([chunk, usage])
         s.add(SessionEventRecord(session_id=sess.id, seq=0, type="session/start", time_ms=now_ms, data={}))
         await s.commit()
+        await s.refresh(usage)
+        assert (sess.approval_mode, sess.lease_epoch, sess.active_turn_id, sess.lifecycle) == (
+            "auto_edit", 0, None, "active",
+        )
+        assert (proj.files_revision, proj.kb_generation, proj.lifecycle) == (0, 1, "active")
+        assert (chunk.source_path, chunk.source_sha256, chunk.generation) == ("", "", 1)
+        assert invite.grant_role == "user"
+        assert api_key.model_capabilities_json == {}
+        assert (usage.purpose, usage.mode_epoch_id, usage.cost_usd) == (
+            "step", None, Decimal("0.123456"),
+        )
 
         # Verify unique constraint (session_id, seq)
         s.add(SessionEventRecord(session_id=sess.id, seq=0, type="turn/start", time_ms=now_ms, data={}))

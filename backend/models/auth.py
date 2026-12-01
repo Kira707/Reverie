@@ -1,4 +1,4 @@
-"""Auth, invite codes, quota, and encrypted BYOK API key ORM models (tables 1-4)."""
+"""Auth, invite, quota, encrypted BYOK API key, and usage ledger models."""
 
 from __future__ import annotations
 
@@ -67,6 +67,7 @@ class InviteCode(Base):
     )
     max_uses: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     used_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    grant_role: Mapped[str] = mapped_column(String(16), default="user", server_default="user")
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -110,6 +111,9 @@ class UserApiKey(Base):
     enabled_models_json: Mapped[list[str]] = mapped_column(
         JSONBType, nullable=False, default=list
     )
+    model_capabilities_json: Mapped[dict[str, object]] = mapped_column(
+        JSONBType, default=dict, server_default="{}"
+    )
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
@@ -119,3 +123,24 @@ class UserApiKey(Base):
     )
 
     user: Mapped[User] = relationship(back_populates="api_keys")
+
+
+class UsageLedger(Base):
+    __tablename__ = "usage_ledger"
+
+    usage_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("users.id", ondelete="CASCADE"))
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        GUID(), ForeignKey("sessions.id", ondelete="CASCADE")
+    )
+    root_session_id: Mapped[uuid.UUID] = mapped_column(GUID())
+    turn_id: Mapped[str] = mapped_column(String(64))
+    mode_epoch_id: Mapped[str | None] = mapped_column(String(64))
+    purpose: Mapped[str] = mapped_column(String(24), default="step", server_default="step")
+    model_id: Mapped[str] = mapped_column(String(128))
+    is_byok: Mapped[bool] = mapped_column(Boolean)
+    prompt_tokens: Mapped[int] = mapped_column(Integer)
+    completion_tokens: Mapped[int] = mapped_column(Integer)
+    cached_tokens: Mapped[int] = mapped_column(Integer)
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
