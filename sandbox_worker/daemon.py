@@ -1,7 +1,7 @@
 """Resident network-isolated sandbox worker daemon (Unix Domain Socket + execve + setrlimit).
 
-Runs inside a rootless, read-only, network_mode:none container. Never invokes a shell;
-every command executes directly via execve in its own process group with hard resource limits.
+Runs inside a rootless, read-only, network_mode:none container. Direct argv and the
+explicit POSIX shell entry point share the same process-group and resource limits.
 """
 
 from __future__ import annotations
@@ -11,9 +11,10 @@ import json
 import os
 import shutil
 import signal
+import sys
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 try:
@@ -28,7 +29,7 @@ MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_PROCS = 64
 
 _FORBIDDEN_SHELLS = frozenset(
-    {"sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "cmd", "cmd.exe", "powershell", "pwsh"}
+    {"sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "cmd", "powershell", "pwsh"}
 )
 _SHELL_METACHARS = frozenset({"|", "||", "&&", ";", ">", ">>", "<", "<<", "`"})
 
@@ -40,7 +41,7 @@ def validate_argv(argv: Any) -> list[str]:
     if any("\x00" in arg for arg in argv):
         raise ValueError("argv contains illegal NUL byte")
 
-    exe = Path(argv[0]).name.lower()
+    exe = PureWindowsPath(argv[0]).name.lower().removesuffix(".exe")
     if exe in _FORBIDDEN_SHELLS:
         raise ValueError(f"Direct shell invocation is forbidden in sandbox: {argv[0]!r}")
     for token in argv[1:]:
@@ -87,6 +88,28 @@ def _truncate_output(raw: bytes) -> str:
     return f"{kept}\n... [truncated {len(raw) - MAX_OUTPUT_BYTES} bytes]"
 
 
+def _request_argv(payload: dict[str, Any], cwd: Path) -> list[str]:
+    invocation = {"argv", "command", "python_script"} & payload.keys()
+    if len(invocation) != 1:
+        raise ValueError("Supply exactly one of argv, command or python_script")
+    if "command" in invocation:
+        command = payload["command"]
+        if not isinstance(command, str) or not command.strip() or "\x00" in command:
+            raise ValueError("command must be a non-blank string without NUL bytes")
+        return ["/bin/sh", "-c", command]
+    if "python_script" in invocation:
+        script = payload["python_script"]
+        if not isinstance(script, str) or not script or "\x00" in script:
+            raise ValueError("python_script must be a non-empty relative path")
+        if Path(script).is_absolute() or ".." in Path(script).parts:
+            raise ValueError("python_script must be relative to cwd")
+        target = (cwd / script).resolve()
+        if not target.is_relative_to(cwd) or not target.is_file():
+            raise ValueError("python_script must be a file within cwd")
+        return [sys.executable, str(target)]
+    return validate_argv(payload["argv"])
+
+
 async def execute_request(
     payload: dict[str, Any],
     *,
@@ -94,20 +117,29 @@ async def execute_request(
     semaphore: asyncio.Semaphore,
 ) -> dict[str, Any]:
     """Execute one validated JSON request under concurrency and resource caps."""
-    argv = validate_argv(payload.get("argv"))
     timeout_s = max(1, min(MAX_TIMEOUT_S, int(payload.get("timeout_s") or MAX_TIMEOUT_S)))
     cwd = resolve_contained_cwd(workspace_base, str(payload.get("cwd") or "."))
+    argv = _request_argv(payload, cwd)
 
     async with semaphore:
         tmp_dir = tempfile.mkdtemp(prefix="rev_sbx_")
+        # Allowlist only. Shell startup variables (ENV/BASH_ENV) and host secrets stay outside.
         env = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
             "HOME": tmp_dir,
             "TMPDIR": tmp_dir,
             "TEMP": tmp_dir,
             "TMP": tmp_dir,
             "PYTHONIOENCODING": "utf-8",
             "MPLBACKEND": "Agg",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "core.fsmonitor",
+            "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "diff.ignoreSubmodules",
+            "GIT_CONFIG_VALUE_1": "all",
         }
         start = time.monotonic()
         proc: asyncio.subprocess.Process | None = None
@@ -125,18 +157,19 @@ async def execute_request(
                 kwargs["preexec_fn"] = lambda: _apply_posix_rlimits(timeout_s)
 
             proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
+            output = asyncio.create_task(proc.communicate())
             try:
-                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+                stdout_b, stderr_b = await asyncio.wait_for(asyncio.shield(output), timeout=timeout_s)
             except asyncio.TimeoutError:
                 timed_out = True
                 if os.name == "posix":
                     try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        os.killpg(proc.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
                 else:
                     proc.kill()
-                stdout_b, stderr_b = await proc.communicate()
+                stdout_b, stderr_b = await output
 
             duration_ms = int((time.monotonic() - start) * 1000)
             exit_code = -9 if timed_out else int(proc.returncode if proc.returncode is not None else -1)
@@ -146,6 +179,9 @@ async def execute_request(
                 "stderr": _truncate_output(stderr_b),
                 "timed_out": timed_out,
                 "duration_ms": duration_ms,
+                "error_kind": (
+                    "executable_not_found" if "command" in payload and exit_code == 127 else None
+                ),
             }
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -168,12 +204,22 @@ async def handle_client(
                 raise ValueError("Request payload must be a JSON object")
             resp = await execute_request(req, workspace_base=workspace_base, semaphore=semaphore)
         except Exception as exc:
+            if isinstance(exc, FileNotFoundError):
+                error_kind = "executable_not_found"
+                detail = "Executable is unavailable"
+            elif isinstance(exc, ValueError):
+                error_kind = "invalid_arguments"
+                detail = str(exc)
+            else:
+                error_kind = "sandbox_error"
+                detail = "Unable to execute request"
             resp = {
                 "exit_code": 126,
                 "stdout": "",
-                "stderr": f"Sandbox rejected request: {exc}",
+                "stderr": f"Sandbox rejected request: {detail}",
                 "timed_out": False,
                 "duration_ms": 0,
+                "error_kind": error_kind,
             }
         writer.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
         await writer.drain()

@@ -192,6 +192,10 @@ class ToolRegistry:
             args = parse_arguments(raw_arguments)
             _validate_basic_schema(spec, args)
         except ToolArgumentError as exc:
+            if name == "run_command":
+                from .builtin.sandbox_exec import command_failure
+
+                return command_failure(tool_ctx, "invalid_arguments", str(exc))
             return ToolOutput(content=f"Argument error: {exc}", is_error=True)
 
         handler = self._handlers[name]

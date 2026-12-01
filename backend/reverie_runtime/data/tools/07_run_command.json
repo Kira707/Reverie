@@ -1,13 +1,19 @@
 {
   "name": "run_command",
-  "description": "Execute a command inside the isolated project sandbox via direct argv (no shell pipes or redirections). Read-only inspection commands run directly; mutating or interpreter commands require approval.",
+  "description": "Execute a command in the project sandbox. Prefer command with the shell syntax from the project command environment. Supply exactly one of command or argv. Verified read-only commands can run without approval.",
   "permission": "exec",
   "stops_turn": false,
   "parameters": {
     "type": "object",
     "properties": {
+      "command": {
+        "type": "string",
+        "minLength": 1,
+        "description": "A command in the active shell (PowerShell on Windows, POSIX sh on Linux)."
+      },
       "argv": {
         "type": "array",
+        "minItems": 1,
         "items": {
           "type": "string"
         },
@@ -24,7 +30,10 @@
         "description": "Execution timeout in seconds (default: 20, max: 30)."
       }
     },
-    "required": ["argv"],
+    "oneOf": [
+      {"required": ["command"]},
+      {"required": ["argv"]}
+    ],
     "additionalProperties": false
   }
 }

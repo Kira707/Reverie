@@ -82,6 +82,44 @@ def test_parse_arguments_strict_fallback_and_truncation() -> None:
         parse_arguments(truncated)
 
 
+async def test_read_empty_and_streamed_line_boundaries(tmp_path: Path) -> None:
+    registry = build_default_registry()
+    ctx = ToolContext("session", "project", tmp_path, "read")
+
+    async def read(path: str, **lines: int):
+        return await registry.execute("read", json.dumps({"path": path, **lines}), ctx)
+
+    (tmp_path / "empty.txt").touch()
+    for value in (await read("empty.txt"), await read("empty.txt", start_line=1)):
+        assert not value.is_error and value.content == "[empty.txt] (empty file, 0 lines)"
+    invalid = await read("empty.txt", start_line=2, end_line=1)
+    assert invalid.is_error and "end_line (1) must be >= start_line (2)" in invalid.content
+
+    chunk_size = 64 * 1024
+    first = b"x" * (chunk_size - 1) + "\u4e2d\r\n".encode()
+    second = b"y" * (chunk_size * 2 - 1 - len(first)) + b"\r\n"
+    (tmp_path / "split.txt").write_bytes(first + second + "\r\u6587\u2028end".encode())
+    selected = await read("split.txt", start_line=3, end_line=20)
+    assert not selected.is_error
+    assert selected.content == "[split.txt | lines 3-5 of 5]\n    3 | \n    4 | \u6587\n    5 | end"
+    beyond = await read("split.txt", start_line=6)
+    assert beyond.is_error and "total lines (5)" in beyond.content
+
+
+async def test_read_output_window_and_utf8_byte_limit(tmp_path: Path) -> None:
+    registry = build_default_registry()
+    ctx = ToolContext("session", "project", tmp_path, "read")
+    (tmp_path / "lines.txt").write_text("line\n" * 300, encoding="utf-8")
+    default = await registry.execute("read", '{"path":"lines.txt"}', ctx)
+    assert "lines 1-250 of 300" in default.content and "start_line=251" in default.content
+
+    (tmp_path / "large.txt").write_text(("\u754c" * (100 * 1024) + "\n") * 8, encoding="utf-8")
+    large = await registry.execute("read", '{"path":"large.txt","end_line":8}', ctx)
+    assert not large.is_error and "lines 1-3 of 8" in large.content
+    assert "[line truncated]" in large.content and "start_line=4" in large.content
+    assert "\ufffd" not in large.content and len(large.content.encode("utf-8")) < 64 * 1024
+
+
 async def test_fs_tools_ui_diff_and_security(tmp_path: Path) -> None:
     reg = build_default_registry()
     names = [s["function"]["name"] for s in reg.schemas()]

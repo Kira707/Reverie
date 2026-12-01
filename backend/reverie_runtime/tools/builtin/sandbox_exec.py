@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ...protocols import ToolContext, ToolOutput
+from ...sandbox.worker_client import validate_sandbox_argv, validate_sandbox_command
 from ...sandbox.workspace import contained_path
 
 _ARTIFACT_EXTENSIONS = frozenset(
@@ -103,7 +104,11 @@ async def tool_run_python(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
     before_snap = await asyncio.to_thread(_prepare)
     try:
-        res = await ctx.sandbox.exec([sys.executable, script_rel], ".", timeout_s)
+        exec_python = getattr(ctx.sandbox, "exec_python", None)
+        if exec_python is not None:
+            res = await exec_python(script_rel, ".", timeout_s)
+        else:
+            res = await ctx.sandbox.exec([sys.executable, script_rel], ".", timeout_s)
     finally:
         await asyncio.to_thread(script_abs.unlink, missing_ok=True)
 
@@ -125,22 +130,39 @@ async def tool_run_python(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     )
 
 
+def command_failure(ctx: ToolContext, kind: str, detail: str) -> ToolOutput:
+    environment = getattr(ctx.sandbox, "command_environment", "OS / Shell unavailable")
+    return ToolOutput(content=f"[{kind} | {environment}]\n{detail}", is_error=True)
+
+
 async def tool_run_command(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    try:
+        if ("command" in args) == ("argv" in args):
+            raise ValueError("Supply exactly one of command or argv")
+        command = validate_sandbox_command(args["command"]) if "command" in args else None
+        argv = validate_sandbox_argv(args["argv"]) if "argv" in args else None
+        cwd = args.get("cwd") or "."
+        timeout_s = max(1, min(30, int(args.get("timeout_s") or 20)))
+        target_cwd = contained_path(ctx.workspace_root, cwd)
+        rel_cwd = target_cwd.relative_to(ctx.workspace_root.resolve()).as_posix()
+    except (TypeError, ValueError) as exc:
+        return command_failure(ctx, "invalid_arguments", str(exc))
+
     if ctx.sandbox is None:
-        return ToolOutput(
-            content="Sandbox is not configured for this runtime context.",
-            is_error=True,
-        )
+        return command_failure(ctx, "sandbox_unavailable", "Sandbox is not configured.")
 
-    argv = [str(a) for a in args["argv"]]
-    cwd = str(args.get("cwd") or ".")
-    timeout_s = max(1, min(30, int(args.get("timeout_s") or 20)))
-
-    # Validate containment before calling sandbox.
-    target_cwd = contained_path(ctx.workspace_root, cwd)
-    rel_cwd = target_cwd.relative_to(ctx.workspace_root.resolve()).as_posix()
-
-    res = await ctx.sandbox.exec(argv, rel_cwd, timeout_s)
+    try:
+        if command is not None:
+            res = await ctx.sandbox.exec_command(command, rel_cwd, timeout_s)
+        else:
+            assert argv is not None
+            res = await ctx.sandbox.exec(argv, rel_cwd, timeout_s)
+    except FileNotFoundError:
+        return command_failure(ctx, "executable_not_found", "Executable or shell is unavailable.")
+    except ValueError as exc:
+        return command_failure(ctx, "invalid_arguments", str(exc))
+    except (OSError, RuntimeError):
+        return command_failure(ctx, "sandbox_error", "Sandbox execution could not be completed.")
     content = _format_exec_output(
         exit_code=res.exit_code,
         stdout=res.stdout,
@@ -149,10 +171,11 @@ async def tool_run_command(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
         duration_ms=res.duration_ms,
         artifacts=[],
     )
-    return ToolOutput(
-        content=content,
-        is_error=res.exit_code != 0 or res.timed_out,
-    )
+    if res.timed_out:
+        return command_failure(ctx, "timed_out", content)
+    if res.error_kind or res.exit_code != 0:
+        return command_failure(ctx, res.error_kind or "nonzero_exit", content)
+    return ToolOutput(content=content)
 
 
 HANDLERS = {

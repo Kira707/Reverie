@@ -8,11 +8,14 @@ the model-visible ``content`` payload.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import difflib
 import fnmatch
+import io
 import os
 import re
 import shutil
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +23,10 @@ from ...protocols import ToolContext, ToolOutput
 from ...sandbox.workspace import WorkspaceManager, contained_path
 
 _DEFAULT_READ_WINDOW = 250
+_READ_CHUNK_BYTES = 64 * 1024
+_READ_OUTPUT_BYTES = 64 * 1024
+_READ_LINE_BYTES = 16 * 1024
+_LINE_END = re.compile(r"[\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 _MAX_GLOB_RESULTS = 200
 _SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv"})
 
@@ -34,22 +41,80 @@ def _unified_diff(rel_path: str, before: str, after: str) -> str:
     return "".join(lines)
 
 
+def _scan_read_lines(target: Path, start: int, end: int) -> tuple[int, list[str]]:
+    if not target.is_file():
+        if not target.exists():
+            raise FileNotFoundError("File not found")
+        raise ValueError("Path must be a regular file")
+
+    decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(), True)
+    rows: list[str] = []
+    fragments: list[str] = []
+    line_number = 1
+    line_bytes = 0
+    output_bytes = 0
+    clipped = False
+    line_open = False
+    budget_exhausted = False
+
+    def consume(segment: str, *, newline: bool) -> None:
+        nonlocal line_number, line_bytes, clipped, line_open, output_bytes, budget_exhausted
+        if start <= line_number <= end and not budget_exhausted:
+            if segment and not clipped:
+                raw = segment.encode("utf-8")
+                room = _READ_LINE_BYTES - line_bytes
+                kept = raw[:room]
+                fragments.append(kept.decode("utf-8", errors="ignore"))
+                line_bytes += len(kept)
+                clipped = len(raw) > room
+            if newline:
+                prefix = f"{line_number:>5} | "
+                marker = " ... [line truncated]" if clipped else ""
+                row_bytes = len(prefix) + line_bytes + len(marker) + 1
+                if output_bytes + row_bytes > _READ_OUTPUT_BYTES:
+                    budget_exhausted = True
+                else:
+                    rows.append(prefix + "".join(fragments) + marker)
+                    output_bytes += row_bytes
+                fragments.clear()
+                line_bytes = 0
+                clipped = False
+        if newline:
+            line_number += 1
+            line_open = False
+        elif segment:
+            line_open = True
+
+    with target.open("rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Path must be a regular file")
+        if info.st_size == 0:
+            return 0, []
+        while True:
+            raw = source.read(_READ_CHUNK_BYTES)
+            text = decoder.decode(raw, final=not raw)
+            offset = 0
+            for match in _LINE_END.finditer(text):
+                consume(text[offset:match.start()], newline=True)
+                offset = match.end()
+            consume(text[offset:], newline=False)
+            if not raw:
+                break
+    if line_open:
+        consume("", newline=True)
+    return line_number - 1, rows
+
+
 async def tool_read(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     target = contained_path(ctx.workspace_root, args["path"])
-    if not target.exists():
-        raise FileNotFoundError(f"File not found: {args['path']}")
-    if target.is_dir():
-        raise IsADirectoryError(f"Path is a directory, not a file: {args['path']}")
-
-    text = await asyncio.to_thread(target.read_text, encoding="utf-8")
-    lines = text.splitlines()
-    total = len(lines)
     start = max(1, int(args.get("start_line") or 1))
-    end = int(args.get("end_line") or min(total, start + _DEFAULT_READ_WINDOW - 1))
+    explicit_end = args.get("end_line")
+    end = start + _DEFAULT_READ_WINDOW - 1 if explicit_end is None else int(explicit_end)
     if end < start:
         raise ValueError(f"end_line ({end}) must be >= start_line ({start})")
-    end = min(total, end)
 
+    total, numbered = await asyncio.to_thread(_scan_read_lines, target, start, end)
     rel = target.relative_to(ctx.workspace_root.resolve()).as_posix()
     if total == 0:
         return ToolOutput(content=f"[{rel}] (empty file, 0 lines)")
@@ -60,7 +125,7 @@ async def tool_read(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             is_error=True,
         )
 
-    numbered = [f"{idx:>5} | {lines[idx - 1]}" for idx in range(start, end + 1)]
+    end = start + len(numbered) - 1
     header = f"[{rel} | lines {start}-{end} of {total}]"
     footer = ""
     if end < total:

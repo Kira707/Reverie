@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from ..protocols import ExecResult
@@ -21,7 +23,7 @@ MAX_SANDBOX_TIMEOUT_S = 30
 MAX_OUTPUT_BYTES = 256 * 1024
 
 _FORBIDDEN_SHELLS = frozenset(
-    {"sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "cmd", "cmd.exe", "powershell", "pwsh"}
+    {"sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "cmd", "powershell", "pwsh"}
 )
 _SHELL_METACHARS = frozenset({"|", "||", "&&", ";", ">", ">>", "<", "<<", "`"})
 
@@ -35,7 +37,7 @@ def validate_sandbox_argv(argv: list[str]) -> list[str]:
     if any("\x00" in a for a in argv):
         raise ValueError("argv contains illegal NUL byte")
 
-    exe = Path(argv[0]).name.lower()
+    exe = PureWindowsPath(argv[0]).name.lower().removesuffix(".exe")
     if exe in _FORBIDDEN_SHELLS:
         raise ValueError(f"Direct shell invocation is forbidden: {argv[0]!r}")
     for arg in argv[1:]:
@@ -44,15 +46,66 @@ def validate_sandbox_argv(argv: list[str]) -> list[str]:
     return list(argv)
 
 
+def validate_sandbox_command(command: str) -> str:
+    if not isinstance(command, str) or not command.strip() or "\x00" in command:
+        raise ValueError("command must be a non-blank string without NUL bytes")
+    return command
+
+
 def _truncate(raw: bytes) -> str:
-    if len(raw) <= MAX_OUTPUT_BYTES:
-        return raw.decode("utf-8", errors="replace")
-    head = raw[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
-    return f"{head}\n... [truncated {len(raw) - MAX_OUTPUT_BYTES} bytes]"
+    kept = raw[:MAX_OUTPUT_BYTES]
+    clipped = len(raw) > len(kept)
+    encodings = ("utf-8", "cp936", "gb18030") if os.name == "nt" else ("utf-8",)
+    for encoding in encodings:
+        try:
+            decoded = codecs.getincrementaldecoder(encoding)().decode(kept, final=not clipped)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        decoded = kept.decode("utf-8", errors="replace")
+    if clipped:
+        return f"{decoded}\n... [truncated {len(raw) - len(kept)} bytes]"
+    return decoded
+
+
+def _windows_system_directory() -> Path:
+    return Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+
+
+def _powershell_executable() -> Path:
+    # Resolve from system installation locations. PATH and cwd can contain project files.
+    program_files = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles")
+    if program_files:
+        pwsh = Path(program_files) / "PowerShell" / "7" / "pwsh.exe"
+        if pwsh.is_absolute() and pwsh.is_file():
+            return pwsh
+    powershell = _windows_system_directory() / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if not powershell.is_absolute() or not powershell.is_file():
+        raise FileNotFoundError("PowerShell installation unavailable")
+    return powershell
+
+
+def _powershell_script(command: str) -> str:
+    return (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; try { & {\n"
+        f"{command}\n"
+        "if ($?) { $script:reverieExitCode = 0 } "
+        "elseif ($LASTEXITCODE) { $script:reverieExitCode = $LASTEXITCODE } "
+        "else { $script:reverieExitCode = 1 }\n"
+        "} | Out-Default; exit $script:reverieExitCode\n"
+        "} catch [System.Management.Automation.CommandNotFoundException] {\n"
+        "[Console]::Error.WriteLine($_.Exception.Message); exit 127\n"
+        "} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"
+    )
 
 
 class SandboxWorkerClient:
     """IPC client talking over Unix Domain Socket to the resident network_mode:none sandbox-worker."""
+
+    command_environment = "Linux / POSIX sh"
 
     def __init__(
         self,
@@ -77,7 +130,18 @@ class SandboxWorkerClient:
         return await asyncio.open_unix_connection(self._socket_path)
 
     async def exec(self, argv: list[str], cwd: str, timeout_s: int) -> ExecResult:
-        clean_argv = validate_sandbox_argv(argv)
+        return await self._request({"argv": validate_sandbox_argv(argv)}, cwd, timeout_s)
+
+    async def exec_command(self, command: str, cwd: str, timeout_s: int) -> ExecResult:
+        return await self._request({"command": validate_sandbox_command(command)}, cwd, timeout_s)
+
+    async def exec_python(self, script: str, cwd: str, timeout_s: int) -> ExecResult:
+        target_cwd = contained_path(self._workspace_root, cwd or ".")
+        script_path = contained_path(target_cwd, script)
+        script_rel = script_path.relative_to(target_cwd).as_posix()
+        return await self._request({"python_script": script_rel}, cwd, timeout_s)
+
+    async def _request(self, invocation: dict[str, Any], cwd: str, timeout_s: int) -> ExecResult:
         clamped_timeout = max(1, min(MAX_SANDBOX_TIMEOUT_S, int(timeout_s)))
 
         target_cwd = contained_path(self._workspace_root, cwd or ".")
@@ -91,7 +155,7 @@ class SandboxWorkerClient:
         reader, writer = await self._open_stream()
         try:
             req = {
-                "argv": clean_argv,
+                **invocation,
                 "cwd": worker_cwd,
                 "timeout_s": clamped_timeout,
             }
@@ -108,6 +172,7 @@ class SandboxWorkerClient:
                 stderr=str(data.get("stderr", "")),
                 timed_out=bool(data.get("timed_out", False)),
                 duration_ms=int(data.get("duration_ms", 0)),
+                error_kind=data.get("error_kind"),
             )
         finally:
             writer.close()
@@ -123,6 +188,8 @@ class LocalRestrictedSandbox:
     Production deployments MUST use SandboxWorkerClient backed by network_mode:none container.
     """
 
+    command_environment = "Windows / PowerShell" if os.name == "nt" else "Linux / POSIX sh"
+
     def __init__(self, workspace_root: Path | str, *, max_concurrency: int = 2) -> None:
         self._workspace_root = Path(workspace_root).resolve()
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
@@ -131,7 +198,9 @@ class LocalRestrictedSandbox:
     def _build_sanitized_env(tmp_dir: str) -> dict[str, str]:
         # Strip all REVERIE_*, ARK_API_KEY_*, and host secrets before spawning child processes.
         env: dict[str, str] = {
-            "PATH": os.environ.get("PATH", ""),
+            "PATH": os.pathsep.join(
+                entry for entry in os.get_exec_path() if os.path.isabs(entry)
+            ),
             "HOME": tmp_dir,
             "USERPROFILE": tmp_dir,
             "TMPDIR": tmp_dir,
@@ -139,6 +208,14 @@ class LocalRestrictedSandbox:
             "TMP": tmp_dir,
             "PYTHONIOENCODING": "utf-8",
             "MPLBACKEND": "Agg",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_NO_LAZY_FETCH": "1",
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "core.fsmonitor",
+            "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "diff.ignoreSubmodules",
+            "GIT_CONFIG_VALUE_1": "all",
         }
         if os.name == "nt":
             for win_key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"):
@@ -148,17 +225,15 @@ class LocalRestrictedSandbox:
 
     @staticmethod
     async def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
-        if proc.returncode is not None:
-            return
         if os.name == "posix":
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
         else:
             # Windows: kill entire process tree via taskkill /T /F.
             killer = await asyncio.create_subprocess_exec(
-                "taskkill",
+                str(_windows_system_directory() / "taskkill.exe"),
                 "/T",
                 "/F",
                 "/PID",
@@ -166,14 +241,39 @@ class LocalRestrictedSandbox:
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await killer.wait()
+            if await killer.wait() != 0 and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
 
     async def exec(self, argv: list[str], cwd: str, timeout_s: int) -> ExecResult:
-        clean_argv = validate_sandbox_argv(argv)
+        return await self._execute(validate_sandbox_argv(argv), cwd, timeout_s)
+
+    async def exec_command(self, command: str, cwd: str, timeout_s: int) -> ExecResult:
+        command = validate_sandbox_command(command)
+        if os.name == "nt":
+            argv = [
+                str(_powershell_executable()), "-NoProfile", "-NonInteractive", "-Command",
+                _powershell_script(command),
+            ]
+        else:
+            argv = ["/bin/sh", "-c", command]
+        return await self._execute(argv, cwd, timeout_s, shell=True)
+
+    async def exec_python(self, script: str, cwd: str, timeout_s: int) -> ExecResult:
+        target_cwd = contained_path(self._workspace_root, cwd or ".")
+        return await self._execute(
+            [sys.executable, str(contained_path(target_cwd, script))], cwd, timeout_s
+        )
+
+    async def _execute(
+        self, argv: list[str], cwd: str, timeout_s: int, *, shell: bool = False
+    ) -> ExecResult:
         clamped_timeout = max(1, min(MAX_SANDBOX_TIMEOUT_S, int(timeout_s)))
         target_cwd = contained_path(self._workspace_root, cwd or ".")
         if not target_cwd.exists() or not target_cwd.is_dir():
-            raise FileNotFoundError(f"Working directory does not exist: {cwd!r}")
+            raise ValueError(f"Working directory does not exist: {cwd!r}")
 
         async with self._semaphore:
             tmp_dir = tempfile.mkdtemp(prefix="rev_local_sbx_")
@@ -192,15 +292,16 @@ class LocalRestrictedSandbox:
                 else:
                     kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
-                proc = await asyncio.create_subprocess_exec(*clean_argv, **kwargs)
+                proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
+                output = asyncio.create_task(proc.communicate())
                 try:
                     stdout_b, stderr_b = await asyncio.wait_for(
-                        proc.communicate(), timeout=clamped_timeout
+                        asyncio.shield(output), timeout=clamped_timeout
                     )
                 except asyncio.TimeoutError:
                     timed_out = True
                     await self._kill_process_tree(proc)
-                    stdout_b, stderr_b = await proc.communicate()
+                    stdout_b, stderr_b = await output
 
                 duration_ms = int((time.monotonic() - start) * 1000)
                 exit_code = -9 if timed_out else int(proc.returncode if proc.returncode is not None else -1)
@@ -210,6 +311,7 @@ class LocalRestrictedSandbox:
                     stderr=_truncate(stderr_b),
                     timed_out=timed_out,
                     duration_ms=duration_ms,
+                    error_kind="executable_not_found" if shell and exit_code == 127 else None,
                 )
             finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -14,9 +14,11 @@ import pytest
 
 from backend.core.config import Settings
 from backend.reverie_runtime.context import RuntimeContext
-from backend.reverie_runtime.events import TOOL_APPROVAL, TOOL_RESULT, TURN_END
+from backend.reverie_runtime.events import CONFIG_SNAPSHOT, TOOL_APPROVAL, TOOL_RESULT, TURN_END
 from backend.reverie_runtime.llm.types import LLMDelta, LLMResult, LLMToolCall
 from backend.reverie_runtime.loop import HookBus, resume_turn, run_turn
+from backend.reverie_runtime.loop.modes import attach_mode_hooks
+from backend.reverie_runtime.protocols import ToolContext
 from backend.reverie_runtime.sandbox import (
     LocalRestrictedSandbox,
     SandboxWorkerClient,
@@ -28,6 +30,7 @@ from backend.reverie_runtime.tools import (
     StrictApprovalPolicy,
     build_runtime_registry,
 )
+from backend.reverie_runtime.tools.approval import effective_tool_permission, is_readonly_command
 from sandbox_worker import daemon as worker_daemon
 
 
@@ -147,8 +150,6 @@ out.mkdir(exist_ok=True)
 (out / "plot.png").write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + b"\\x00" * 16)
 print("artifacts-ready")
 """
-    from backend.reverie_runtime.protocols import ToolContext
-
     tctx = ToolContext(
         session_id="s1",
         project_id="p1",
@@ -266,3 +267,169 @@ async def test_approval_policy_hitl_and_strict_subagent_policy(tmp_path: Path) -
     sub_res = next(e for e in sub_evs if e.type == TOOL_RESULT and e.data["tool_call_id"] == "c_sub")
     assert sub_res.data["is_error"] is True and "Subagent policy denied" in sub_res.data["content"]
     assert sub_evs[-1].type == TURN_END
+
+
+@pytest.mark.parametrize("mode", ["plan", "standard"])
+async def test_run_command_effective_permissions(tmp_path: Path, mode: str) -> None:
+    (tmp_path / "notes.txt").write_text("notes", encoding="utf-8")
+    hooks = HookBus()
+    attach_mode_hooks(hooks, mode)
+    hooks.on_pre_execute(ApprovalPolicy())
+    sandbox = LocalRestrictedSandbox(tmp_path)
+    ctx = RuntimeContext(
+        session_id="readonly",
+        project_id="project",
+        workspace_root=tmp_path,
+        store=MemoryEventStore(),
+        model=_ScriptedAdapter([
+            LLMResult(
+                content="",
+                tool_calls=[
+                    LLMToolCall("read", "run_command", '{"command":"cat notes.txt"}'),
+                    LLMToolCall("write", "run_command", '{"command":"echo changed > notes.txt"}'),
+                ],
+                finish_reason="tool_calls",
+            ),
+            LLMResult(content="done", finish_reason="stop"),
+        ]),
+        tools=build_runtime_registry(),
+        system_prompt="SYS",
+        execution_mode=mode,
+        sandbox=sandbox,
+        hooks=hooks,
+    )
+    events = [event async for event in run_turn(ctx, "Inspect notes")]
+    snapshot = next(event for event in events if event.type == CONFIG_SNAPSHOT)
+    assert sandbox.command_environment in snapshot.data["system_prompt"]
+    assert str(tmp_path) not in snapshot.data["system_prompt"]
+    read = next(event for event in events if event.type == TOOL_RESULT and event.data["tool_call_id"] == "read")
+    assert not read.data["is_error"] and "notes" in read.data["content"]
+    if mode == "plan":
+        write = next(event for event in events if event.type == TOOL_RESULT and event.data["tool_call_id"] == "write")
+        assert write.data["is_error"] and "read-only lock" in write.data["content"]
+    else:
+        approval = next(event for event in events if event.type == TOOL_APPROVAL)
+        assert approval.data["tool_call_id"] == "write" and approval.data["permission"] == "exec"
+    assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == "notes"
+
+
+def test_readonly_command_uses_narrow_options() -> None:
+    for command in (
+        "pwd", "ls -la", 'Get-ChildItem -LiteralPath "space dir"', "cat notes.txt",
+        "head -n 3 notes.txt", "rg -n 'search term' notes.txt", "find . -type f",
+        "git status --short", "git diff --stat", "git log -n 1", "git show HEAD",
+        "git branch --show-current", "python --version",
+    ):
+        assert is_readonly_command({"command": command}), command
+    for command in (
+        "pwd; ls", "ls && pwd", "ls || pwd", "cat a | head", "ls > out",
+        "cat < in", "ls `pwd`", "ls $(pwd)", "ls\nls", "ls\tls", "ls *", "ls name#suffix",
+        "./ls", "cat ../outside", "Get-Content env:SECRET", "python -c code",
+        "git -c core.fsmonitor=evil status", "git --git-dir repo status", "git --work-tree repo status",
+        "git diff --ext-diff", "git branch create", "pytest --collect-only",
+    ):
+        assert not is_readonly_command({"command": command}), command
+    for argv in (["rg", "--pre=cmd", "pattern"], ["sort", "-o", "out"]):
+        assert not is_readonly_command({"argv": argv})
+    for option in ("-exec", "-execdir", "-delete", "-fprint"):
+        assert not is_readonly_command({"argv": ["find", ".", option, "value"]})
+    assert is_readonly_command({"argv": ["rg", "-n", "search term", "notes.txt"]})
+
+
+def test_git_execution_drivers_keep_exec_permission(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    config = project / ".git" / "config"
+    config.parent.mkdir(parents=True)
+    ctx = RuntimeContext(
+        session_id="git",
+        project_id="project",
+        workspace_root=project,
+        store=MemoryEventStore(),
+        model=_ScriptedAdapter([]),
+        tools=build_runtime_registry(),
+        system_prompt="SYS",
+    )
+    call = LLMToolCall("git", "run_command", '{"command":"git status"}')
+    config.write_text("[core]\n  filemode = false\n", encoding="utf-8")
+    assert effective_tool_permission(ctx, call, "exec") == "read"
+    config.write_text('[filter "example"]\n  clean = helper\n', encoding="utf-8")
+    assert effective_tool_permission(ctx, call, "exec") == "exec"
+
+
+async def test_local_shell_diagnostics_and_unicode(tmp_path: Path) -> None:
+    sandbox = LocalRestrictedSandbox(tmp_path)
+    registry = build_runtime_registry()
+    ctx = ToolContext("local", "project", tmp_path, "shell", sandbox)
+
+    async def run(args: dict[str, Any]):
+        return await registry.execute("run_command", json.dumps(args), ctx)
+
+    for args in ({}, {"argv": ["pwd"], "command": "pwd"}, {"command": "a\x00"}, {"command": 42}):
+        result = await run(args)
+        assert result.is_error and "invalid_arguments" in result.content
+        assert sandbox.command_environment in result.content
+    for args in ({"argv": ["reverie_missing_b31"]}, {"command": "reverie_missing_b31"}):
+        missing = await run(args)
+        assert missing.is_error and "executable_not_found" in missing.content
+    nonzero = await run({"command": "exit 23"})
+    assert nonzero.is_error and "nonzero_exit" in nonzero.content and "exit_code=23" in nonzero.content
+
+    value = "\u4e2d\u6587"
+    command = f"Write-Output '{value}'" if os.name == "nt" else f"printf '%s' '{value}'"
+    output = await run({"command": command})
+    assert not output.is_error and value in output.content
+    if os.name == "nt":
+        code = "import sys; sys.stdout.buffer.write(bytes([214,208,206,196])); sys.exit(17)"
+        executable = sys.executable.replace("'", "''")
+        native = await run({"command": f"& '{executable}' -c '{code}'"})
+        assert native.is_error and value in native.content and "exit_code=17" in native.content
+        listing = await run({"command": "pwd"})
+        assert not listing.is_error and tmp_path.name in listing.content
+    sleep = "Start-Sleep -Seconds 8" if os.name == "nt" else "sleep 8"
+    timeout = await run({"command": sleep, "timeout_s": 2})
+    assert timeout.is_error and "timed_out" in timeout.content and "exit_code=-9" in timeout.content
+
+
+async def test_worker_python_selects_its_interpreter(tmp_path: Path) -> None:
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / "probe.py").write_text(
+        "import os, sys\nassert 'BASH_ENV' not in os.environ\n"
+        "assert 'ARK_API_KEY_1' not in os.environ\nprint(sys.executable)\n",
+        encoding="utf-8",
+    )
+    sem = asyncio.Semaphore(2)
+    server = await asyncio.start_server(
+        lambda r, w: worker_daemon.handle_client(r, w, workspace_base=tmp_path, semaphore=sem),
+        "127.0.0.1", 0,
+    )
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        client = SandboxWorkerClient(
+            workspace_root=tmp_path,
+            stream_opener=lambda: asyncio.open_connection("127.0.0.1", port),
+        )
+        output = await client.exec_python("probe.py", "nested", 10)
+    assert output.exit_code == 0 and Path(output.stdout.strip()).samefile(sys.executable)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="production shell requires /bin/sh")
+async def test_worker_exec_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENV", "blocked")
+    monkeypatch.setenv("BASH_ENV", "blocked")
+    monkeypatch.setenv("ARK_API_KEY_1", "blocked")
+    sem = asyncio.Semaphore(2)
+    server = await asyncio.start_server(
+        lambda r, w: worker_daemon.handle_client(r, w, workspace_base=tmp_path, semaphore=sem),
+        "127.0.0.1", 0,
+    )
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        client = SandboxWorkerClient(
+            workspace_root=tmp_path,
+            stream_opener=lambda: asyncio.open_connection("127.0.0.1", port),
+        )
+        command = "test -z \"${ENV}${BASH_ENV}${ARK_API_KEY_1}\" && printf 'worker' | cat"
+        result = await client.exec_command(command, ".", 10)
+        missing = await client.exec_command("reverie_missing_b31", ".", 10)
+    assert result.exit_code == 0 and result.stdout == "worker"
+    assert missing.exit_code == 127 and missing.error_kind == "executable_not_found"

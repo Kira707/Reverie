@@ -122,7 +122,7 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     child_hooks.on_post_tool(make_l3_artifact_offload_hook())
 
     child_system = (
-        f"{parent_rt.effective_system_prompt()}\n\n"
+        f"{parent_rt.system_prompt}\n\n"
         f"## Subagent Role: {agent_role}\n"
         "You are an isolated child agent delegated by a parent agent. "
         "Return a concise, evidence-grounded conclusion. Interactive human approvals are disabled."

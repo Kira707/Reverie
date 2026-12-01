@@ -18,6 +18,7 @@ class ExecResult:
     stderr: str
     timed_out: bool = False
     duration_ms: int = 0
+    error_kind: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +112,14 @@ class ModelAdapter(Protocol):
 
 @runtime_checkable
 class Sandbox(Protocol):
+    @property
+    def command_environment(self) -> str: ...
+
     async def exec(self, argv: list[str], cwd: str, timeout_s: int) -> ExecResult: ...
+
+    async def exec_command(self, command: str, cwd: str, timeout_s: int) -> ExecResult: ...
+
+    async def exec_python(self, script: str, cwd: str, timeout_s: int) -> ExecResult: ...
 
 
 @runtime_checkable

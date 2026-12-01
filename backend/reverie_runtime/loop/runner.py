@@ -114,6 +114,8 @@ async def _execute_tool_calls(
     skip_pre_execute_for: str | None = None,
 ) -> AsyncIterator[tuple[str, Any]]:
     """Execute a sequence of tool calls, yielding ('event', ev) or terminal ('status', state)."""
+    from ..tools.approval import effective_tool_permission
+
     for call in calls:
         if await _is_interrupted(ctx):
             yield ("status", "interrupted")
@@ -131,7 +133,7 @@ async def _execute_tool_calls(
             )
             yield ("event", ev_call)
 
-            permission = ctx.tools.get_permission(call.name)
+            permission = effective_tool_permission(ctx, call, ctx.tools.get_permission(call.name))
             decision = await hooks.emit_pre_execute(ctx, call, permission)
             if decision.action == "deny":
                 ev_res = await _append_yield(

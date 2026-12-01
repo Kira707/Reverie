@@ -74,7 +74,14 @@ class RuntimeContext:
 
     def effective_system_prompt(self) -> str:
         """Keep static prefix byte-identical across turns; deterministic mode strips dynamic hints."""
-        return self.system_prompt
+        environment = getattr(self.sandbox, "command_environment", None)
+        if not environment:
+            return self.system_prompt
+        return (
+            f"{self.system_prompt}\n\n"
+            f"Project command environment: {environment}. Use that shell's syntax in "
+            "run_command(command=...). Specify cwd as a project-relative path."
+        )
 
     def compute_env_stamp(self) -> EnvStamp:
         prompt_hash = hashlib.sha256(self.effective_system_prompt().encode("utf-8")).hexdigest()
