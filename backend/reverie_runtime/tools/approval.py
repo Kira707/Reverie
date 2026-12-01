@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..llm.types import LLMToolCall
 from ..loop.hooks import ExecutionDecision
@@ -17,6 +17,15 @@ from .registry import ToolArgumentError, parse_arguments
 
 if TYPE_CHECKING:
     from ..context import RuntimeContext
+
+ApprovalMode = Literal["confirm_mutations", "auto_edit", "auto_all"]
+DEFAULT_APPROVAL_MODE: ApprovalMode = "auto_edit"
+
+
+def legacy_approval_mode(auto_writes: bool = True, auto_exec: bool = False) -> ApprovalMode:
+    if auto_exec:
+        return "auto_all"
+    return "auto_edit" if auto_writes else "confirm_mutations"
 
 _POLICY_PATH = Path(__file__).resolve().parent.parent / "data" / "command_policy.json"
 _WORD_CHARS = r"\w./+,\-"
@@ -234,7 +243,7 @@ class CommandPolicy:
         if exe in ("rm", "rmdir", "del", "erase"):
             return ExecutionDecision(
                 action="deny",
-                reason=f"Destructive command '{clean[0]}' is denied in sandbox",
+                reason=f"Destructive command '{executable}' is denied in sandbox",
             )
 
         if exe in self.readonly_executables:
@@ -266,18 +275,27 @@ class ApprovalPolicy:
     def __init__(
         self,
         *,
+        approval_mode: ApprovalMode | None = None,
         auto_approve_writes: bool = True,
         auto_approve_exec: bool = False,
         command_policy: CommandPolicy | None = None,
     ) -> None:
-        self.auto_approve_writes = auto_approve_writes
-        self.auto_approve_exec = auto_approve_exec
+        self.approval_mode = approval_mode or legacy_approval_mode(
+            auto_approve_writes, auto_approve_exec
+        )
+        # Preserve the legacy independent switches when an explicit mode was omitted.
+        self.auto_approve_writes = (
+            approval_mode != "confirm_mutations" if approval_mode else auto_approve_writes
+        )
+        self.auto_approve_exec = approval_mode == "auto_all" if approval_mode else auto_approve_exec
         self._cmd_policy = command_policy or load_command_policy()
 
     async def __call__(
-        self, _ctx: RuntimeContext, call: LLMToolCall, permission: str
+        self, ctx: RuntimeContext, call: LLMToolCall, permission: str
     ) -> ExecutionDecision:
-        if permission == "read":
+        if call.name == "submit_plan":
+            return ExecutionDecision(action="ask", reason="The submitted plan requires approval")
+        if permission == "read" and call.name != "run_command":
             return ExecutionDecision(action="allow")
 
         if permission == "write":
@@ -290,6 +308,7 @@ class ApprovalPolicy:
 
         # permission == "exec" (or unknown high-risk permission)
         if call.name == "run_command":
+            verified_executable = True
             try:
                 args = parse_arguments(call.arguments)
             except ToolArgumentError:
@@ -302,15 +321,22 @@ class ApprovalPolicy:
             else:
                 try:
                     command = validate_sandbox_command(args["command"])
-                except ValueError:
-                    return ExecutionDecision(action="allow")
-                first = re.match(r"[\w./\\-]+", command.lstrip())
+                except ValueError as exc:
+                    return ExecutionDecision(action="deny", reason=str(exc))
+                words = _shell_words(command)
+                verified_executable = bool(words)
+                first = words[0] if words else re.match(r"[\w./\\-]+", command.lstrip())
                 decision = (
-                    self._cmd_policy.evaluate_executable(first[0])
+                    self._cmd_policy.evaluate_executable(first if isinstance(first, str) else first[0])
                     if first
                     else ExecutionDecision(action="ask", reason="Shell command requires approval")
                 )
-            if decision.action == "ask" and self.auto_approve_exec:
+            if decision.action == "deny":
+                return decision
+            if (
+                (self.auto_approve_exec and verified_executable)
+                or effective_tool_permission(ctx, call, "exec") == "read"
+            ):
                 return ExecutionDecision(action="allow")
             return decision
 

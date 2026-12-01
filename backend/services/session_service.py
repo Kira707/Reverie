@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Iterable
 from collections import defaultdict
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast, get_args
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,9 +22,8 @@ from backend.reverie_runtime.events import (
     SESSION_FORKED,
     SESSION_START,
     STEP_START,
-    TOOL_APPROVAL,
-    TOOL_RESULT,
     TURN_END,
+    TURN_START,
     USER_MESSAGE,
     SessionEvent,
     now_ms,
@@ -46,6 +45,11 @@ from backend.reverie_runtime.session.projection import (
     unique_usage,
 )
 from backend.reverie_runtime.tools import build_default_registry
+from backend.reverie_runtime.tools.approval import (
+    ApprovalMode,
+    DEFAULT_APPROVAL_MODE,
+    legacy_approval_mode,
+)
 from backend.schemas.auth import QuotaOut
 from backend.schemas.sessions import (
     CompactResponse,
@@ -68,6 +72,7 @@ from backend.schemas.sessions import (
     TurnTraceBlockOut,
     TurnTraceOut,
 )
+from backend.services.interactions import WAITING_STATUSES, find_pending_interaction
 from backend.services.pg_event_store import PgEventStore
 from backend.services.project_service import ProjectService
 from backend.services.quota_service import PLATFORM_PROVIDER_ID, QuotaService
@@ -78,6 +83,7 @@ if TYPE_CHECKING:
 _DISALLOWED_USER_OVERRIDES = frozenset(
     {"temperature", "max_tokens", "max_completion_tokens", "max_output_tokens"}
 )
+_APPROVAL_MODES = get_args(ApprovalMode)
 
 
 def _utcnow() -> datetime:
@@ -92,11 +98,24 @@ def sanitize_model_overrides(raw: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _compute_task_state(sess: Session) -> SessionTaskState:
-    if sess.status in ("running", "awaiting_approval"):
+    if sess.status == "running" or sess.status in WAITING_STATUSES:
         return "running"
     if sess.has_unread:
         return "unread"
     return "idle"
+
+
+def resolve_approval_mode(
+    override: str | None, session_mode: str | None,
+    project_settings: dict[str, Any], user_prefs: dict[str, Any],
+) -> ApprovalMode:
+    defaults = {**user_prefs, **project_settings}
+    for mode in (override, session_mode, defaults.get("approval_mode")):
+        if mode in _APPROVAL_MODES:
+            return cast(ApprovalMode, mode)
+    return legacy_approval_mode(
+        bool(defaults.get("auto_approve_writes", True)), bool(defaults.get("auto_approve_exec", False))
+    )
 
 
 def _total_tokens(data: dict[str, Any]) -> int:
@@ -116,23 +135,16 @@ def _derive_reconciled_status(log: list[SessionEvent]) -> str:
     if not active:
         return "idle"
 
-    resolved_calls = {
-        str(ev.data.get("tool_call_id"))
-        for ev in active
-        if ev.type == TOOL_RESULT
-    }
     for ev in reversed(active):
         if ev.type == TURN_END:
             return (
                 "error" if ev.data.get("outcome") == "failed" or ev.data.get("stop_reason") == "error"
                 else "idle"
             )
-        if ev.type == TOOL_APPROVAL:
-            call_id = str(ev.data.get("tool_call_id") or "")
-            if call_id and call_id not in resolved_calls:
-                return "awaiting_approval"
         if ev.type == AGENT_ERROR:
             return "error"
+        if ev.type == TURN_START:
+            break
     return "idle"
 
 
@@ -168,12 +180,17 @@ class SessionService:
             overrides["model_id"] = payload.model_id.strip()
         if payload.thinking_effort:
             overrides["thinking_effort"] = payload.thinking_effort
+        user = await db.get(User, user_id)
 
         sess = Session(
             project_id=project.id,
             user_id=user_id,
             title=payload.title.strip(),
             mode=payload.mode,
+            approval_mode=resolve_approval_mode(
+                payload.approval_mode, None, project.settings_json or {},
+                (user.preferences_json or {}) if user else {},
+            ),
             status="idle",
             is_pinned=False,
             has_unread=False,
@@ -226,6 +243,7 @@ class SessionService:
             forked_at_seq=sess.forked_at_seq,
             title=sess.title,
             mode=sess.mode,
+            approval_mode=resolve_approval_mode(None, sess.approval_mode, {}, {}),
             status=sess.status,
             task_state=_compute_task_state(sess),
             is_pinned=bool(sess.is_pinned),
@@ -352,6 +370,8 @@ class SessionService:
             sess.has_unread = payload.has_unread
         if payload.mode is not None:
             sess.mode = payload.mode
+        if payload.approval_mode is not None:
+            sess.approval_mode = payload.approval_mode
         if payload.preset_id is not None:
             sess.preset_id = payload.preset_id
 
@@ -406,8 +426,17 @@ class SessionService:
         if owner is not None:
             return sess
 
-        log = await self._store.read(sid_str)
-        healed = _derive_reconciled_status(log)
+        sess = await self._store.lock_session(db, sess.id)
+        if sess.status != "running" or await coordinator.get_turn_owner(sid_str) is not None:
+            await db.commit()
+            return sess
+        log = await self._store.read_in_tx(db, sid_str)
+        pending = find_pending_interaction(sid_str, log, active_turn_id=sess.active_turn_id)
+        healed = (
+            "awaiting_input" if pending.info.kind == "question" else "awaiting_approval"
+        ) if pending else _derive_reconciled_status(log)
+        if pending is None:
+            sess.active_turn_id = None
         sess.status = healed
         sess.updated_at = _utcnow()
         await db.commit()
@@ -584,9 +613,19 @@ class SessionService:
         q = await quota_service.get_quota(db, user_id)
         q_limit = float(q.quota_usd_limit)
         q_used = float(q.quota_usd_used)
+        pending = find_pending_interaction(str(sess.id), log, active_turn_id=sess.active_turn_id)
+        active_mode = None
+        if sess.active_turn_id:
+            active_mode = next((
+                event.data.get("approval_mode") for event in reversed(log)
+                if event.type == TURN_START and event.data.get("turn_id") == sess.active_turn_id
+            ), None)
         return SessionStatusOut(
             session_id=sess.id,
             mode=sess.mode,
+            approval_mode=resolve_approval_mode(active_mode, sess.approval_mode, {}, {}),
+            status=sess.status,
+            pending_interaction=pending.info if pending and sess.status in WAITING_STATUSES else None,
             task_state=_compute_task_state(sess),
             provider_id=provider_id,
             model_id=model_id,
@@ -696,6 +735,7 @@ class SessionService:
             forked_at_seq=at_seq,
             title=title,
             mode=source.mode,
+            approval_mode=source.approval_mode or DEFAULT_APPROVAL_MODE,
             status="idle",
             is_pinned=False,
             has_unread=False,

@@ -539,7 +539,7 @@ async def check_ssrf_skills_subagent_and_mcp() -> str:
     else:
         raise AssertionError("Expected SSRFBlockedError on rebinding DNS record")
 
-    # 2. Builtin skills & full 16-tool bidirectional contract integrity check
+    # 2. Builtin skills & full 17-tool bidirectional contract integrity check
     scan = scan_skills()
     assert len(scan.skills) >= 2 and not scan.diagnostics
     full_reg = build_runtime_registry(
@@ -549,7 +549,7 @@ async def check_ssrf_skills_subagent_and_mcp() -> str:
         include_web=True,
         include_subagent=True,
     )
-    assert len(full_reg.schemas()) == 16
+    assert len(full_reg.schemas()) == 17
 
     # 3. MCPBridge dynamic tool wrapping check
     class _DummyMCP:
@@ -565,7 +565,7 @@ async def check_ssrf_skills_subagent_and_mcp() -> str:
     assert added == ["mcp_demo__ping"]
     assert full_reg.get_spec("mcp_demo__ping").module == "mcp:demo"  # type: ignore[union-attr]
     await bridge.aclose()
-    return "anti-SSRF IP pinning, 16 builtin contracts, >=2 skills & MCPBridge OK"
+    return "anti-SSRF IP pinning, 17 builtin contracts, >=2 skills & MCPBridge OK"
 
 
 async def check_deterministic_eval_stamp_and_flash_pricing() -> str:
@@ -615,7 +615,7 @@ async def main() -> int:
         ("9. Sandbox execve/timeout & HITL approval policies", check_sandbox_execve_timeout_and_approval_policies),
         ("10. Plan/Goal modes & cache-aware compaction", check_plan_goal_modes_and_compaction),
         ("11. Hybrid RAG kb_search citations contract", check_kb_search_citations_contract),
-        ("12. Anti-SSRF, Skills, 15 contracts & MCPBridge", check_ssrf_skills_subagent_and_mcp),
+        ("12. Anti-SSRF, Skills, 17 contracts & MCPBridge", check_ssrf_skills_subagent_and_mcp),
         ("13. Deterministic Eval EnvStamp & Flash pricing", check_deterministic_eval_stamp_and_flash_pricing),
     ]
 

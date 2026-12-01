@@ -358,6 +358,32 @@ def test_git_execution_drivers_keep_exec_permission(tmp_path: Path) -> None:
     assert effective_tool_permission(ctx, call, "exec") == "exec"
 
 
+@pytest.mark.parametrize(("mode", "write_action", "exec_action"), [
+    ("confirm_mutations", "ask", "ask"),
+    ("auto_edit", "allow", "ask"),
+    ("auto_all", "allow", "allow"),
+])
+async def test_three_approval_modes(tmp_path: Path, mode, write_action, exec_action) -> None:
+    ctx = RuntimeContext(
+        session_id="approval", project_id="project", workspace_root=tmp_path,
+        store=MemoryEventStore(), model=_ScriptedAdapter([]),
+        tools=build_runtime_registry(), system_prompt="SYS",
+    )
+    policy = ApprovalPolicy(approval_mode=mode)
+    cases = [
+        ("read", {}, "read", "allow"),
+        ("run_command", {"argv": ["pwd"]}, "exec", "allow"),
+        ("write", {}, "write", write_action),
+        ("run_command", {"argv": ["git", "add", "notes.txt"]}, "exec", exec_action),
+        ("run_python", {}, "exec", exec_action),
+        ("run_command", {"argv": ["curl"]}, "exec", "deny"),
+        ("submit_plan", {}, "read", "ask"),
+    ]
+    for name, arguments, permission, action in cases:
+        call = LLMToolCall("approval", name, json.dumps(arguments))
+        assert (await policy(ctx, call, permission)).action == action
+
+
 async def test_local_shell_diagnostics_and_unicode(tmp_path: Path) -> None:
     sandbox = LocalRestrictedSandbox(tmp_path)
     registry = build_runtime_registry()

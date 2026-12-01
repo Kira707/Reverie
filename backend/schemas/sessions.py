@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.reverie_runtime.tools.approval import ApprovalMode, DEFAULT_APPROVAL_MODE
 from backend.schemas.auth import QuotaOut, ThinkingEffort
 
 SessionTaskState = Literal["running", "unread", "idle"]
@@ -17,6 +18,7 @@ class SessionCreate(BaseModel):
     project_id: uuid.UUID | None = None
     title: str = Field(default="New Session", min_length=1, max_length=255)
     mode: Literal["standard", "plan", "goal"] = "standard"
+    approval_mode: ApprovalMode | None = None
     preset_id: uuid.UUID | None = None
     agent_role: str | None = Field(default=None, max_length=64)
     provider_id: str | None = Field(default=None, max_length=128)
@@ -30,6 +32,7 @@ class SessionUpdate(BaseModel):
     is_pinned: bool | None = None
     has_unread: bool | None = None
     mode: Literal["standard", "plan", "goal"] | None = None
+    approval_mode: ApprovalMode | None = None
     preset_id: uuid.UUID | None = None
     provider_id: str | None = Field(default=None, max_length=128)
     model_id: str | None = Field(default=None, max_length=128)
@@ -64,6 +67,7 @@ class SessionOut(BaseModel):
     forked_at_seq: int | None = None
     title: str
     mode: str
+    approval_mode: ApprovalMode = DEFAULT_APPROVAL_MODE
     status: str
     task_state: SessionTaskState = "idle"
     is_pinned: bool = False
@@ -127,6 +131,7 @@ class SendMessageRequest(BaseModel):
     content: str = Field(min_length=1, max_length=100_000)
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     mode: Literal["standard", "plan", "goal"] | None = None
+    approval_mode: ApprovalMode | None = None
     provider_id: str | None = Field(default=None, max_length=128)
     model_id: str | None = Field(default=None, max_length=128)
     thinking_effort: ThinkingEffort | None = None
@@ -164,6 +169,51 @@ class ApprovalRequest(BaseModel):
     reason: str = Field(default="", max_length=1000)
 
 
+class ApprovalResolutionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="", max_length=1000)
+
+
+class ApprovalResolution(BaseModel):
+    kind: Literal["approval"]
+    resolution: Literal["approved", "denied"]
+    payload: ApprovalResolutionPayload | None = None
+
+
+class QuestionResolutionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    answers: dict[str, str | list[str]]
+
+
+class QuestionResolution(BaseModel):
+    kind: Literal["question"]
+    resolution: Literal["answered", "skipped"]
+    payload: QuestionResolutionPayload | None = None
+
+
+class InteractionQuestion(BaseModel):
+    id: str
+    question: str
+    options: list[str] = Field(default_factory=list)
+    multi_select: bool = False
+    allow_free_text: bool = True
+
+
+class PendingInteractionOut(BaseModel):
+    suspension_id: str
+    kind: Literal["approval", "question"]
+    call_id: str
+    turn_id: str
+    mode_epoch_id: str | None = None
+    questions: list[InteractionQuestion] | None = None
+    name: str | None = None
+    arguments: str | None = None
+    reason: str | None = None
+    effective_permission: str | None = None
+
+
 class SessionEventOut(BaseModel):
     seq: int
     type: str
@@ -192,6 +242,9 @@ class ContextTelemetryOut(BaseModel):
 class SessionStatusOut(BaseModel):
     session_id: uuid.UUID
     mode: str
+    approval_mode: ApprovalMode = DEFAULT_APPROVAL_MODE
+    status: str = "idle"
+    pending_interaction: PendingInteractionOut | None = None
     task_state: SessionTaskState
     provider_id: str | None = None
     model_id: str | None = None

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import StreamingResponse
+from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.redis import CoordinationBackend
@@ -21,11 +23,13 @@ from backend.routers.deps import (
 )
 from backend.schemas.sessions import (
     ApprovalRequest,
+    ApprovalResolution,
     CompactRequest,
     CompactResponse,
     DuplicateSessionRequest,
     EventPageResponse,
     QuickStartRequest,
+    QuestionResolution,
     SendMessageRequest,
     SessionCreate,
     SessionDetailOut,
@@ -116,6 +120,7 @@ async def quick_start_session(
         content=payload.content,
         attachments=payload.attachments,
         mode=payload.mode,
+        approval_mode=payload.approval_mode,
         provider_id=payload.provider_id,
         model_id=payload.model_id,
         thinking_effort=payload.thinking_effort,
@@ -129,7 +134,7 @@ async def quick_start_session(
         "X-Project-Id": str(created.project_id),
     }
     return StreamingResponse(
-        turn_manager.stream_sse(created.id, after_seq=-1),
+        turn_manager.stream_sse(created.id, after_seq=-1, stop_at_pause=True),
         media_type="text/event-stream",
         headers=headers,
     )
@@ -195,6 +200,7 @@ async def send_message(
         content=payload.content,
         attachments=payload.attachments,
         mode=payload.mode,
+        approval_mode=payload.approval_mode,
         provider_id=payload.provider_id,
         model_id=payload.model_id,
         thinking_effort=payload.thinking_effort,
@@ -203,7 +209,7 @@ async def send_message(
         goal_contract=payload.goal_contract.model_dump() if payload.goal_contract else None,
     )
     return StreamingResponse(
-        turn_manager.stream_sse(session_id, after_seq=cursor_seq),
+        turn_manager.stream_sse(session_id, after_seq=cursor_seq, stop_at_pause=True),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,
     )
@@ -248,6 +254,24 @@ async def reconnect_stream(
     )
 
 
+@router.post("/{session_id}/interactions/{suspension_id}/resolve")
+async def resolve_interaction(
+    session_id: uuid.UUID,
+    suspension_id: str,
+    payload: Annotated[ApprovalResolution | QuestionResolution, Field(discriminator="kind")],
+    user: User = Depends(get_current_user),
+    turn_manager: TurnManager = Depends(get_turn_manager),
+) -> StreamingResponse:
+    cursor_seq = await turn_manager.resolve_interaction(
+        user_id=user.id, session_id=session_id, suspension_id=suspension_id, decision=payload,
+    )
+    return StreamingResponse(
+        turn_manager.stream_sse(session_id, after_seq=cursor_seq, stop_at_pause=True),
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )
+
+
 @router.post("/{session_id}/approvals/{call_id}")
 async def submit_approval(
     session_id: uuid.UUID,
@@ -264,7 +288,7 @@ async def submit_approval(
         reason=payload.reason,
     )
     return StreamingResponse(
-        turn_manager.stream_sse(session_id, after_seq=cursor_seq),
+        turn_manager.stream_sse(session_id, after_seq=cursor_seq, stop_at_pause=True),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,
     )
@@ -274,12 +298,9 @@ async def submit_approval(
 async def interrupt_session(
     session_id: uuid.UUID,
     user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    session_service: SessionService = Depends(get_session_service),
     turn_manager: TurnManager = Depends(get_turn_manager),
 ) -> dict[str, object]:
-    await session_service.get_owned_session(db, user.id, session_id)
-    active = await turn_manager.request_interrupt(str(session_id))
+    active = await turn_manager.request_interrupt(str(session_id), user_id=user.id)
     return {"session_id": str(session_id), "interrupt_requested": True, "was_active": active}
 
 

@@ -146,10 +146,44 @@ async def tool_switch_mode(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
     )
 
 
+async def tool_ask_user(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
+    questions = args["questions"]
+    if not questions:
+        raise ValueError("ask_user requires at least one question")
+
+    ids = set()
+    normalized = []
+    for item in questions:
+        qid, question = item.get("id"), item.get("question")
+        options = item.get("options", [])
+        multi = item.get("multi_select", False)
+        free_text = item.get("allow_free_text", not options)
+        if not isinstance(qid, str) or not qid.strip() or qid in ids:
+            raise ValueError("Question IDs must be unique non-empty strings")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("Question text must be a non-empty string")
+        if not isinstance(options, list) or any(
+            not isinstance(option, str) or not option.strip() for option in options
+        ) or len(set(options)) != len(options):
+            raise ValueError("Options must be unique non-empty strings")
+        if not isinstance(multi, bool) or not isinstance(free_text, bool):
+            raise ValueError("Question flags must be booleans")
+        if not options and (multi or not free_text):
+            raise ValueError("A question without options must accept a single free-text answer")
+        ids.add(qid)
+        normalized.append({
+            "id": qid, "question": question, "options": options,
+            "multi_select": multi, "allow_free_text": free_text,
+        })
+    ctx.metadata["interaction_questions"] = normalized
+    return ToolOutput(content="Waiting for user input.")
+
+
 HANDLERS = {
     "todo_write": tool_todo_write,
     "submit_plan": tool_submit_plan,
     "complete_goal": tool_complete_goal,
     "load_skill": tool_load_skill,
     "switch_mode": tool_switch_mode,
+    "ask_user": tool_ask_user,
 }

@@ -27,6 +27,8 @@ from ..events import (
     CONFIG_SNAPSHOT,
     CONTEXT_INJECTED,
     GOAL_COMPLETION,
+    INTERACTION_QUESTION,
+    INTERACTION_RESOLVED,
     LLM_USAGE,
     MODE_CHANGED,
     STEP_END,
@@ -65,6 +67,7 @@ _CHUNK_CHAR_THRESHOLD = 32
 _CHUNK_TIME_THRESHOLD_S = 0.15
 _MAX_LLM_RETRIES = 3
 _PROMPTS_DIR = Path(__file__).resolve().parent.parent / "data" / "prompts"
+_SUSPENSIONS = {"awaiting_approval", "awaiting_input"}
 
 
 @lru_cache(maxsize=1)
@@ -163,6 +166,16 @@ def _not_executed(call: LLMToolCall, ctx: RuntimeContext, reason: str) -> tuple[
     return TOOL_RESULT, {**data, **_epoch_fields(ctx), "error_kind": "not_executed"}
 
 
+async def _suspend(
+    ctx: RuntimeContext, step: int, call: LLMToolCall, kind: str, data: dict[str, Any],
+) -> list[SessionEvent]:
+    epoch = _epoch_fields(ctx)
+    return await ctx.store.append_many(ctx.session_id, [
+        (kind, {**epoch, **data, "suspension_id": uuid.uuid4().hex, "call_id": call.id}),
+        (STEP_END, {**epoch, "step": step, "stopped": True, "suspended": True}),
+    ])
+
+
 async def _execute_tool_calls(
     ctx: RuntimeContext,
     hooks: HookBus,
@@ -200,42 +213,36 @@ async def _execute_tool_calls(
             )
             yield ("event", ev_call)
 
-            permission = effective_tool_permission(ctx, call, ctx.tools.get_permission(call.name))
-            decision = await hooks.emit_pre_execute(ctx, call, permission)
-            if decision.action == "deny":
-                ev_res = await _append_yield(
-                    ctx,
-                    TOOL_RESULT,
-                    {**make_tool_result_data(
-                        tool_call_id=call.id,
-                        name=call.name,
-                        content=f"Denied: {decision.reason or 'policy denied execution'}",
-                        is_error=True,
-                    ), **_epoch_fields(ctx)},
-                )
-                yield ("event", ev_res)
-                continue
+        permission = effective_tool_permission(ctx, call, ctx.tools.get_permission(call.name))
+        decision = await hooks.emit_pre_execute(ctx, call, permission)
+        if decision.action == "deny":
+            ev_res = await _append_yield(
+                ctx,
+                TOOL_RESULT,
+                {**make_tool_result_data(
+                    tool_call_id=call.id,
+                    name=call.name,
+                    content=f"Denied: {decision.reason or 'policy denied execution'}",
+                    is_error=True,
+                ), **_epoch_fields(ctx)},
+            )
+            yield ("event", ev_res)
+            continue
 
-            if decision.action == "ask":
-                ev_ask = await _append_yield(
-                    ctx,
-                    TOOL_APPROVAL,
-                    {
-                        "tool_call_id": call.id,
-                        "name": call.name,
-                        "arguments": call.arguments,
-                        "reason": decision.reason,
-                        "permission": permission,
-                        **_epoch_fields(ctx),
-                    },
-                )
-                yield ("event", ev_ask)
-                ev_step_end = await _append_yield(
-                    ctx, STEP_END, {"step": step, "stopped": True}
-                )
-                yield ("event", ev_step_end)
-                yield ("status", "awaiting_approval")
-                return
+        if call.id != skip_pre_execute_for and call.name != "ask_user" and (
+            decision.action == "ask" or call.name == "submit_plan"
+        ):
+            for event in await _suspend(ctx, step, call, TOOL_APPROVAL, {
+                "tool_call_id": call.id,
+                "name": call.name,
+                "arguments": call.arguments,
+                "reason": decision.reason or "The submitted plan requires approval",
+                "permission": permission,
+                "effective_permission": permission,
+            }):
+                yield ("event", event)
+            yield ("status", "awaiting_approval")
+            return
 
         fingerprint = _tool_fingerprint(call)
         if fingerprint is not None:
@@ -274,6 +281,12 @@ async def _execute_tool_calls(
         )
         raw_output = await _invoke_tool(ctx, call, tool_ctx)
         interrupted = raw_output is None or (ctx.interrupt is not None and ctx.interrupt.is_set())
+        questions = tool_ctx.metadata.get("interaction_questions") if call.name == "ask_user" else None
+        if questions and not interrupted and raw_output is not None and not raw_output.is_error:
+            for event in await _suspend(ctx, step, call, INTERACTION_QUESTION, {"questions": questions}):
+                yield ("event", event)
+            yield ("status", "awaiting_input")
+            return
         if raw_output is None or (interrupted and not raw_output.is_error):
             output = ToolOutput(content="Tool execution interrupted.", is_error=True)
         else:
@@ -609,7 +622,7 @@ async def _finish_batch(
         async for event in _emit_interrupted(ctx, turn_id, f"step_{step}_tools"):
             yield event
         return
-    if status == "awaiting_approval":
+    if status in _SUSPENSIONS:
         return
     if status == "stops_turn":
         yield await _append_turn_end(ctx, turn_id, stop_reason="tool_stop")
@@ -1021,6 +1034,11 @@ async def _with_deadlines(
                 state.step = state.step_deadline = None
             last_seq = event.seq
             yield event
+            if event.type in (TOOL_APPROVAL, INTERACTION_QUESTION):
+                # Drain the rest of the persisted suspension batch without a running deadline.
+                async for committed in source:
+                    yield committed
+                return
             if event.type == TURN_END:
                 return
 
@@ -1061,12 +1079,15 @@ async def run_turn(
     attachments: list[dict[str, Any]] | None = None,
     is_synthetic: bool = False,
     mode_change: dict[str, Any] | None = None,
+    started: list[SessionEvent] | None = None,
 ) -> AsyncIterator[SessionEvent]:
     """Run a complete ReAct turn, persisting every event before yielding it."""
     state = _turn_deadlines(ctx)
+    if started is not None:
+        state.turn_id = started[-1].data["turn_id"]
     source = _run_turn(
         ctx, state.turn_id, user_text, attachments=attachments,
-        is_synthetic=is_synthetic, mode_change=mode_change,
+        is_synthetic=is_synthetic, mode_change=mode_change, started=started,
     )
     async with aclosing(_with_deadlines(ctx, state, source)) as events:
         async for event in events:
@@ -1077,24 +1098,52 @@ async def _run_turn(
     ctx: RuntimeContext, turn_id: str, user_text: str, *,
     attachments: list[dict[str, Any]] | None, is_synthetic: bool,
     mode_change: dict[str, Any] | None,
+    started: list[SessionEvent] | None,
 ) -> AsyncIterator[SessionEvent]:
     hooks = ctx.hooks or make_default_hook_bus()
+    if started is None:
+        previous = mode_epoch_events(await ctx.store.read(ctx.session_id)) if mode_change else []
+        started = await ctx.store.append_many(
+            ctx.session_id,
+            turn_start_entries(
+                ctx, hooks, turn_id, user_text, attachments=attachments, is_synthetic=is_synthetic,
+                mode_change=mode_change,
+                previous_epoch_id=previous[0].data.get("mode_epoch_id") if previous else None,
+            ),
+        )
+    else:
+        start = started[-1].data
+        ctx.metadata.update(turn_id=turn_id, mode_epoch_id=start["mode_epoch_id"])
+        _configure_mode(ctx, hooks)
+    for event in started:
+        yield event
+
+    for event in await _append_injections(ctx, await hooks.emit_pre_turn(ctx, user_text)):
+        yield event
+
+    async with aclosing(_run_steps(ctx, hooks, turn_id, start_step=0)) as events:
+        async for ev in events:
+            yield ev
+
+
+def turn_start_entries(
+    ctx: RuntimeContext, hooks: HookBus, turn_id: str, user_text: str, *,
+    attachments: list[dict[str, Any]] | None,
+    is_synthetic: bool = False,
+    mode_change: dict[str, Any] | None = None,
+    previous_epoch_id: str | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
     contract = _configure_mode(ctx, hooks)
     ctx.metadata.update(turn_id=turn_id, mode_epoch_id=uuid.uuid4().hex)
+    entries = []
     if mode_change is not None:
-        log = await ctx.store.read(ctx.session_id)
-        previous = mode_epoch_events(log)
-        yield await _append_yield(ctx, MODE_CHANGED, {
-            **mode_change, "turn_id": turn_id, "mode_epoch_id": uuid.uuid4().hex,
-            "prev_mode_epoch_id": previous[0].data.get("mode_epoch_id") if previous else None,
-        })
-
-    ev_user = await _append_yield(
-        ctx,
+        entries.append((MODE_CHANGED, {
+            **mode_change, **_epoch_fields(ctx), "prev_mode_epoch_id": previous_epoch_id,
+        }))
+    entries.append((
         USER_MESSAGE,
         make_user_message_data(user_text, attachments=attachments, is_synthetic=is_synthetic),
-    )
-    yield ev_user
+    ))
 
     limits = {
         "max_steps": min(
@@ -1106,18 +1155,16 @@ async def _run_turn(
     }
     if limits["max_steps"] != ctx.max_steps:
         limits["turn_max_steps"] = ctx.max_steps
-    turn_data = {**_epoch_fields(ctx), "mode": ctx.execution_mode, "limits": limits}
+    from ..tools.approval import DEFAULT_APPROVAL_MODE
+
+    turn_data = {
+        **_epoch_fields(ctx), "mode": ctx.execution_mode, "limits": limits,
+        "approval_mode": ctx.metadata.get("approval_mode", DEFAULT_APPROVAL_MODE),
+    }
     if contract is not None:
         turn_data["goal_contract"] = contract.to_dict()
-    ev_turn_start = await _append_yield(ctx, TURN_START, turn_data)
-    yield ev_turn_start
-
-    for event in await _append_injections(ctx, await hooks.emit_pre_turn(ctx, user_text)):
-        yield event
-
-    async with aclosing(_run_steps(ctx, hooks, turn_id, start_step=0)) as events:
-        async for ev in events:
-            yield ev
+    entries.append((TURN_START, turn_data))
+    return entries
 
 
 async def resume_turn(
@@ -1126,10 +1173,16 @@ async def resume_turn(
     approved: bool,
     *,
     reason: str = "",
+    interaction_seq: int | None = None,
+    resolution: str | None = None,
+    payload: dict[str, Any] | None = None,
 ) -> AsyncIterator[SessionEvent]:
     """Resume a turn suspended on ``tool/approval`` and seamlessly continue the step loop."""
     state = _turn_deadlines(ctx)
-    source = _resume_turn(ctx, state, call_id, approved, reason=reason)
+    source = _resume_turn(
+        ctx, state, call_id, approved, reason=reason, interaction_seq=interaction_seq,
+        resolution=resolution, payload=payload,
+    )
     async with aclosing(_with_deadlines(ctx, state, source)) as events:
         async for event in events:
             yield event
@@ -1137,6 +1190,7 @@ async def resume_turn(
 
 async def _resume_turn(
     ctx: RuntimeContext, state: _TurnDeadlines, call_id: str, approved: bool, *, reason: str,
+    interaction_seq: int | None, resolution: str | None, payload: dict[str, Any] | None,
 ) -> AsyncIterator[SessionEvent]:
     hooks = ctx.hooks or make_default_hook_bus()
     log = await ctx.store.read(ctx.session_id)
@@ -1144,7 +1198,11 @@ async def _resume_turn(
 
     approval_ev: SessionEvent | None = None
     for ev in reversed(active):
-        if ev.type == TOOL_APPROVAL and ev.data.get("tool_call_id") == call_id:
+        if interaction_seq is not None:
+            matches = ev.seq == interaction_seq and ev.type in (TOOL_APPROVAL, INTERACTION_QUESTION)
+        else:
+            matches = ev.type == TOOL_APPROVAL and ev.data.get("tool_call_id") == call_id
+        if matches and (ev.data.get("call_id") or ev.data.get("tool_call_id")) == call_id:
             approval_ev = ev
             break
     if approval_ev is None:
@@ -1161,7 +1219,7 @@ async def _resume_turn(
 
     # Locate enclosing turn_id, step index, and assistant/message batch.
     turn_id = state.turn_id
-    step = 0
+    step = None
     batch_calls: list[LLMToolCall] = []
     batch_seq = approval_ev.seq
     mode_boundary = None
@@ -1179,7 +1237,7 @@ async def _resume_turn(
                         arguments=str(fn.get("arguments") or "{}"),
                     )
                 )
-        if ev.type == STEP_START and step == 0:
+        if ev.type == STEP_START and step is None:
             step = int(ev.data.get("step") or 0)
         if mode_boundary is None and ev.type in (MODE_CHANGED, TURN_START):
             mode_boundary = ev
@@ -1196,7 +1254,19 @@ async def _resume_turn(
             if isinstance(raw_contract, dict):
                 ctx.metadata["goal_contract"] = raw_contract
             if ctx.turn_timeout_s is not None:
-                elapsed = max(0.0, time.time() - ev.time_ms / 1000)
+                requested_at = {
+                    e.data.get("suspension_id"): e.time_ms
+                    for e in active if ev.seq < e.seq <= approval_ev.seq
+                    and e.type in (TOOL_APPROVAL, INTERACTION_QUESTION)
+                    and e.data.get("suspension_id")
+                }
+                prior_wait_ms = sum(
+                    max(0, e.time_ms - requested_at[e.data["suspension_id"]])
+                    for e in active if ev.seq < e.seq < approval_ev.seq and e.type == INTERACTION_RESOLVED
+                    and e.data.get("suspension_id") in requested_at
+                )
+                resumed_at = approval_ev.time_ms / 1000 if interaction_seq is not None else time.time()
+                elapsed = max(0.0, resumed_at - (ev.time_ms + prior_wait_ms) / 1000)
                 remaining = ctx.turn_timeout_s - elapsed
                 state.turn = asyncio.get_running_loop().time() + remaining
                 state.reschedule()
@@ -1205,6 +1275,7 @@ async def _resume_turn(
                     await asyncio.sleep(0)  # Let the expired timer fire before running an approved tool.
             break
     state.turn_id = turn_id
+    step = step if step is not None else 0
     state.begin_step(step, ctx.step_timeout_s)
     _configure_mode(ctx, hooks)
 
@@ -1227,7 +1298,16 @@ async def _resume_turn(
         remaining_calls = pending_calls[idx + 1 :]
 
     calls = [target_call, *remaining_calls] if approved else remaining_calls
-    if not approved:
+    if approval_ev.type == INTERACTION_QUESTION:
+        calls = remaining_calls
+        answered = resolution == "answered"
+        result = make_tool_result_data(
+            tool_call_id=call_id, name="ask_user",
+            content=json.dumps(payload["answers"], ensure_ascii=False) if answered and payload else
+            "The user skipped these questions.", is_error=not answered,
+        )
+        yield await _append_yield(ctx, TOOL_RESULT, {**result, **_epoch_fields(ctx)})
+    elif not approved:
         result = make_tool_result_data(
             tool_call_id=call_id, name=target_call.name,
             content=f"User denied execution of '{target_call.name}': {reason or 'rejected'}",

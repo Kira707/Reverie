@@ -227,8 +227,8 @@ async def test_subagent_delegation_gates_and_strict_approval(tmp_path: Path) -> 
     reg = build_runtime_registry(
         include_sandbox=True, include_workflow=True, include_rag=True, include_web=True, include_subagent=True
     )
-    # Full 16 builtin tool contracts (including switch_mode) loaded in deterministic order!
-    assert len(reg.schemas()) == 16
+    # Full set of builtin tool contracts loaded in deterministic order.
+    assert len(reg.schemas()) == 17
 
     # Script: parent delegates -> child tries run_python (StrictApprovalPolicy DENYs!), reads data.txt, replies -> parent finishes.
     model = _ScriptedModel(

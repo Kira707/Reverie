@@ -721,6 +721,7 @@ class QuotaService:
         api_key_id: uuid.UUID | None = None,
         model_override: str | None = None,
         user_preferences: dict[str, Any] | None = None,
+        create_missing_quota: bool = True,
     ) -> ResolvedLLMCredentials:
         """Resolve exact (provider, model_id, protocol) deterministically without hidden routing."""
         record, requested_model = await self._resolve_model_route(
@@ -732,7 +733,9 @@ class QuotaService:
             user_preferences=user_preferences,
         )
         if record is None:
-            return await self._resolve_platform_credentials(db, user_id, requested_model)
+            return await self._resolve_platform_credentials(
+                db, user_id, requested_model, create_missing_quota=create_missing_quota
+            )
         return self._creds_from_provider(record, requested_model)
 
     async def resolve_model_profile(
@@ -846,9 +849,16 @@ class QuotaService:
         return requested_model or (allowed[0] if allowed else self._settings.default_llm_model)
 
     async def _resolve_platform_credentials(
-        self, db: AsyncSession, user_id: uuid.UUID, requested_model: str
+        self, db: AsyncSession, user_id: uuid.UUID, requested_model: str,
+        *, create_missing_quota: bool = True,
     ) -> ResolvedLLMCredentials:
-        await self.check_trial_quota(db, user_id)
+        quota = (
+            await self.get_quota(db, user_id) if create_missing_quota else await db.get(UserQuota, user_id)
+        )
+        if quota is None or quota.quota_usd_used >= quota.quota_usd_limit:
+            raise QuotaError(
+                "体验额度已用尽，请在模型设置中配置自定义模型服务后继续使用。"
+            )
         if not self._settings.default_llm_base_url or not self._settings.default_llm_api_key:
             raise ValidationError("当前未配置内置体验模型服务，请在设置中添加自定义模型服务。")
         return ResolvedLLMCredentials(

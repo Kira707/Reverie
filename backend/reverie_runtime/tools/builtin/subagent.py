@@ -48,7 +48,7 @@ def _build_child_tools(parent_tools: Any) -> ToolRegistry:
     child_reg = ToolRegistry()
     if isinstance(parent_tools, ToolRegistry):
         for name in list(parent_tools._order):
-            if name in ("subagent", "submit_plan", "complete_goal"):
+            if name in ("subagent", "submit_plan", "complete_goal", "ask_user"):
                 continue
             child_reg.register(parent_tools._specs[name], parent_tools._handlers[name])
     return child_reg
@@ -147,7 +147,7 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         session_id=child_session_id,
         project_id=parent_rt.project_id,
         workspace_root=parent_rt.workspace_root,
-        store=parent_rt.store,
+        store=parent_rt.metadata.get("child_event_store", parent_rt.store),
         model=parent_rt.model,
         tools=_build_child_tools(parent_rt.tools),
         system_prompt=child_system,
@@ -167,6 +167,7 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             "subagent_depth": current_depth + 1,
             "subagent_budget": budget,
             "auto_compact": False,
+            "approval_mode": "confirm_mutations",
         },
     )
 

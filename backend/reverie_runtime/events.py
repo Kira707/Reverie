@@ -88,6 +88,8 @@ CONVERSATION_EVENT_TYPES: frozenset[str] = frozenset(
         ASSISTANT_MESSAGE,
         TOOL_CALL,
         TOOL_APPROVAL,
+        INTERACTION_QUESTION,
+        INTERACTION_RESOLVED,
         TOOL_RESULT,
         SUBAGENT_START,
         SUBAGENT_END,
