@@ -3,8 +3,20 @@
 from __future__ import annotations
 
 import uuid
+from typing import Literal
 
 from pydantic import BaseModel, Field
+
+
+class KBStatusResponse(BaseModel):
+    enabled: bool
+    active_generation: int
+    docs_count: int
+    chunks_count: int
+
+
+class KBIndexRequest(BaseModel):
+    mode: Literal["incremental", "rebuild"] = "incremental"
 
 
 class KBIndexResponse(BaseModel):

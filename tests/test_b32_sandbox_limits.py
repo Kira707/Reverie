@@ -307,14 +307,17 @@ async def test_shared_quota_for_upload_write_edit_l3_and_artifacts(tmp_path):
 
 
 async def test_uploaded_document_cannot_publish_companions_over_quota(tmp_path, monkeypatch):
-    monkeypatch.setattr("backend.services.project_service.parse_document_worker", lambda _: "markdown")
+    monkeypatch.setattr("backend.services.project_service.parse_document_worker", lambda _: "m" * 1024)
     project_id = uuid4()
-    service = ProjectService(Settings(data_dir=tmp_path, max_workspace_bytes=8))
-    with pytest.raises(ValidationError, match="disk quota"):
-        await service.upload_file(project_id, rel_path="a.pdf", data=b"PDF", await_parse=True)
+    service = ProjectService(Settings(data_dir=tmp_path, max_workspace_bytes=1024))
+    upload = await service.upload_file(project_id, rel_path="a.pdf", data=b"PDF", await_parse=True)
     root = service.workspace_dir(project_id)
     assert (root / "a.pdf").read_bytes() == b"PDF"
-    assert not (root / ".parsed").exists()
+    assert upload.parse_status == "failed"
+    preview = await service.preview_file(project_id, "a.pdf")
+    assert preview.parse_status == "failed"
+    assert "disk quota" in preview.parse_error
+    assert not list((root / ".parsed").rglob("*.md"))
 
 
 @pytest.mark.skipif(sys.platform != "linux" or not shutil.which("bwrap"), reason="requires Linux bubblewrap")

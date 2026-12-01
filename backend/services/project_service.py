@@ -3,32 +3,49 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import json
+import logging
+import os
 import shutil
 import time
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ProcessPoolExecutor
-from pathlib import Path
-from typing import Any
+from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path, PurePosixPath
+from typing import Any, BinaryIO
+from urllib.parse import urlencode
+from weakref import WeakValueDictionary
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import load_only
 
 from backend.core.config import Settings
 from backend.core.errors import ConflictError, NotFoundError, ValidationError
 from backend.core.paths import WorkspaceQuotaError, WorkspaceQuotaManager, contained_path
-from backend.models import Project
+from backend.models import KnowledgeChunk, Project
+from backend.reverie_runtime.sandbox.workspace import ARTIFACT_RUNS
 from backend.schemas.projects import (
     FileEntry,
     FilePreviewResponse,
     FileTreeNode,
+    FileUpdateRequest,
+    FileUpdateResponse,
     ProjectCreate,
     ProjectUpdate,
     UploadResponse,
 )
+from backend.services.workspace_files import (
+    CATALOG_PATH, EDIT_BYTES, FILE_BLOCK_BYTES, PARSABLE_EXTENSIONS, PREVIEW_BYTES,
+    FileVersion, WorkspaceChanges, catalog_bytes, companion_state, inspect_file, inspect_stream, legacy_path,
+    metadata_path, parsed_path, read_catalog,
+    workspace_sources, write_catalog,
+)
 
-_PARSABLE_EXTENSIONS = frozenset({".pdf", ".docx"})
-_MAX_PREVIEW_BYTES = 256 * 1024
+_logger = logging.getLogger(__name__)
 
 _DEMO_PAPER_MD = """# Reverie: Event-Sourced Agent Runtime with Cache-Aware Projection
 
@@ -84,9 +101,79 @@ class ProjectService:
         self,
         settings: Settings,
         parse_pool: ProcessPoolExecutor | None = None,
+        *,
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
+        publish_files_changed: Callable[[uuid.UUID, uuid.UUID, int], Awaitable[None]] | None = None,
     ) -> None:
         self._settings = settings
         self._parse_pool = parse_pool
+        self._session_factory = session_factory
+        self._publish_files_changed = publish_files_changed
+        self._locks: WeakValueDictionary[uuid.UUID, asyncio.Lock] = WeakValueDictionary()
+        self._parsing: dict[tuple[uuid.UUID, str], asyncio.Task] = {}
+        self._parse_tasks: set[asyncio.Task] = set()
+
+    def project_lock(self, project_id: uuid.UUID) -> asyncio.Lock:
+        return self._locks.setdefault(project_id, asyncio.Lock())
+
+    @asynccontextmanager
+    async def _mutating_project(
+        self, project_id: uuid.UUID
+    ) -> AsyncIterator[tuple[AsyncSession | None, Project | None, WorkspaceChanges]]:
+        async with self.project_lock(project_id), AsyncExitStack() as stack:
+            root = contained_path(self._settings.data_dir, str(project_id))
+            changes = WorkspaceChanges(root)
+            db = project = None
+            if self._session_factory is not None:
+                db = await stack.enter_async_context(self._session_factory())
+                project = await db.get(Project, project_id, with_for_update=True)
+                if project is None:
+                    raise NotFoundError("Project not found")
+            try:
+                yield db, project, changes
+            finally:
+                await changes.run(changes.finish)
+
+    async def _commit_files(
+        self, db: AsyncSession | None, project: Project | None, changes: WorkspaceChanges,
+    ) -> int:
+        if db is None or project is None:
+            changes.committed = True
+            return 0
+        project.files_revision += 1
+        task = asyncio.create_task(db.commit())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.gather(task, return_exceptions=True)
+            changes.committed = not task.cancelled() and task.exception() is None
+            raise
+        changes.committed = True
+        revision = project.files_revision
+        if self._publish_files_changed is not None:
+            try:
+                await self._publish_files_changed(project.owner_id, project.id, revision)
+            except Exception:
+                _logger.exception("Could not publish workspace revision for project %s", project.id)
+        return revision
+
+    async def shutdown(self) -> None:
+        tasks = list(self._parse_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    @staticmethod
+    def _writable_path(root: Path, rel: str) -> Path:
+        target = contained_path(root, rel)
+        lexical = PurePosixPath(rel.strip().replace("\\", "/")).as_posix()
+        if target == root:
+            raise ValidationError("Path must reference a workspace file or subdirectory")
+        for path in (target.relative_to(root).as_posix(), lexical):
+            key = path.casefold()
+            if ":" in key or key.split("/")[0] == ".parsed" or key == ARTIFACT_RUNS or key.startswith(f"{ARTIFACT_RUNS}/"):
+                raise ValidationError("Path is reserved for workspace metadata")
+        return target
 
     def workspace_dir(self, project_id: uuid.UUID) -> Path:
         root = contained_path(self._settings.data_dir, str(project_id))
@@ -232,25 +319,26 @@ class ProjectService:
     async def delete_project(
         self, db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID
     ) -> None:
-        project = await self.get_owned_project(db, owner_id, project_id)
-        was_default = bool(project.is_default)
-        await db.delete(project)
-        await db.commit()
-        if was_default:
-            remaining = (
-                await db.execute(
+        async with self.project_lock(project_id):
+            project = await db.get(Project, project_id, populate_existing=True, with_for_update=True)
+            if project is None or project.owner_id != owner_id:
+                raise NotFoundError("Project not found")
+            was_default = bool(project.is_default)
+            await db.delete(project)
+            if was_default:
+                await db.flush()
+                remaining = await db.scalar(
                     select(Project)
                     .where(Project.owner_id == owner_id)
                     .order_by(Project.updated_at.desc())
                     .limit(1)
                 )
-            ).scalar_one_or_none()
-            if remaining is not None:
-                remaining.is_default = True
-                await db.commit()
-        ws = self._settings.data_dir.resolve() / str(project_id)
-        if ws.exists():
-            await asyncio.to_thread(shutil.rmtree, ws, True)
+                if remaining is not None:
+                    remaining.is_default = True
+            await db.commit()
+            ws = contained_path(self._settings.data_dir, str(project_id))
+            if ws.exists():
+                await asyncio.to_thread(shutil.rmtree, ws, True)
 
     async def list_file_tree(
         self, project_id: uuid.UUID
@@ -326,7 +414,8 @@ class ProjectService:
                 )
             return nodes, flat
 
-        return await asyncio.to_thread(_build_node, root)
+        async with self.project_lock(project_id):
+            return await asyncio.to_thread(_build_node, root)
 
     async def list_files(self, project_id: uuid.UUID) -> list[FileEntry]:
         _, entries = await self.list_file_tree(project_id)
@@ -340,202 +429,503 @@ class ProjectService:
         is_dir: bool,
         content: str = "",
     ) -> FileEntry:
-        ws = self._workspace_manager(project_id)
-        target = contained_path(ws.root, rel_path)
-        if target == ws.root:
-            raise ValidationError("Path must reference a file or subdirectory inside workspace")
-        if target.exists():
-            raise ConflictError(f"Path already exists: {rel_path}")
-        raw_bytes = content.encode("utf-8") if not is_dir else b""
+        async with self._mutating_project(project_id) as (db, project, changes):
+            ws = self._workspace_manager(project_id)
+            target = self._writable_path(ws.root, rel_path)
 
-        def _create() -> FileEntry:
-            if is_dir:
-                target.mkdir(parents=True, exist_ok=False)
-            else:
-                ws.write_bytes(rel_path, raw_bytes, create_only=True)
-            st = target.stat()
-            return FileEntry(
-                path=target.relative_to(ws.root).as_posix(),
-                name=target.name,
-                is_dir=is_dir,
-                size_bytes=0 if is_dir else st.st_size,
-                modified_ms=int(st.st_mtime * 1000),
+            def create() -> None:
+                with ws.transaction():
+                    if target.exists():
+                        raise FileExistsError(rel_path)
+                    if is_dir:
+                        changes.mkdir(target)
+                    else:
+                        norm = target.relative_to(ws.root).as_posix()
+                        changes.mkdir(target.parent)
+                        changes.preserve_file(target)
+                        ws.write_bytes(norm, content.encode("utf-8"), create_only=True)
+
+            try:
+                await changes.run(create)
+            except FileExistsError as exc:
+                raise ConflictError(f"Path already exists: {rel_path}") from exc
+            except WorkspaceQuotaError as exc:
+                raise ValidationError(str(exc)) from exc
+            await self._commit_files(db, project, changes)
+            return self._entry(ws.root, target)
+
+    def validate_upload_path(self, project_id: uuid.UUID, rel_path: str) -> None:
+        self._writable_path(self.workspace_dir(project_id), rel_path)
+
+    def check_upload_size(self, size: int) -> None:
+        if size > self._settings.max_upload_bytes:
+            raise ValidationError(
+                f"File exceeds maximum upload size ({self._settings.max_upload_bytes} bytes)",
+                status_code=413, code="payload_too_large",
             )
-
-        try:
-            return await asyncio.to_thread(_create)
-        except FileExistsError as exc:
-            raise ConflictError(f"Path already exists: {rel_path}") from exc
-        except WorkspaceQuotaError as exc:
-            raise ValidationError(str(exc)) from exc
-
-    async def rename_path(
-        self, project_id: uuid.UUID, *, old_path: str, new_path: str
-    ) -> FileEntry:
-        root = self.workspace_dir(project_id)
-        src = contained_path(root, old_path)
-        dst = contained_path(root, new_path)
-        if src == root or dst == root:
-            raise ValidationError("Cannot rename workspace root directory")
-        if not src.exists():
-            raise NotFoundError(f"Path not found: {old_path}")
-        if dst.exists():
-            raise ConflictError(f"Target path already exists: {new_path}")
-
-        def _rename() -> FileEntry:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dst))
-            st = dst.stat()
-            is_dir = dst.is_dir()
-            return FileEntry(
-                path=dst.relative_to(root).as_posix(),
-                name=dst.name,
-                is_dir=is_dir,
-                size_bytes=0 if is_dir else st.st_size,
-                modified_ms=int(st.st_mtime * 1000),
-            )
-
-        return await asyncio.to_thread(_rename)
 
     async def upload_file(
-        self,
-        project_id: uuid.UUID,
-        *,
-        rel_path: str,
-        data: bytes,
+        self, project_id: uuid.UUID, *, rel_path: str, data: bytes, await_parse: bool = False,
+    ) -> UploadResponse:
+        # Keep the in-process upload API for callers that already have bytes.
+        return await self.upload_stream(
+            project_id, rel_path=rel_path, stream=io.BytesIO(data),
+            size=len(data), await_parse=await_parse,
+        )
+
+    async def upload_stream(
+        self, project_id: uuid.UUID, *, rel_path: str, stream: BinaryIO, size: int,
         await_parse: bool = False,
     ) -> UploadResponse:
-        if len(data) > self._settings.max_upload_bytes:
-            raise ValidationError(
-                f"File exceeds maximum upload size ({self._settings.max_upload_bytes} bytes)"
+        self.check_upload_size(size)
+        task = None
+        async with self._mutating_project(project_id) as (db, project, changes):
+            ws = self._workspace_manager(project_id)
+            target = self._writable_path(ws.root, rel_path)
+            norm = target.relative_to(ws.root).as_posix()
+            if target.exists() and not target.is_file():
+                raise ConflictError(f"Target is not a regular file: {norm}")
+
+            def publish() -> tuple[dict[str, Any] | None, str | None]:
+                with ws.transaction():
+                    entries = read_catalog(ws.root)
+                    legacy = self._legacy_companion(ws.root, target, entries)
+                    old_size = target.stat().st_size if target.is_file() else 0
+                    catalog = metadata_path(ws.root, CATALOG_PATH)
+                    metadata_path(ws.root, parsed_path(norm))
+                    old_catalog_size = catalog.stat().st_size if catalog.is_file() else 0
+                    entry = None
+                    if target.suffix.lower() in PARSABLE_EXTENSIONS:
+                        digest = hashlib.sha256()
+                        for block in iter(lambda: stream.read(FILE_BLOCK_BYTES), b""):
+                            digest.update(block)
+                        stream.seek(0)
+                        entry = self._parse_entry(norm, digest.hexdigest(), 0)
+                        entries[norm] = entry
+                        # Include the longest possible millisecond timestamp in the quota estimate.
+                        entry["modified_ms"] = 9_999_999_999_999_999
+                        ws.check_quota(size - old_size + len(catalog_bytes(entries)) - old_catalog_size)
+                    else:
+                        entries.pop(norm, None)
+                    changes.mkdir(target.parent)
+                    changes.preserve_file(target)
+                    ws.write_stream(norm, size, stream)
+                    self._remove_companion(ws, norm, legacy, changes)
+                    if entry is not None:
+                        entry["modified_ms"] = target.stat().st_mtime_ns // 1_000_000
+                    if catalog.is_file() or entry is not None:
+                        write_catalog(ws, entries, changes)
+                    return entry, legacy
+
+            try:
+                entry, legacy = await changes.run(publish)
+            except WorkspaceQuotaError as exc:
+                raise ValidationError(str(exc)) from exc
+            await self._sync_chunks(db, project_id, norm, {norm: legacy}, {})
+            await self._commit_files(db, project, changes)
+            if entry is not None:
+                task = self._start_parse(project_id, norm, entry)
+
+        if task is None:
+            return UploadResponse(path=norm, size_bytes=size)
+        if await_parse:
+            # The upload remains committed even if its HTTP client disconnects.
+            status, error = await asyncio.shield(task)
+            return UploadResponse(
+                path=norm, size_bytes=size, parse_status=status, parse_error=error,
+                parsed_path=parsed_path(norm) if status == "completed" else None,
             )
-        ws = self._workspace_manager(project_id)
-        target = contained_path(ws.root, rel_path)
+        return UploadResponse(
+            path=norm, size_bytes=size, parse_status="queued", parsed_path=parsed_path(norm),
+        )
+
+    @staticmethod
+    def _parse_entry(norm: str, sha256: str, modified_ms: int) -> dict[str, Any]:
+        return {
+            "source_path": norm, "source_sha256": sha256, "modified_ms": modified_ms,
+            "parse_status": "queued", "parse_error": None, "parsed_path": parsed_path(norm),
+        }
+
+    def _start_parse(
+        self, project_id: uuid.UUID, norm: str, entry: dict[str, Any],
+    ) -> asyncio.Task:
+        key = (project_id, norm)
+        task = asyncio.create_task(self._parse_and_publish(project_id, norm, entry))
+        self._parsing[key] = task
+        self._parse_tasks.add(task)
+
+        def done(completed: asyncio.Task) -> None:
+            self._parse_tasks.discard(completed)
+            if self._parsing.get(key) is completed:
+                self._parsing.pop(key, None)
+            if not completed.cancelled() and (exc := completed.exception()) is not None:
+                _logger.error("Could not commit companion parse for %s", norm, exc_info=exc)
+
+        task.add_done_callback(done)
+        return task
+
+    async def _parse_and_publish(
+        self, project_id: uuid.UUID, norm: str, entry: dict[str, Any],
+    ) -> tuple[str, str | None]:
+        root = contained_path(self._settings.data_dir, str(project_id))
+        target = contained_path(root, norm)
+        markdown = None
+        parse_error = None
         try:
-            await asyncio.to_thread(ws.write_bytes, rel_path, data)
-        except WorkspaceQuotaError as exc:
-            raise ValidationError(str(exc)) from exc
-        norm_rel = target.relative_to(ws.root).as_posix()
-
-        if target.suffix.lower() not in _PARSABLE_EXTENSIONS:
-            return UploadResponse(path=norm_rel, size_bytes=len(data), parse_status="none")
-
-        parsed_rel = f".parsed/{target.stem}.md"
-        catalog_rel = ".parsed/catalog.json"
-
-        def publish_companion(markdown: str) -> None:
-            with ws.transaction():
-                catalog_path = ws.resolve(catalog_rel)
-                try:
-                    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-                except (FileNotFoundError, json.JSONDecodeError):
-                    catalog = {"documents": {}}
-                catalog.setdefault("documents", {})[norm_rel] = {
-                    "source_path": norm_rel,
-                    "parsed_path": parsed_rel,
-                    "source_bytes": target.stat().st_size,
-                    "markdown_chars": len(markdown),
-                    "parsed_at_ms": int(time.time() * 1000),
-                    "status": "completed",
-                }
-                files = [
-                    (parsed_rel, markdown.encode("utf-8")),
-                    (catalog_rel, json.dumps(catalog, ensure_ascii=False, indent=2).encode("utf-8")),
-                ]
-                changes = []
-                for rel, contents in files:
-                    try:
-                        previous_size = ws.resolve(rel).stat().st_size
-                    except FileNotFoundError:
-                        previous_size = 0
-                    changes.append((len(contents) - previous_size, rel, contents))
-                ws.check_quota(sum(delta for delta, _, _ in changes))
-                # Account for any shrink before applying growth to the other file.
-                for _, rel, contents in sorted(changes, key=lambda change: change[0]):
-                    ws.write_bytes(rel, contents)
-
-        async def parse_and_publish() -> None:
-            loop = asyncio.get_running_loop()
             if self._parse_pool is not None:
-                markdown = await loop.run_in_executor(
-                    self._parse_pool, parse_document_worker, str(target)
+                markdown = await asyncio.get_running_loop().run_in_executor(
+                    self._parse_pool, parse_document_worker, str(target),
                 )
             else:
                 markdown = await asyncio.to_thread(parse_document_worker, str(target))
-            await asyncio.to_thread(publish_companion, markdown)
+        except Exception as exc:
+            parse_error = self._parse_error(exc)
 
-        if await_parse:
+        try:
+            async with self._mutating_project(project_id) as (db, project, changes):
+                if self._parsing.get((project_id, norm)) is not asyncio.current_task():
+                    return "failed", "Source file changed before parsing completed"
+                ws = self._workspace_manager(project_id)
+
+                def publish() -> tuple[str, str | None] | None:
+                    with ws.transaction():
+                        entries = read_catalog(root)
+                        if entries.get(norm) != entry:
+                            return None
+                        source = contained_path(root, norm)
+                        if not source.is_file() or inspect_file(source).sha256 != entry["source_sha256"]:
+                            entries.pop(norm)
+                            write_catalog(ws, entries, changes)
+                            return "failed", "Source file changed before parsing completed"
+                        rel = parsed_path(norm)
+                        error = parse_error
+                        if markdown is not None:
+                            ready = {**entry, "parse_status": "ready"}
+                            entries[norm] = ready
+                            raw = markdown.encode("utf-8")
+                            try:
+                                old_catalog_size = metadata_path(ws.root, CATALOG_PATH).stat().st_size
+                                metadata_path(ws.root, rel)
+                                ws.check_quota(len(raw) + len(catalog_bytes(entries)) - old_catalog_size)
+                                write_catalog(ws, entries, changes)
+                                companion = metadata_path(ws.root, rel)
+                                changes.mkdir(companion.parent)
+                                changes.preserve_file(companion)
+                                ws.write_bytes(rel, raw)
+                                return "completed", None
+                            except (OSError, WorkspaceQuotaError) as exc:
+                                error = self._parse_error(exc)
+                        changes.remove(metadata_path(ws.root, rel))
+                        entries[norm] = {**entry, "parse_status": "failed", "parse_error": error, "parsed_path": None}
+                        write_catalog(ws, entries, changes)
+                        return "failed", error
+
+                result = await changes.run(publish)
+                if result is None:
+                    return "failed", "Source file changed before parsing completed"
+                await self._commit_files(db, project, changes)
+                return result
+        except NotFoundError:
+            return "failed", "Project was deleted before parsing completed"
+
+    @staticmethod
+    def _parse_error(exc: Exception) -> str:
+        message = " ".join(str(exc).split()) or type(exc).__name__
+        printable = "".join(c for c in message if c.isprintable())
+        return printable.encode("utf-8")[:200].decode("utf-8", errors="ignore") or type(exc).__name__
+
+    @staticmethod
+    def _legacy_companion(root: Path, target: Path, entries: dict[str, dict[str, Any]]) -> str | None:
+        legacy = legacy_path(target)
+        norm = target.relative_to(root).as_posix()
+        claims = {key for key, entry in entries.items() if entry.get("parsed_path") == legacy}
+        if norm in claims:
+            metadata_path(root, legacy)
+            return legacy
+        # Removing an ambiguous unclaimed legacy file prevents its contents from
+        # being assigned to the wrong document after one candidate disappears.
+        if (not claims and target.is_file() and target.suffix.lower() in PARSABLE_EXTENSIONS
+                and metadata_path(root, legacy).is_file()):
+            return legacy
+        return None
+
+    @staticmethod
+    def _remove_companion(
+        ws: WorkspaceQuotaManager, norm: str, legacy: str | None, changes: WorkspaceChanges,
+    ) -> None:
+        changes.remove(metadata_path(ws.root, parsed_path(norm)))
+        if legacy is not None:
+            changes.remove(metadata_path(ws.root, legacy))
+
+    @staticmethod
+    async def _sync_chunks(
+        db: AsyncSession | None, project_id: uuid.UUID, norm: str,
+        legacy: dict[str, str | None], moved: dict[str, tuple[str, str, str]],
+    ) -> None:
+        if db is None:
+            return
+        # Older chunks predate source_path and use their catalog companion as identity.
+        by_legacy = {value: key for key, value in legacy.items() if value is not None}
+        criteria = [
+            KnowledgeChunk.source_path == norm,
+            KnowledgeChunk.source_path.startswith(f"{norm}/", autoescape=True),
+        ]
+        if by_legacy:
+            criteria.append(KnowledgeChunk.source_path == "")
+        chunks = (await db.scalars(select(KnowledgeChunk).where(
+            KnowledgeChunk.project_id == project_id, or_(*criteria),
+        ).options(load_only(
+            KnowledgeChunk.source_path, KnowledgeChunk.source_sha256,
+            KnowledgeChunk.doc_name, KnowledgeChunk.metadata_json,
+        )))).all()
+        for chunk in chunks:
+            meta = dict(chunk.metadata_json)
+            source = chunk.source_path or by_legacy.get(meta.get("parsed_path"))
+            if not source or (source != norm and not source.startswith(f"{norm}/")):
+                continue
+            if source in moved:
+                new_source, new_companion, sha = moved[source]
+                if chunk.source_sha256 and chunk.source_sha256 != sha:
+                    await db.delete(chunk)
+                    continue
+                chunk.source_path = new_source
+                chunk.source_sha256 = sha
+                chunk.doc_name = Path(new_source).name
+                meta.update(doc_name=chunk.doc_name, parsed_path=new_companion)
+                chunk.metadata_json = meta
+            else:
+                await db.delete(chunk)
+
+    async def rename_path(
+        self, project_id: uuid.UUID, *, old_path: str, new_path: str,
+    ) -> FileEntry:
+        async with self._mutating_project(project_id) as (db, project, changes):
+            ws = self._workspace_manager(project_id)
+            src = self._writable_path(ws.root, old_path)
+            dst = self._writable_path(ws.root, new_path)
+            if not src.exists():
+                raise NotFoundError(f"Path not found: {old_path}")
+            if dst.exists():
+                raise ConflictError(f"Target path already exists: {new_path}")
+            if dst.is_relative_to(src):
+                raise ValidationError("Cannot move a directory into itself")
+            old_norm = src.relative_to(ws.root).as_posix()
+            new_norm = dst.relative_to(ws.root).as_posix()
+
+            def rename() -> tuple[dict, dict, dict]:
+                with ws.transaction():
+                    original_entries = read_catalog(ws.root)
+                    entries = dict(original_entries)
+                    legacy, moved, queued = {}, {}, {}
+                    rel_paths = self._affected_paths(ws.root, src, entries)
+                    companions = []
+                    for rel in rel_paths:
+                        source = contained_path(ws.root, rel)
+                        entries.pop(rel, None)
+                        legacy[rel] = self._legacy_companion(ws.root, source, original_entries)
+                        metadata_path(ws.root, parsed_path(rel))
+                        if not source.is_file():
+                            continue
+                        version = inspect_file(source)
+                        # Replace the directory prefix while retaining the original child path.
+                        new_rel = new_norm + rel[len(old_norm):]
+                        new_suffix = Path(new_rel).suffix.lower()
+                        status, companion, error = companion_state(ws.root, rel, version, original_entries)
+                        if companion and source.suffix.lower() == new_suffix:
+                            new_companion = parsed_path(new_rel)
+                            metadata_path(ws.root, new_companion)
+                            entries[new_rel] = {
+                                **self._parse_entry(new_rel, version.sha256, version.modified_ms),
+                                "parse_status": "ready", "parsed_path": new_companion,
+                            }
+                            companions.append((companion, new_companion))
+                            moved[rel] = (new_rel, new_companion, version.sha256)
+                        elif new_suffix in PARSABLE_EXTENSIONS:
+                            entry = self._parse_entry(new_rel, version.sha256, version.modified_ms)
+                            if status == "failed" and source.suffix.lower() == new_suffix:
+                                entry.update(parse_status="failed", parse_error=error, parsed_path=None)
+                            else:
+                                queued[new_rel] = entry
+                            entries[new_rel] = entry
+                        elif version.is_text:
+                            moved[rel] = (new_rel, new_rel, version.sha256)
+
+                    catalog = metadata_path(ws.root, CATALOG_PATH)
+                    if entries or catalog.exists():
+                        ws.check_quota(len(catalog_bytes(entries)) - (catalog.stat().st_size if catalog.exists() else 0))
+                    changes.mkdir(dst.parent)
+                    if dst.exists():
+                        raise ConflictError(f'Target path already exists: {new_path}')
+                    changes.move(src, dst)
+                    for old_companion, new_companion in companions:
+                        target = metadata_path(ws.root, new_companion)
+                        changes.mkdir(target.parent)
+                        changes.move(metadata_path(ws.root, old_companion), target)
+                    for rel, old_legacy in legacy.items():
+                        self._remove_companion(ws, rel, old_legacy, changes)
+                    if entries or catalog.exists():
+                        write_catalog(ws, entries, changes)
+                    for old_rel, (new_rel, content_rel, _) in list(moved.items()):
+                        if (content_rel == new_rel and Path(old_rel).suffix.lower() != Path(new_rel).suffix.lower()
+                                and not inspect_file(ws.resolve(new_rel)).is_text):
+                            del moved[old_rel]
+                    return legacy, moved, queued
+
             try:
-                await parse_and_publish()
-                return UploadResponse(
-                    path=norm_rel,
-                    size_bytes=len(data),
-                    parse_status="completed",
-                    parsed_path=parsed_rel,
+                legacy, moved, queued = await changes.run(rename)
+            except WorkspaceQuotaError as exc:
+                raise ValidationError(str(exc)) from exc
+            await self._sync_chunks(db, project_id, old_norm, legacy, moved)
+            await self._commit_files(db, project, changes)
+            for rel, entry in queued.items():
+                self._start_parse(project_id, rel, entry)
+            return self._entry(ws.root, dst)
+
+    @staticmethod
+    def _affected_paths(root: Path, target: Path, entries: dict[str, dict[str, Any]]) -> set[str]:
+        norm = target.relative_to(root).as_posix()
+        affected = {key for key in entries if key == norm or key.startswith(f"{norm}/")}
+        if target.is_dir():
+            affected.update(
+                rel for rel, _ in workspace_sources(root, target, include_hidden=True)
+            )
+        else:
+            affected.add(norm)
+        return affected
+
+    @staticmethod
+    def _entry(root: Path, target: Path) -> FileEntry:
+        info = target.stat()
+        is_dir = target.is_dir()
+        return FileEntry(
+            path=target.relative_to(root).as_posix(), name=target.name, is_dir=is_dir,
+            size_bytes=0 if is_dir else info.st_size, modified_ms=info.st_mtime_ns // 1_000_000,
+        )
+
+    async def preview_file(
+        self, project_id: uuid.UUID, rel_path: str, *, full: bool = False,
+    ) -> FilePreviewResponse:
+        async with self.project_lock(project_id):
+            root = self.workspace_dir(project_id)
+            target = self._existing_file(root, rel_path)
+            norm = target.relative_to(root).as_posix()
+
+            def preview() -> FilePreviewResponse:
+                limit = EDIT_BYTES if full and target.stat().st_size <= EDIT_BYTES else PREVIEW_BYTES
+                version = inspect_file(target, preview_limit=limit)
+                size = version.stat.st_size
+                truncated = version.is_text and size > limit
+                status, companion, error = companion_state(root, norm, version, read_catalog(root))
+                parsed_content = None
+                if companion is not None:
+                    with metadata_path(root, companion).open(encoding="utf-8") as stream:
+                        parsed_content = stream.read(PREVIEW_BYTES)
+                inline_url = None
+                if version.inline_type:
+                    inline_url = f"/api/projects/{project_id}/files/raw?{urlencode({'path': norm})}"
+                return FilePreviewResponse(
+                    path=norm, content=version.content, size_bytes=size, truncated=truncated,
+                    preview_kind=version.kind, editable=version.is_text and not truncated
+                    and size <= EDIT_BYTES and not norm.casefold().startswith(".parsed/"),
+                    etag=version.etag, inline_url=inline_url, parse_status=status,
+                    parse_error=error, parsed_path=companion, parsed_content=parsed_content,
                 )
-            except Exception as exc:
-                raise ValidationError(f"Document companion parsing failed: {exc}") from exc
 
-        # Detach background parsing task while keeping error visibility via done callback.
-        def _log_bg_error(f: asyncio.Future[Any]) -> None:
-            try:
-                f.result()
-            except Exception:
-                pass
+            return await asyncio.to_thread(preview)
 
-        task = asyncio.create_task(parse_and_publish())
-        task.add_done_callback(_log_bg_error)
-        return UploadResponse(
-            path=norm_rel,
-            size_bytes=len(data),
-            parse_status="queued",
-            parsed_path=parsed_rel,
-        )
-
-    async def preview_file(self, project_id: uuid.UUID, rel_path: str) -> FilePreviewResponse:
-        root = self.workspace_dir(project_id)
+    @staticmethod
+    def _existing_file(root: Path, rel_path: str) -> Path:
         target = contained_path(root, rel_path)
-        if not target.exists() or target.is_dir():
-            raise NotFoundError(f"File not found: {rel_path}")
-
-        def _read_preview() -> tuple[str, int, bool]:
-            size = target.stat().st_size
-            with target.open("rb") as fh:
-                chunk = fh.read(_MAX_PREVIEW_BYTES + 1)
-            truncated = len(chunk) > _MAX_PREVIEW_BYTES
-            text = chunk[:_MAX_PREVIEW_BYTES].decode("utf-8", errors="replace")
-            return text, size, truncated
-
-        content, size, truncated = await asyncio.to_thread(_read_preview)
-        parsed_candidate = root / ".parsed" / f"{target.stem}.md"
-        parsed_rel = (
-            f".parsed/{target.stem}.md"
-            if target.suffix.lower() in _PARSABLE_EXTENSIONS and parsed_candidate.exists()
-            else None
-        )
-        return FilePreviewResponse(
-            path=target.relative_to(root).as_posix(),
-            content=content,
-            size_bytes=size,
-            truncated=truncated,
-            parsed_path=parsed_rel,
-        )
-
-    async def resolve_download_path(self, project_id: uuid.UUID, rel_path: str) -> Path:
-        root = self.workspace_dir(project_id)
-        target = contained_path(root, rel_path)
-        if not target.exists() or target.is_dir():
+        if not target.is_file():
             raise NotFoundError(f"File not found: {rel_path}")
         return target
 
+    async def resolve_download_path(self, project_id: uuid.UUID, rel_path: str) -> Path:
+        return self._existing_file(self.workspace_dir(project_id), rel_path)
+
+    async def raw_file(
+        self, project_id: uuid.UUID, rel_path: str,
+    ) -> tuple[BinaryIO, str, FileVersion]:
+        async with self.project_lock(project_id):
+            target = await self.resolve_download_path(project_id, rel_path)
+            stream = target.open("rb")
+            try:
+                version = await asyncio.to_thread(inspect_stream, stream, target.suffix)
+                if version.inline_type is None:
+                    raise ValidationError("File type cannot be served inline", status_code=415, code="unsupported_media_type")
+            except BaseException:
+                stream.close()
+                raise
+            return stream, target.name, version
+
+    async def update_file(self, project_id: uuid.UUID, payload: FileUpdateRequest) -> FileUpdateResponse:
+        async with self._mutating_project(project_id) as (db, project, changes):
+            ws = self._workspace_manager(project_id)
+            target = self._writable_path(ws.root, payload.path)
+            norm = target.relative_to(ws.root).as_posix()
+            raw = payload.content.encode("utf-8")
+
+            def update():
+                # Agent filesystem tools share this quota lock. Keep the version check and
+                # replacement in the same critical section as competing managed writes.
+                with ws.transaction():
+                    self._existing_file(ws.root, norm)
+                    previous = inspect_file(target)
+                    if not previous.is_text:
+                        raise ValidationError("Only text files can be edited", status_code=415, code="unsupported_media_type")
+                    if max(len(raw), previous.stat.st_size) > EDIT_BYTES:
+                        raise ValidationError("File exceeds the 2 MiB online editing limit", status_code=413, code="payload_too_large")
+                    if payload.expected_etag is not None and payload.expected_etag != previous.etag:
+                        raise ValidationError(
+                            "File changed since it was opened", status_code=412, code="precondition_failed",
+                            details={"current_etag": previous.etag},
+                        )
+                    entries = read_catalog(ws.root)
+                    legacy = self._legacy_companion(ws.root, target, entries)
+                    metadata_path(ws.root, parsed_path(norm))
+                    changes.preserve_file(target)
+                    ws.write_bytes(norm, raw)
+                    self._remove_companion(ws, norm, legacy, changes)
+                    if entries.pop(norm, None) is not None:
+                        write_catalog(ws, entries, changes)
+                    return inspect_file(target), legacy
+
+            try:
+                version, legacy = await changes.run(update)
+            except WorkspaceQuotaError as exc:
+                raise ValidationError(str(exc)) from exc
+            await self._sync_chunks(db, project_id, norm, {norm: legacy}, {})
+            revision = await self._commit_files(db, project, changes)
+            return FileUpdateResponse(
+                path=norm, size_bytes=version.stat.st_size, modified_ms=version.modified_ms,
+                etag=version.etag, files_revision=revision,
+            )
+
     async def delete_file(self, project_id: uuid.UUID, rel_path: str) -> None:
-        root = self.workspace_dir(project_id)
-        target = contained_path(root, rel_path)
-        if target == root:
-            raise ValidationError("Cannot delete workspace root directory")
-        if not target.exists():
-            raise NotFoundError(f"Path not found: {rel_path}")
-        if target.is_dir():
-            await asyncio.to_thread(shutil.rmtree, target)
-        else:
-            await asyncio.to_thread(target.unlink)
+        async with self._mutating_project(project_id) as (db, project, changes):
+            ws = self._workspace_manager(project_id)
+            target = self._writable_path(ws.root, rel_path)
+            norm = target.relative_to(ws.root).as_posix()
+            if not target.exists():
+                raise NotFoundError(f"Path not found: {rel_path}")
+
+            def remove() -> dict[str, str | None]:
+                with ws.transaction():
+                    entries = read_catalog(ws.root)
+                    legacy = {
+                        rel: self._legacy_companion(ws.root, contained_path(ws.root, rel), entries)
+                        for rel in self._affected_paths(ws.root, target, entries)
+                    }
+                    for rel in legacy:
+                        metadata_path(ws.root, parsed_path(rel))
+                    changes.remove(target)
+                    for rel, old_legacy in legacy.items():
+                        self._remove_companion(ws, rel, old_legacy, changes)
+                        entries.pop(rel, None)
+                    if metadata_path(ws.root, CATALOG_PATH).is_file():
+                        write_catalog(ws, entries, changes)
+                    return legacy
+
+            legacy = await changes.run(remove)
+            await self._sync_chunks(db, project_id, norm, legacy, {})
+            await self._commit_files(db, project, changes)

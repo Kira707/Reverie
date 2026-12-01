@@ -4,28 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import math
 import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.core.config import Settings
-from backend.core.errors import NotFoundError, UpstreamError
+from backend.core.errors import ConflictError, NotFoundError, UpstreamError
+from backend.core.paths import contained_path
 from backend.core.redis import CoordinationBackend
 from backend.models import KnowledgeChunk, Project
 from backend.reverie_runtime.protocols import RetrievedChunk
 from backend.services.project_service import ProjectService
+from backend.services.workspace_files import (
+    PARSABLE_EXTENSIONS, companion_state, inspect_file, legacy_path, read_catalog, workspace_sources,
+)
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]")
 _PAGE_MARKER_RE = re.compile(r"^(?:-----+|<!--\s*page\s*(\d+)\s*-->)$", re.IGNORECASE)
 _RRF_K = 60.0
+_EMBEDDING_BATCH_SIZE = 64
+IndexMode = Literal["incremental", "rebuild"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +42,34 @@ class MarkdownChunk:
     start_line: int
     end_line: int
     content: str
+
+
+@dataclass(frozen=True, slots=True)
+class IndexSource:
+    path: str
+    sha256: str
+    content_path: str
+    content_sha256: str
+
+
+def _index_sources(root: Path) -> dict[str, IndexSource]:
+    catalog = read_catalog(root)
+    files = list(workspace_sources(root))
+    legacy_sources: dict[str, list[str]] = {}
+    for rel, source in files:
+        if source.suffix.lower() in PARSABLE_EXTENSIONS:
+            legacy_sources.setdefault(legacy_path(source), []).append(rel)
+    sources = {}
+    for rel, path in files:
+        version = inspect_file(path)
+        _, companion, _ = companion_state(root, rel, version, catalog, legacy_sources=legacy_sources)
+        if companion is not None:
+            content = inspect_file(contained_path(root, companion))
+            if content.is_text:
+                sources[rel] = IndexSource(rel, version.sha256, companion, content.sha256)
+        elif version.is_text:
+            sources[rel] = IndexSource(rel, version.sha256, rel, version.sha256)
+    return sources
 
 
 def _tokenize(text_str: str) -> list[str]:
@@ -158,11 +191,20 @@ class OpenAIEmbeddingClient:
             )
             if resp.status_code >= 400:
                 raise UpstreamError(f"Embedding API HTTP {resp.status_code}: {resp.text[:300]}")
-            data = resp.json().get("data") or []
-            ordered = sorted(data, key=lambda item: int(item.get("index", 0)))
-            return [[float(x) for x in item["embedding"]] for item in ordered]
+            data = resp.json()["data"]
+            if not isinstance(data, list) or len(data) != len(texts):
+                raise UpstreamError("Embedding API returned an unexpected number of vectors")
+            for index, item in enumerate(data):
+                if type(item["index"]) is not int or item["index"] != index:
+                    raise UpstreamError("Embedding API returned missing, duplicate or out-of-order indices")
+            vectors = [item["embedding"] for item in data]
+            if any(not isinstance(vector, list) for vector in vectors):
+                raise UpstreamError("Embedding API returned invalid vector data")
+            return vectors
         except httpx.HTTPError as exc:
             raise UpstreamError(f"Embedding API transport error: {exc}") from exc
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise UpstreamError("Embedding API returned invalid vector data") from exc
         finally:
             if owns:
                 await client.aclose()
@@ -353,87 +395,168 @@ class RAGService:
         else:
             self._reranker = LexicalRerankClient()
 
-    async def _embed_query_cached(self, query: str) -> list[float]:
-        key_hash = hashlib.sha256(
-            f"{self._settings.embedding_model}:{query.strip()}".encode("utf-8")
-        ).hexdigest()
-        cached = await self._coordinator.get_embedding_cache(key_hash)
-        if cached is not None:
-            return cached
-        vectors = await self._embedder.embed([query])
-        vec = vectors[0] if vectors else []
-        if vec:
-            await self._coordinator.set_embedding_cache(key_hash, vec, ttl_s=3600)
-        return vec
+    async def _embed_batch(self, texts: list[str]) -> list[list[float]]:
+        vectors = await self._embedder.embed(texts)
+        try:
+            if len(vectors) != len(texts):
+                raise UpstreamError("Embedding provider returned an unexpected number of vectors")
+            if any(not self._valid_vector(vector) for vector in vectors):
+                raise UpstreamError("Embedding provider returned invalid values or vector dimensions")
+        except (TypeError, OverflowError) as exc:
+            raise UpstreamError("Embedding provider returned invalid vector data") from exc
+        return vectors
 
-    async def index_project(
-        self, db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID
-    ) -> tuple[int, int, bool]:
-        """Scan `.parsed/*.md` files, build embeddings + tsvector, and persist to knowledge_chunks."""
-        project = await self._projects.get_owned_project(db, owner_id, project_id)
-        ws = self._projects.workspace_dir(project_id)
-        parsed_dir = ws / ".parsed"
-
-        def _read_parsed_files() -> list[tuple[str, str, str]]:
-            if not parsed_dir.exists():
-                return []
-            source_map: dict[str, str] = {}
-            catalog_fp = parsed_dir / "catalog.json"
-            if catalog_fp.exists():
-                try:
-                    cat = json.loads(catalog_fp.read_text(encoding="utf-8"))
-                    for src_rel, entry in (cat.get("documents") or {}).items():
-                        p_rel = str(entry.get("parsed_path") or "")
-                        if p_rel:
-                            source_map[p_rel] = str(src_rel)
-                except json.JSONDecodeError:
-                    pass
-
-            files: list[tuple[str, str, str]] = []
-            for fp in sorted(parsed_dir.glob("*.md"), key=lambda p: p.name):
-                rel = f".parsed/{fp.name}"
-                doc_name = Path(source_map.get(rel, fp.name)).name
-                files.append((doc_name, rel, fp.read_text(encoding="utf-8", errors="replace")))
-            return files
-
-        parsed_files = await asyncio.to_thread(_read_parsed_files)
-        all_chunks: list[MarkdownChunk] = []
-        for doc_name, parsed_path, md_text in parsed_files:
-            all_chunks.extend(
-                chunk_parsed_markdown(md_text, doc_name=doc_name, parsed_path=parsed_path)
-            )
-
-        vectors = (
-            await self._embedder.embed([c.content for c in all_chunks])
-            if all_chunks
-            else []
+    def _valid_vector(self, vector: list[float]) -> bool:
+        return len(vector) == self._settings.embedding_dim and all(
+            isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+            for value in vector
         )
 
-        is_pg = bool(db.bind and db.bind.dialect.name == "postgresql")
-        await db.execute(delete(KnowledgeChunk).where(KnowledgeChunk.project_id == project_id))
+    async def _embed_query_cached(self, query: str) -> list[float]:
+        key_hash = hashlib.sha256(
+            f"{self._settings.embedding_model}:{self._settings.embedding_dim}:{query.strip()}".encode("utf-8")
+        ).hexdigest()
+        cached = await self._coordinator.get_embedding_cache(key_hash)
+        if cached is not None and self._valid_vector(cached):
+            return cached
+        vec, = await self._embed_batch([query])
+        await self._coordinator.set_embedding_cache(key_hash, vec, ttl_s=3600)
+        return vec
 
-        for chunk, vec in zip(all_chunks, vectors):
-            record = KnowledgeChunk(
-                project_id=project_id,
-                doc_name=chunk.doc_name,
-                page_no=chunk.page_no,
-                chunk_index=chunk.chunk_index,
-                content=chunk.content,
-                embedding=vec,
-                tsv=func.to_tsvector("simple", chunk.content) if is_pg else chunk.content.lower(),
-                metadata_json={
-                    "doc_name": chunk.doc_name,
-                    "parsed_path": chunk.parsed_path,
-                    "page_no": chunk.page_no,
-                    "start_line": chunk.start_line,
-                    "end_line": chunk.end_line,
-                },
+    @staticmethod
+    def _project_chunks(project_id: uuid.UUID, generation: int):
+        return (
+            KnowledgeChunk.project_id == project_id,
+            KnowledgeChunk.generation == generation,
+        )
+
+    async def status(
+        self, db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID,
+    ) -> tuple[bool, int, int, int]:
+        # The join reads the pointer and counters in one database snapshot.
+        row = (await db.execute(
+            select(
+                Project.rag_enabled, Project.kb_generation,
+                func.count(func.distinct(func.coalesce(
+                    func.nullif(KnowledgeChunk.source_path, ""), KnowledgeChunk.doc_name,
+                ))),
+                func.count(KnowledgeChunk.id),
             )
-            db.add(record)
+            .outerjoin(KnowledgeChunk, (
+                (KnowledgeChunk.project_id == Project.id)
+                & (KnowledgeChunk.generation == Project.kb_generation)
+            ))
+            .where(Project.id == project_id, Project.owner_id == owner_id)
+            .group_by(Project.id, Project.rag_enabled, Project.kb_generation)
+        )).one_or_none()
+        if row is None:
+            raise NotFoundError("Project not found")
+        return row.rag_enabled, row.kb_generation, row[2], row[3]
 
-        project.rag_enabled = True
-        await db.commit()
-        return len(parsed_files), len(all_chunks), project.rag_enabled
+    async def clear_project(
+        self, db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID,
+    ) -> None:
+        async with self._projects.project_lock(project_id):
+            project = await db.get(Project, project_id, populate_existing=True, with_for_update=True)
+            if project is None or project.owner_id != owner_id:
+                raise NotFoundError("Project not found")
+            await db.execute(delete(KnowledgeChunk).where(KnowledgeChunk.project_id == project_id))
+            project.rag_enabled = False
+            # Advance the pointer so a build started before the clear cannot republish.
+            project.kb_generation += 1
+            await db.commit()
+
+    async def index_project(
+        self, db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID,
+        *, mode: IndexMode = "incremental",
+    ) -> tuple[int, int, bool]:
+        async with self._projects.project_lock(project_id):
+            project = await self._projects.get_owned_project(db, owner_id, project_id)
+            base = (project.files_revision, project.kb_generation, project.rag_enabled)
+            root = self._projects.workspace_dir(project_id)
+            sources = await asyncio.to_thread(_index_sources, root)
+            existing = {}
+            if mode == "incremental":
+                rows = await db.execute(select(
+                    KnowledgeChunk.source_path, KnowledgeChunk.source_sha256, KnowledgeChunk.metadata_json,
+                ).where(*self._project_chunks(project_id, base[1])))
+                for rel, digest, metadata in rows:
+                    existing.setdefault(rel, set()).add((
+                        digest, metadata.get("parsed_path"), metadata.get("content_sha256"),
+                    ))
+
+        unchanged = {
+            rel for rel, source in sources.items()
+            if existing.get(rel) == {(source.sha256, source.content_path, source.content_sha256)}
+        }
+        pending = [source for rel, source in sources.items() if rel not in unchanged]
+
+        def build_chunks() -> list[tuple[IndexSource, MarkdownChunk]]:
+            chunks = []
+            for source in pending:
+                try:
+                    raw = contained_path(root, source.content_path).read_bytes()
+                except FileNotFoundError as exc:
+                    raise ConflictError("Workspace changed while preparing the index") from exc
+                if hashlib.sha256(raw).hexdigest() != source.content_sha256:
+                    raise ConflictError("Workspace changed while preparing the index")
+                content = raw.decode("utf-8")
+                chunks.extend((source, chunk) for chunk in chunk_parsed_markdown(
+                    content, doc_name=Path(source.path).name, parsed_path=source.content_path,
+                ))
+            return chunks
+
+        chunks = await asyncio.to_thread(build_chunks)
+        is_pg = bool(db.bind and db.bind.dialect.name == "postgresql")
+        if chunks and is_pg and self._settings.embedding_dim != 1536:
+            raise UpstreamError("Embedding dimension does not match the PostgreSQL vector column")
+        vectors = []
+        for offset in range(0, len(chunks), _EMBEDDING_BATCH_SIZE):
+            texts = [chunk.content for _, chunk in chunks[offset:offset + _EMBEDDING_BATCH_SIZE]]
+            vectors.extend(await self._embed_batch(texts))
+
+        async with self._projects.project_lock(project_id):
+            try:
+                project = await db.get(Project, project_id, populate_existing=True, with_for_update=True)
+                if project is None or project.owner_id != owner_id:
+                    raise NotFoundError("Project not found")
+                if (project.files_revision, project.kb_generation, project.rag_enabled) != base:
+                    raise ConflictError("Project changed while building the index")
+                if await asyncio.to_thread(_index_sources, root) != sources:
+                    raise ConflictError("Workspace changed while building the index")
+
+                generation = project.kb_generation + (mode == "rebuild")
+                stale = delete(KnowledgeChunk).where(*self._project_chunks(project_id, generation))
+                if unchanged:
+                    stale = stale.where(KnowledgeChunk.source_path.not_in(unchanged))
+                await db.execute(stale)
+
+                for (source, chunk), vector in zip(chunks, vectors, strict=True):
+                    db.add(KnowledgeChunk(
+                        project_id=project_id, generation=generation, source_path=source.path,
+                        source_sha256=source.sha256, doc_name=chunk.doc_name, page_no=chunk.page_no,
+                        chunk_index=chunk.chunk_index, content=chunk.content, embedding=vector,
+                        tsv=func.to_tsvector("simple", chunk.content) if is_pg else chunk.content.lower(),
+                        metadata_json={
+                            "doc_name": chunk.doc_name, "parsed_path": chunk.parsed_path,
+                            "content_sha256": source.content_sha256, "page_no": chunk.page_no,
+                            "start_line": chunk.start_line, "end_line": chunk.end_line,
+                        },
+                    ))
+
+                await db.flush()
+                if mode == "rebuild":
+                    project.kb_generation = generation
+                    await db.execute(delete(KnowledgeChunk).where(
+                        KnowledgeChunk.project_id == project_id, KnowledgeChunk.generation != generation,
+                    ))
+                project.rag_enabled = True
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
+        return len(pending), len(chunks), True
+
 
     async def search(
         self, project_id: str, query: str, top_k: int = 6
@@ -442,18 +565,23 @@ class RAGService:
         pid = uuid.UUID(str(project_id))
         clamped_k = max(1, min(20, int(top_k)))
         candidate_k = max(20, clamped_k * 3)
-        q_vec = await self._embed_query_cached(query)
-
         async with self._session_factory() as db:
             project = await db.get(Project, pid)
             if project is None:
                 raise NotFoundError("Project not found")
+            if not project.rag_enabled:
+                return []
 
-            is_pg = bool(db.bind and db.bind.dialect.name == "postgresql")
-            if is_pg:
-                candidates = await self._hybrid_recall_pg(db, pid, query, q_vec, candidate_k)
+        q_vec = await self._embed_query_cached(query)
+        async with self._projects.project_lock(pid), self._session_factory() as db:
+            project = await db.get(Project, pid, with_for_update={"read": True})
+            if project is None or not project.rag_enabled:
+                return []
+            scope = self._project_chunks(pid, project.kb_generation)
+            if db.bind and db.bind.dialect.name == "postgresql":
+                candidates = await self._hybrid_recall_pg(db, scope, query, q_vec, candidate_k)
             else:
-                candidates = await self._hybrid_recall_local(db, pid, query, q_vec, candidate_k)
+                candidates = await self._hybrid_recall_local(db, scope, query, q_vec, candidate_k)
 
         if not candidates:
             return []
@@ -494,7 +622,7 @@ class RAGService:
     async def _hybrid_recall_pg(
         self,
         db: AsyncSession,
-        project_id: uuid.UUID,
+        scope: tuple,
         query: str,
         q_vec: list[float],
         candidate_k: int,
@@ -503,7 +631,7 @@ class RAGService:
         vec_rows = (
             await db.execute(
                 select(KnowledgeChunk, (1.0 - vec_dist).label("vscore"))
-                .where(KnowledgeChunk.project_id == project_id)
+                .where(*scope)
                 .order_by(vec_dist.asc())
                 .limit(candidate_k)
             )
@@ -515,7 +643,7 @@ class RAGService:
             await db.execute(
                 select(KnowledgeChunk, fts_score_col.label("fscore"))
                 .where(
-                    KnowledgeChunk.project_id == project_id,
+                    *scope,
                     text("tsv @@ plainto_tsquery('simple', :q)").bindparams(q=query),
                 )
                 .order_by(fts_score_col.desc())
@@ -528,7 +656,7 @@ class RAGService:
     async def _hybrid_recall_local(
         self,
         db: AsyncSession,
-        project_id: uuid.UUID,
+        scope: tuple,
         query: str,
         q_vec: list[float],
         candidate_k: int,
@@ -536,7 +664,7 @@ class RAGService:
         rows = list(
             (
                 await db.execute(
-                    select(KnowledgeChunk).where(KnowledgeChunk.project_id == project_id)
+                    select(KnowledgeChunk).where(*scope)
                 )
             )
             .scalars()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -523,7 +524,12 @@ async def test_v2_product_refactor_full_gateway_flow(
             # Removed endpoints return 404
             assert (await client.get(f"/api/projects/{proj_id}/files/archive")).status_code == 404
             assert (await client.post(f"/api/sessions/{qs_sid}/rollback", headers=headers)).status_code == 404
-            assert (await client.post(f"/api/projects/{proj_id}/kb/search", headers=headers, json={"query": "x"})).status_code == 404
+            search = await client.post(f"/api/projects/{proj_id}/kb/search", headers=headers, json={"query": "x"})
+            assert search.status_code == 200
+            assert search.json()["citations"] == []
+            assert (
+                await client.post(f"/api/projects/{uuid.uuid4()}/kb/search", headers=headers, json={"query": "x"})
+            ).status_code == 404
             assert (await client.get("/api/eval/runs")).status_code == 404
 
             # --- 7. Status Popover Telemetry & On-Demand Per-Turn Flat Trace ---

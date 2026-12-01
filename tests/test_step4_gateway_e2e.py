@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import uuid
@@ -372,11 +373,12 @@ async def test_full_m1_backend_gateway_flow(tmp_path: Path) -> None:
             assert r_up.status_code == 201, r_up.text
             up_body = r_up.json()
             assert up_body["parse_status"] == "completed"
-            assert up_body["parsed_path"] == ".parsed/sample_study.md"
+            path_hash = hashlib.sha256(b"sample_study.pdf").hexdigest()[:32]
+            assert up_body["parsed_path"] == f".parsed/v2/{path_hash}.md"
 
             r_prev = await client.get(
                 f"/api/projects/{project_id}/files/preview",
-                params={"path": ".parsed/sample_study.md"},
+                params={"path": up_body["parsed_path"]},
             )
             assert r_prev.status_code == 200
             assert "Reverie Companion PDF Test Content 2026" in r_prev.json()["content"]
@@ -613,9 +615,11 @@ async def test_live_interrupt_and_process_pool_pdf_parsing(tmp_path: Path) -> No
             assert r_up.json()["parse_status"] == "completed"
             prev = await client.get(
                 f"/api/projects/{project_id}/files/preview",
-                params={"path": ".parsed/isolated.md"},
+                params={"path": "isolated.pdf"},
             )
-            assert "ProcessPool Isolated PDF Payload" in prev.json()["content"]
+            assert prev.json()["parse_status"] == "ready"
+            assert prev.json()["parsed_path"] == r_up.json()["parsed_path"]
+            assert "ProcessPool Isolated PDF Payload" in prev.json()["parsed_content"]
 
             # Start slow turn in background via TurnManager, interrupt mid-stream, and inspect SSE events.
             sess_id = (

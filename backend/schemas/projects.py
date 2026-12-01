@@ -8,6 +8,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+ParseStatus = Literal["none", "queued", "ready", "failed"]
+PreviewKind = Literal["text", "markdown", "pdf", "image", "csv", "html", "binary"]
+
 
 class ProjectCreate(BaseModel):
     name: str = Field(min_length=1, max_length=128)
@@ -35,6 +38,7 @@ class ProjectOut(BaseModel):
     description: str
     is_default: bool = False
     rag_enabled: bool
+    files_revision: int
     default_mode: str
     settings_json: dict[str, Any]
     created_at: datetime
@@ -81,6 +85,27 @@ class FilePreviewResponse(BaseModel):
     size_bytes: int
     truncated: bool = False
     parsed_path: str | None = None
+    preview_kind: PreviewKind
+    editable: bool
+    etag: str
+    inline_url: str | None = None
+    parse_status: ParseStatus = "none"
+    parse_error: str | None = None
+    parsed_content: str | None = None
+
+
+class FileUpdateRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=512)
+    content: str
+    expected_etag: str | None = None
+
+
+class FileUpdateResponse(BaseModel):
+    path: str
+    size_bytes: int
+    modified_ms: int
+    etag: str
+    files_revision: int
 
 
 class UploadResponse(BaseModel):
@@ -88,3 +113,4 @@ class UploadResponse(BaseModel):
     size_bytes: int
     parse_status: Literal["none", "queued", "completed", "failed"] = "none"
     parsed_path: str | None = None
+    parse_error: str | None = None

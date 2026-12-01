@@ -24,6 +24,7 @@ from backend.core.security import verify_csrf_token
 from backend.routers import auth as auth_router
 from backend.routers import configs as configs_router
 from backend.routers import eval as eval_router
+from backend.routers import kb as kb_router
 from backend.routers import projects as projects_router
 from backend.routers import sessions as sessions_router
 from backend.services.extension_service import ExtensionService
@@ -61,7 +62,10 @@ def create_app(
 
         event_store = PgEventStore(db_mgr.session_factory)
         quota_service = QuotaService(cfg)
-        project_service = ProjectService(cfg, parse_pool=parse_pool)
+        project_service = ProjectService(
+            cfg, parse_pool=parse_pool, session_factory=db_mgr.session_factory,
+            publish_files_changed=coord.publish_project_files_changed,
+        )
         extension_service = ExtensionService(cfg)
         rag_service = RAGService(
             settings=cfg,
@@ -105,6 +109,7 @@ def create_app(
             yield
         finally:
             await turn_manager.shutdown()
+            await project_service.shutdown()
             await http_client.aclose()
             if parse_pool is not None:
                 parse_pool.shutdown(wait=False, cancel_futures=True)
@@ -195,6 +200,7 @@ def create_app(
     app.include_router(auth_router.router)
     app.include_router(configs_router.router)
     app.include_router(projects_router.router)
+    app.include_router(kb_router.router)
     app.include_router(sessions_router.router)
     # Offline eval API is disabled by default in user-facing deployments.
     if cfg.enable_eval_api:

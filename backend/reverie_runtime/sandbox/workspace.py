@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import stat
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import Lock, RLock
+from typing import BinaryIO
 from weakref import WeakValueDictionary
 
 from ..protocols import DEFAULT_MAX_WORKSPACE_BYTES
@@ -166,6 +168,15 @@ class WorkspaceQuotaManager:
                     del _observed_writes[self.root]
 
     def write_bytes(self, rel_path: str, data: bytes, *, create_only: bool = False) -> None:
+        self._write(rel_path, len(data), data, create_only=create_only)
+
+    def write_stream(self, rel_path: str, size: int, stream: BinaryIO) -> None:
+        """Publish a previously measured binary stream from its current position."""
+        self._write(rel_path, size, stream)
+
+    def _write(
+        self, rel_path: str, size: int, data: bytes | BinaryIO, *, create_only: bool = False
+    ) -> None:
         with self.transaction():
             target = self.resolve(rel_path)
             if target == self.root or target.is_dir():
@@ -180,12 +191,17 @@ class WorkspaceQuotaManager:
                 raise FileExistsError(rel_path)
             if info is not None and not stat.S_ISREG(info.st_mode):
                 raise ValueError("Path must be a regular file")
-            self.check_quota(len(data) - (info.st_size if info is not None else 0))
+            self.check_quota(size - (info.st_size if info is not None else 0))
             target.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
                 temp_path = Path(temp.name)
                 try:
-                    temp.write(data)
+                    if isinstance(data, bytes):
+                        temp.write(data)
+                    else:
+                        shutil.copyfileobj(data, temp, length=64 * 1024)
+                        if temp.tell() != size:
+                            raise ValueError("Staged stream size changed")
                     temp.close()
                     if info is not None:
                         temp_path.chmod(stat.S_IMODE(info.st_mode))

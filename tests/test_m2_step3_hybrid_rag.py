@@ -13,7 +13,7 @@ from backend.core.database import DatabaseManager
 from backend.core.redis import InMemoryCoordinator
 from backend.core.security import hash_invite_code
 from backend.main import create_app
-from backend.models import Base, InviteCode
+from backend.models import Base, InviteCode, Project, User
 from backend.reverie_runtime.protocols import ToolContext
 from backend.reverie_runtime.tools import build_runtime_registry
 from backend.services.rag_service import chunk_parsed_markdown
@@ -90,32 +90,38 @@ async def test_hybrid_rag_index_search_citations_and_kb_tool(tmp_path: Path) -> 
             assert r_reg.status_code == 201
             headers = {"X-CSRF-Token": r_reg.json()["csrf_token"]}
             project_id = (await client.get("/api/projects")).json()[0]["id"]
-            user_id = r_reg.json()["user"]["id"]
+            async with db.session_factory() as session:
+                outsider = User(username="outsider", email="outsider@reverie.dev", password_hash="unused")
+                session.add(outsider)
+                await session.flush()
+                foreign_project = Project(owner_id=outsider.id, name="Private")
+                session.add(foreign_project)
+                await session.commit()
+                foreign_kb = f"/api/projects/{foreign_project.id}/kb"
 
-            # 0. Verify RAG debug HTTP endpoints are no longer exposed to frontend.
-            assert (await client.post(f"/api/projects/{project_id}/kb/index", headers=headers)).status_code == 404
-            assert (
-                await client.post(
-                    f"/api/projects/{project_id}/kb/search",
-                    headers=headers,
-                    json={"query": "prefix cache", "top_k": 3},
-                )
-            ).status_code == 404
+            assert (await client.get(foreign_kb)).status_code == 404
+            assert (await client.post(f"{foreign_kb}/index", headers=headers)).status_code == 404
+            assert (await client.post(f"{foreign_kb}/search", headers=headers, json={"query": "prefix cache"})).status_code == 404
+            assert (await client.delete(foreign_kb, headers=headers)).status_code == 404
 
-            # 1. Silently index the pre-seeded workspace via backend RAGService infrastructure.
-            import uuid
-
-            async with db.session_factory() as db_sess:
-                docs_indexed, chunks_indexed, rag_enabled = await app.state.rag_service.index_project(
-                    db_sess, uuid.UUID(user_id), uuid.UUID(project_id)
-                )
-            assert docs_indexed >= 1
-            assert chunks_indexed >= 1
-            assert rag_enabled is True
+            kb = f"/api/projects/{project_id}/kb"
+            initial = (await client.get(kb)).json()
+            assert initial == {"enabled": False, "active_generation": 1, "docs_count": 0, "chunks_count": 0}
+            response = await client.post(f"{kb}/index", headers=headers, json={"mode": "rebuild"})
+            assert response.status_code == 200, response.text
+            assert response.json()["docs_indexed"] >= 1
+            assert response.json()["chunks_indexed"] >= 1
+            assert response.json()["rag_enabled"] is True
+            active = (await client.get(kb)).json()
+            assert active["active_generation"] == initial["active_generation"] + 1
+            assert active["chunks_count"] == response.json()["chunks_indexed"]
 
             # 2. Query backend RAGService and verify full 11-field citation contract.
-            chunks = await app.state.rag_service.search(project_id, "prefix cache hit rate 94.2%", 3)
-            citations = [c.to_citation_dict() for c in chunks]
+            response = await client.post(f"{kb}/search", headers=headers, json={
+                "query": "prefix cache hit rate 94.2%", "top_k": 3,
+            })
+            assert response.status_code == 200, response.text
+            citations = response.json()["citations"]
             assert len(citations) >= 1
             top = citations[0]
             assert _REQUIRED_CITATION_KEYS <= set(top.keys())
@@ -151,5 +157,15 @@ async def test_hybrid_rag_index_search_citations_and_kb_tool(tmp_path: Path) -> 
             assert not out.is_error
             assert f"[ref:{out.citations[0]['chunk_id']}" in out.content
             assert _REQUIRED_CITATION_KEYS <= set(out.citations[0].keys())
+
+            response = await client.post(f"{kb}/index", headers=headers, json={"mode": "incremental"})
+            assert response.json()["chunks_indexed"] == 0
+            assert (await client.get(kb)).json() == active
+            assert (await client.delete(kb, headers=headers)).status_code == 204
+            cleared = (await client.get(kb)).json()
+            assert cleared == {
+                "enabled": False, "active_generation": active["active_generation"] + 1,
+                "docs_count": 0, "chunks_count": 0,
+            }
 
     await db.dispose()

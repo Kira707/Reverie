@@ -60,6 +60,9 @@ class CoordinationBackend(Protocol):
         self, sha256_key: str, vector: list[float], ttl_s: int = 3600
     ) -> None: ...
     async def close(self) -> None: ...
+    async def publish_project_files_changed(
+        self, owner_id: uuid.UUID, project_id: uuid.UUID, revision: int,
+    ) -> None: ...
 
 
 class RedisCoordinator:
@@ -157,6 +160,17 @@ class RedisCoordinator:
     async def close(self) -> None:
         await self._client.aclose()
 
+    async def publish_project_files_changed(
+        self, owner_id: uuid.UUID, project_id: uuid.UUID, revision: int,
+    ) -> None:
+        await self._client.publish(
+            f"user:events:{owner_id}",
+            json.dumps({
+                "type": "project.files_changed", "project_id": str(project_id),
+                "files_revision": revision,
+            }),
+        )
+
 
 class InMemoryCoordinator:
     """In-process async coordinator strictly for unit/integration tests without Redis."""
@@ -242,4 +256,10 @@ class InMemoryCoordinator:
             self._emb_cache[sha256_key] = (list(vector), time.monotonic() + ttl_s)
 
     async def close(self) -> None:
+        return None
+
+    async def publish_project_files_changed(
+        self, owner_id: uuid.UUID, project_id: uuid.UUID, revision: int,
+    ) -> None:
+        # The in-memory coordinator has no notification subscribers.
         return None

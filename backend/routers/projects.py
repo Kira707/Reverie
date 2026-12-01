@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
+from email.utils import formatdate
+from typing import BinaryIO
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.types import Receive, Scope, Send
 
 from backend.models import User
 from backend.routers.deps import (
@@ -21,6 +26,8 @@ from backend.schemas.projects import (
     FilePreviewResponse,
     FileRenameRequest,
     FileTreeResponse,
+    FileUpdateRequest,
+    FileUpdateResponse,
     ProjectCreate,
     ProjectOut,
     ProjectUpdate,
@@ -29,8 +36,49 @@ from backend.schemas.projects import (
 from backend.schemas.sessions import ProjectTreeResponse
 from backend.services.project_service import ProjectService
 from backend.services.session_service import SessionService
+from backend.services.workspace_files import FILE_BLOCK_BYTES
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+
+class InlineFileResponse(StreamingResponse):
+    """Stream an already validated and open file, including a single byte range."""
+
+    def __init__(
+        self, stream: BinaryIO, *, media_type: str, headers: dict[str, str],
+        start: int, length: int, status_code: int,
+    ) -> None:
+        self._stream = stream
+
+        def blocks() -> Iterator[bytes]:
+            stream.seek(start)
+            remaining = length
+            while remaining and (block := stream.read(min(remaining, FILE_BLOCK_BYTES))):
+                remaining -= len(block)
+                yield block
+
+        super().__init__(blocks(), media_type=media_type, headers=headers, status_code=status_code)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._stream.close()
+
+
+def _byte_range(value: str, size: int) -> tuple[int, int] | None:
+    unit, _, spec = value.partition("=")
+    start, sep, end = spec.strip().partition("-")
+    if unit.lower() != "bytes" or not sep or "," in spec:
+        return None
+    if not (start or end) or any(part and not (part.isascii() and part.isdecimal()) for part in (start, end)):
+        return None
+    try:
+        first = int(start) if start else max(0, size - int(end))
+        last = min(int(end), size - 1) if start and end else size - 1
+    except ValueError:
+        return None
+    return first, last
 
 
 @router.get("", response_model=list[ProjectOut])
@@ -122,12 +170,32 @@ async def upload_file(
     db: AsyncSession = Depends(get_db),
     project_service: ProjectService = Depends(get_project_service),
 ) -> UploadResponse:
+    try:
+        await project_service.get_owned_project(db, user.id, project_id)
+        rel_path = (path or file.filename or "uploaded_file").strip()
+        project_service.validate_upload_path(project_id, rel_path)
+        size = 0
+        while chunk := await file.read(FILE_BLOCK_BYTES):
+            size += len(chunk)
+            project_service.check_upload_size(size)
+        await file.seek(0)
+        return await project_service.upload_stream(
+            project_id, rel_path=rel_path, stream=file.file, size=size, await_parse=await_parse
+        )
+    finally:
+        await file.close()
+
+
+@router.put("/{project_id}/files", response_model=FileUpdateResponse)
+async def update_file(
+    project_id: uuid.UUID,
+    payload: FileUpdateRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    project_service: ProjectService = Depends(get_project_service),
+) -> FileUpdateResponse:
     await project_service.get_owned_project(db, user.id, project_id)
-    rel_path = (path or file.filename or "uploaded_file").strip()
-    data = await file.read()
-    return await project_service.upload_file(
-        project_id, rel_path=rel_path, data=data, await_parse=await_parse
-    )
+    return await project_service.update_file(project_id, payload)
 
 
 @router.post("/{project_id}/files/create", response_model=FileEntry, status_code=201)
@@ -162,12 +230,55 @@ async def rename_file_or_dir(
 async def preview_file(
     project_id: uuid.UUID,
     path: str = Query(..., min_length=1),
+    full: bool = Query(default=False),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     project_service: ProjectService = Depends(get_project_service),
 ) -> FilePreviewResponse:
     await project_service.get_owned_project(db, user.id, project_id)
-    return await project_service.preview_file(project_id, path)
+    return await project_service.preview_file(project_id, path, full=full)
+
+
+@router.get("/{project_id}/files/raw")
+async def raw_file(
+    project_id: uuid.UUID,
+    request: Request,
+    path: str = Query(..., min_length=1),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    project_service: ProjectService = Depends(get_project_service),
+) -> Response:
+    await project_service.get_owned_project(db, user.id, project_id)
+    stream, name, version = await project_service.raw_file(project_id, path)
+    etag = version.etag
+    modified = formatdate(version.stat.st_mtime, usegmt=True)
+    size = version.stat.st_size
+    headers = {
+        "ETag": etag, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-cache",
+        "Accept-Ranges": "bytes", "Last-Modified": modified,
+        "Content-Disposition": f"inline; filename*=UTF-8''{quote(name, safe='')}",
+    }
+    if any(
+        token.strip().removeprefix("W/") in ("*", etag)
+        for token in request.headers.get("if-none-match", "").split(",")
+    ):
+        stream.close()
+        return Response(status_code=304, headers=headers)
+    status, start, length = 200, 0, size
+    if request.headers.get("if-range") in (None, etag, modified):
+        selected = _byte_range(request.headers.get("range", ""), size)
+        if selected is not None:
+            start, end = selected
+            if start > end:
+                stream.close()
+                return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
+            status, length = 206, end - start + 1
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    headers["Content-Length"] = str(length)
+    return InlineFileResponse(
+        stream, media_type=version.inline_type, headers=headers,
+        start=start, length=length, status_code=status,
+    )
 
 
 @router.get("/{project_id}/files/download")
