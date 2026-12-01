@@ -5,7 +5,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MPLBACKEND=Agg
 
 # Scientific computing essentials for offline charting/data analysis inside network_mode: none container.
-RUN pip install --no-cache-dir numpy matplotlib pandas
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bubblewrap \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir numpy matplotlib pandas
 
 RUN groupadd --gid 10001 sandbox \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin sandbox \
@@ -13,7 +16,8 @@ RUN groupadd --gid 10001 sandbox \
     && chown -R sandbox:sandbox /app /run/reverie-sandbox
 
 WORKDIR /app
-COPY daemon.py /app/daemon.py
+COPY backend/reverie_runtime /app/backend/reverie_runtime
+COPY sandbox_worker/daemon.py /app/daemon.py
 
 USER sandbox
 

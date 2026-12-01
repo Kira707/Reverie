@@ -73,8 +73,8 @@ services:
 
   sandbox-worker:
     build:
-      context: ../sandbox_worker
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: sandbox_worker/Dockerfile
     restart: unless-stopped
     network_mode: none
     read_only: true
@@ -82,6 +82,9 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+      # Bubblewrap needs namespace creation and mounts inside its unprivileged user namespace.
+      - seccomp:unconfined
+      - apparmor:unconfined
     pids_limit: 64
     mem_limit: 512m
     cpus: 0.5
@@ -91,6 +94,8 @@ services:
       SANDBOX_SOCKET_PATH: /run/reverie-sandbox/worker.sock
       SANDBOX_WORKSPACE_BASE: /workspace
       SANDBOX_MAX_CONCURRENCY: "2"
+      SANDBOX_USE_BWRAP: "1"
+      SANDBOX_CHECK_ISOLATION: "1"
     volumes:
       - ../var/workspaces:/workspace
       - sandbox-sock:/run/reverie-sandbox

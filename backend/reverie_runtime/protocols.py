@@ -5,10 +5,16 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from .events import SessionEvent
 from .llm.types import LLMDelta, LLMResult
+
+if TYPE_CHECKING:
+    from .loop.interrupt import InterruptController
+    from .sandbox.process import CancelSignal
+
+DEFAULT_MAX_WORKSPACE_BYTES = 512 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +25,7 @@ class ExecResult:
     timed_out: bool = False
     duration_ms: int = 0
     error_kind: str | None = None
+    cancelled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +84,8 @@ class ToolContext:
     sandbox: Sandbox | None = None
     retriever: KnowledgeRetriever | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    interrupt: InterruptController | None = None
+    max_workspace_bytes: int = DEFAULT_MAX_WORKSPACE_BYTES
 
 
 @runtime_checkable
@@ -117,7 +126,9 @@ class Sandbox(Protocol):
 
     async def exec(self, argv: list[str], cwd: str, timeout_s: int) -> ExecResult: ...
 
-    async def exec_command(self, command: str, cwd: str, timeout_s: int) -> ExecResult: ...
+    async def exec_command(
+        self, command: str, cwd: str, timeout_s: int, *, cancel_event: CancelSignal | None = None
+    ) -> ExecResult: ...
 
     async def exec_python(self, script: str, cwd: str, timeout_s: int) -> ExecResult: ...
 

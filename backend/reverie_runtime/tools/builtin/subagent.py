@@ -143,6 +143,9 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         sandbox=parent_rt.sandbox,
         retriever=parent_rt.retriever,
         interrupt=child_interrupt,
+        max_workspace_bytes=parent_rt.max_workspace_bytes,
+        step_timeout_s=parent_rt.step_timeout_s,
+        turn_timeout_s=parent_rt.turn_timeout_s,
         hooks=child_hooks,
         metadata={
             "subagent_depth": current_depth + 1,

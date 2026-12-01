@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import codecs
-import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -15,12 +12,14 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path, PureWindowsPath
 from typing import Any
+from uuid import uuid4
 
 from ..protocols import ExecResult
-from .workspace import contained_path
+from .ipc import FrameError, read_frame, write_frame
+from .process import CancelSignal, run_process, windows_system_directory
+from .workspace import contained_path, execution_directory
 
 MAX_SANDBOX_TIMEOUT_S = 30
-MAX_OUTPUT_BYTES = 256 * 1024
 
 _FORBIDDEN_SHELLS = frozenset(
     {"sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "cmd", "powershell", "pwsh"}
@@ -28,6 +27,28 @@ _FORBIDDEN_SHELLS = frozenset(
 _SHELL_METACHARS = frozenset({"|", "||", "&&", ";", ">", ">>", "<", "<<", "`"})
 
 StreamOpener = Callable[[], Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]]]
+
+
+async def _cancelable_execution(
+    execute: Callable[[], Awaitable[ExecResult]], cancel_event: CancelSignal | None,
+) -> ExecResult:
+    if cancel_event is None:
+        return await execute()
+    if cancel_event.is_set():
+        return ExecResult(-9, "", "", cancelled=True)
+    operation = asyncio.ensure_future(execute())
+    cancel = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait((operation, cancel), return_when=asyncio.FIRST_COMPLETED)
+        if cancel in done:
+            cancel.result()
+            return ExecResult(-9, "", "", cancelled=True)
+        return operation.result()
+    finally:
+        for task in (operation, cancel):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(operation, cancel, return_exceptions=True)
 
 
 def validate_sandbox_argv(argv: list[str]) -> list[str]:
@@ -52,27 +73,6 @@ def validate_sandbox_command(command: str) -> str:
     return command
 
 
-def _truncate(raw: bytes) -> str:
-    kept = raw[:MAX_OUTPUT_BYTES]
-    clipped = len(raw) > len(kept)
-    encodings = ("utf-8", "cp936", "gb18030") if os.name == "nt" else ("utf-8",)
-    for encoding in encodings:
-        try:
-            decoded = codecs.getincrementaldecoder(encoding)().decode(kept, final=not clipped)
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        decoded = kept.decode("utf-8", errors="replace")
-    if clipped:
-        return f"{decoded}\n... [truncated {len(raw) - len(kept)} bytes]"
-    return decoded
-
-
-def _windows_system_directory() -> Path:
-    return Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-
-
 def _powershell_executable() -> Path:
     # Resolve from system installation locations. PATH and cwd can contain project files.
     program_files = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles")
@@ -80,7 +80,7 @@ def _powershell_executable() -> Path:
         pwsh = Path(program_files) / "PowerShell" / "7" / "pwsh.exe"
         if pwsh.is_absolute() and pwsh.is_file():
             return pwsh
-    powershell = _windows_system_directory() / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    powershell = windows_system_directory() / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     if not powershell.is_absolute() or not powershell.is_file():
         raise FileNotFoundError("PowerShell installation unavailable")
     return powershell
@@ -112,12 +112,12 @@ class SandboxWorkerClient:
         *,
         socket_path: str = "/run/reverie-sandbox/worker.sock",
         workspace_root: Path | str,
-        container_workspace_prefix: str = "",
+        project_id: str,
         stream_opener: StreamOpener | None = None,
     ) -> None:
         self._socket_path = socket_path
         self._workspace_root = Path(workspace_root).resolve()
-        self._container_prefix = container_workspace_prefix.rstrip("/")
+        self._project_id = project_id
         self._stream_opener = stream_opener
 
     async def _open_stream(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
@@ -129,57 +129,96 @@ class SandboxWorkerClient:
             )
         return await asyncio.open_unix_connection(self._socket_path)
 
-    async def exec(self, argv: list[str], cwd: str, timeout_s: int) -> ExecResult:
-        return await self._request({"argv": validate_sandbox_argv(argv)}, cwd, timeout_s)
+    supports_execution_options = True
+    isolates_artifacts = True
 
-    async def exec_command(self, command: str, cwd: str, timeout_s: int) -> ExecResult:
-        return await self._request({"command": validate_sandbox_command(command)}, cwd, timeout_s)
+    async def exec(
+        self, argv: list[str], cwd: str, timeout_s: int, *,
+        cancel_event: CancelSignal | None = None, execution_id: str | None = None,
+    ) -> ExecResult:
+        return await self._request(
+            {"argv": validate_sandbox_argv(argv)}, cwd, timeout_s, cancel_event, execution_id
+        )
 
-    async def exec_python(self, script: str, cwd: str, timeout_s: int) -> ExecResult:
+    async def exec_command(
+        self, command: str, cwd: str, timeout_s: int, *,
+        cancel_event: CancelSignal | None = None, execution_id: str | None = None,
+    ) -> ExecResult:
+        return await self._request(
+            {"command": validate_sandbox_command(command)}, cwd, timeout_s, cancel_event, execution_id
+        )
+
+    async def exec_python(
+        self, script: str, cwd: str, timeout_s: int, *,
+        cancel_event: CancelSignal | None = None, execution_id: str | None = None,
+    ) -> ExecResult:
         target_cwd = contained_path(self._workspace_root, cwd or ".")
         script_path = contained_path(target_cwd, script)
         script_rel = script_path.relative_to(target_cwd).as_posix()
-        return await self._request({"python_script": script_rel}, cwd, timeout_s)
-
-    async def _request(self, invocation: dict[str, Any], cwd: str, timeout_s: int) -> ExecResult:
-        clamped_timeout = max(1, min(MAX_SANDBOX_TIMEOUT_S, int(timeout_s)))
-
-        target_cwd = contained_path(self._workspace_root, cwd or ".")
-        rel_cwd = target_cwd.relative_to(self._workspace_root).as_posix()
-        worker_cwd = (
-            f"{self._container_prefix}/{rel_cwd}".rstrip("/")
-            if self._container_prefix
-            else (rel_cwd if rel_cwd != "." else ".")
+        return await self._request(
+            {"python_script": script_rel}, cwd, timeout_s, cancel_event, execution_id
         )
 
-        reader, writer = await self._open_stream()
-        try:
-            req = {
-                **invocation,
-                "cwd": worker_cwd,
-                "timeout_s": clamped_timeout,
-            }
-            writer.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-            await writer.drain()
+    async def _request(
+        self, invocation: dict[str, Any], cwd: str, timeout_s: int,
+        cancel_event: CancelSignal | None, execution_id: str | None,
+    ) -> ExecResult:
+        clamped_timeout = max(1, min(MAX_SANDBOX_TIMEOUT_S, int(timeout_s)))
+        target_cwd = contained_path(self._workspace_root, cwd or ".")
+        request_id = execution_id or uuid4().hex
+        request = {
+            **invocation,
+            "project_id": self._project_id,
+            "execution_id": request_id,
+            "stage_artifacts": execution_id is not None,
+            "cwd": target_cwd.relative_to(self._workspace_root).as_posix(),
+            "timeout_s": clamped_timeout,
+        }
 
-            raw_resp = await asyncio.wait_for(reader.readline(), timeout=clamped_timeout + 5.0)
-            if not raw_resp:
-                raise RuntimeError("Sandbox worker closed connection without response")
-            data: dict[str, Any] = json.loads(raw_resp.decode("utf-8"))
-            return ExecResult(
-                exit_code=int(data.get("exit_code", -1)),
-                stdout=str(data.get("stdout", "")),
-                stderr=str(data.get("stderr", "")),
-                timed_out=bool(data.get("timed_out", False)),
-                duration_ms=int(data.get("duration_ms", 0)),
-                error_kind=data.get("error_kind"),
-            )
-        finally:
-            writer.close()
+        async def exchange() -> ExecResult:
+            reader, writer = await self._open_stream()
+            response = None
+
+            async def cancel_remote() -> None:
+                if response is None or response.done():
+                    return
+                try:
+                    async with asyncio.timeout(0.75):
+                        await write_frame(writer, {"cancel": request_id})
+                        await asyncio.shield(response)
+                except (TimeoutError, OSError, FrameError):
+                    pass
+
             try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+                async with asyncio.timeout(clamped_timeout + 5.0):
+                    response = asyncio.create_task(read_frame(reader))
+                    await write_frame(writer, request)
+                    data = await asyncio.shield(response)
+                    if data.get("execution_id") != request_id and data.get("error_kind") != "protocol_error":
+                        raise FrameError("Sandbox response execution_id mismatch")
+                    return ExecResult(
+                        exit_code=int(data["exit_code"]),
+                        stdout=str(data["stdout"]),
+                        stderr=str(data["stderr"]),
+                        timed_out=bool(data.get("timed_out", False)),
+                        duration_ms=int(data.get("duration_ms", 0)),
+                        error_kind=data.get("error_kind"),
+                        cancelled=bool(data.get("cancelled", False)),
+                    )
+            except (asyncio.CancelledError, TimeoutError):
+                await cancel_remote()
+                raise
+            finally:
+                writer.close()
+                if response is not None:
+                    response.cancel()
+                    await asyncio.gather(response, return_exceptions=True)
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
+        return await _cancelable_execution(exchange, cancel_event)
 
 
 class LocalRestrictedSandbox:
@@ -223,34 +262,20 @@ class LocalRestrictedSandbox:
                     env[win_key] = os.environ[win_key]
         return env
 
-    @staticmethod
-    async def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
-        if os.name == "posix":
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        else:
-            # Windows: kill entire process tree via taskkill /T /F.
-            killer = await asyncio.create_subprocess_exec(
-                str(_windows_system_directory() / "taskkill.exe"),
-                "/T",
-                "/F",
-                "/PID",
-                str(proc.pid),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            if await killer.wait() != 0 and proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
+    supports_execution_options = True
 
-    async def exec(self, argv: list[str], cwd: str, timeout_s: int) -> ExecResult:
-        return await self._execute(validate_sandbox_argv(argv), cwd, timeout_s)
+    async def exec(
+        self, argv: list[str], cwd: str, timeout_s: int, *,
+        cancel_event: CancelSignal | None = None, execution_id: str | None = None,
+    ) -> ExecResult:
+        return await self._execute(
+            validate_sandbox_argv(argv), cwd, timeout_s, cancel_event, execution_id
+        )
 
-    async def exec_command(self, command: str, cwd: str, timeout_s: int) -> ExecResult:
+    async def exec_command(
+        self, command: str, cwd: str, timeout_s: int, *,
+        cancel_event: CancelSignal | None = None, execution_id: str | None = None,
+    ) -> ExecResult:
         command = validate_sandbox_command(command)
         if os.name == "nt":
             argv = [
@@ -259,59 +284,48 @@ class LocalRestrictedSandbox:
             ]
         else:
             argv = ["/bin/sh", "-c", command]
-        return await self._execute(argv, cwd, timeout_s, shell=True)
+        return await self._execute(argv, cwd, timeout_s, cancel_event, execution_id, shell=True)
 
-    async def exec_python(self, script: str, cwd: str, timeout_s: int) -> ExecResult:
+    async def exec_python(
+        self, script: str, cwd: str, timeout_s: int, *,
+        cancel_event: CancelSignal | None = None, execution_id: str | None = None,
+    ) -> ExecResult:
         target_cwd = contained_path(self._workspace_root, cwd or ".")
         return await self._execute(
-            [sys.executable, str(contained_path(target_cwd, script))], cwd, timeout_s
+            [sys.executable, str(contained_path(target_cwd, script))],
+            cwd, timeout_s, cancel_event, execution_id,
         )
 
     async def _execute(
-        self, argv: list[str], cwd: str, timeout_s: int, *, shell: bool = False
+        self, argv: list[str], cwd: str, timeout_s: int, cancel_event: CancelSignal | None,
+        execution_id: str | None, *, shell: bool = False,
     ) -> ExecResult:
         clamped_timeout = max(1, min(MAX_SANDBOX_TIMEOUT_S, int(timeout_s)))
         target_cwd = contained_path(self._workspace_root, cwd or ".")
-        if not target_cwd.exists() or not target_cwd.is_dir():
+        if not target_cwd.is_dir():
             raise ValueError(f"Working directory does not exist: {cwd!r}")
 
-        async with self._semaphore:
-            tmp_dir = tempfile.mkdtemp(prefix="rev_local_sbx_")
-            start = time.monotonic()
-            timed_out = False
-            try:
-                kwargs: dict[str, Any] = {
-                    "cwd": str(target_cwd),
-                    "env": self._build_sanitized_env(tmp_dir),
-                    "stdin": asyncio.subprocess.DEVNULL,
-                    "stdout": asyncio.subprocess.PIPE,
-                    "stderr": asyncio.subprocess.PIPE,
-                }
-                if os.name == "posix":
-                    kwargs["start_new_session"] = True
-                else:
-                    kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-
-                proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
-                output = asyncio.create_task(proc.communicate())
-                try:
-                    stdout_b, stderr_b = await asyncio.wait_for(
-                        asyncio.shield(output), timeout=clamped_timeout
+        async def execute() -> ExecResult:
+            async with self._semaphore:
+                start = time.monotonic()
+                with tempfile.TemporaryDirectory(prefix="rev_local_sbx_") as tmp_dir:
+                    env = self._build_sanitized_env(tmp_dir)
+                    if execution_id is not None:
+                        env["REVERIE_ARTIFACTS_DIR"] = str(
+                            execution_directory(self._workspace_root, execution_id)
+                        )
+                    kwargs = (
+                        {"start_new_session": True} if os.name == "posix"
+                        else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
                     )
-                except asyncio.TimeoutError:
-                    timed_out = True
-                    await self._kill_process_tree(proc)
-                    stdout_b, stderr_b = await output
-
-                duration_ms = int((time.monotonic() - start) * 1000)
-                exit_code = -9 if timed_out else int(proc.returncode if proc.returncode is not None else -1)
+                    exit_code, stdout, stderr, timed_out = await run_process(
+                        argv, cwd=target_cwd, env=env, stdin=asyncio.subprocess.DEVNULL,
+                        timeout_s=clamped_timeout, process_group=True, **kwargs,
+                    )
                 return ExecResult(
-                    exit_code=exit_code,
-                    stdout=_truncate(stdout_b),
-                    stderr=_truncate(stderr_b),
-                    timed_out=timed_out,
-                    duration_ms=duration_ms,
+                    exit_code, stdout.text(windows=os.name == "nt"), stderr.text(windows=os.name == "nt"),
+                    timed_out=timed_out, duration_ms=int((time.monotonic() - start) * 1000),
                     error_kind="executable_not_found" if shell and exit_code == 127 else None,
                 )
-            finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        return await _cancelable_execution(execute, cancel_event)

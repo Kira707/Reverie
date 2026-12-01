@@ -102,8 +102,9 @@ def test_sandbox_argv_rejects_shells_and_pipes() -> None:
 async def test_worker_daemon_and_client_ipc_protocol(tmp_path: Path) -> None:
     sem = asyncio.Semaphore(2)
     resp = await worker_daemon.execute_request(
-        {"argv": [sys.executable, "-c", "print('daemon-ok')"], "cwd": ".", "timeout_s": 10},
-        workspace_base=tmp_path,
+        {"argv": [sys.executable, "-c", "print('daemon-ok')"], "cwd": ".", "timeout_s": 10,
+         "project_id": tmp_path.name, "execution_id": "a" * 32},
+        workspace_base=tmp_path.parent,
         semaphore=sem,
     )
     assert resp["exit_code"] == 0
@@ -112,7 +113,7 @@ async def test_worker_daemon_and_client_ipc_protocol(tmp_path: Path) -> None:
 
     # Exercise SandboxWorkerClient <-> daemon.handle_client wire framing via in-memory TCP loopback.
     server = await asyncio.start_server(
-        lambda r, w: worker_daemon.handle_client(r, w, workspace_base=tmp_path, semaphore=sem),
+        lambda r, w: worker_daemon.handle_client(r, w, workspace_base=tmp_path.parent, semaphore=sem),
         "127.0.0.1",
         0,
     )
@@ -120,6 +121,7 @@ async def test_worker_daemon_and_client_ipc_protocol(tmp_path: Path) -> None:
     async with server:
         client = SandboxWorkerClient(
             workspace_root=tmp_path,
+            project_id=tmp_path.name,
             stream_opener=lambda: asyncio.open_connection("127.0.0.1", port),
         )
         res = await client.exec([sys.executable, "-c", "print(21 * 2)"], ".", 10)
@@ -399,13 +401,14 @@ async def test_worker_python_selects_its_interpreter(tmp_path: Path) -> None:
     )
     sem = asyncio.Semaphore(2)
     server = await asyncio.start_server(
-        lambda r, w: worker_daemon.handle_client(r, w, workspace_base=tmp_path, semaphore=sem),
+        lambda r, w: worker_daemon.handle_client(r, w, workspace_base=tmp_path.parent, semaphore=sem),
         "127.0.0.1", 0,
     )
     port = server.sockets[0].getsockname()[1]
     async with server:
         client = SandboxWorkerClient(
             workspace_root=tmp_path,
+            project_id=tmp_path.name,
             stream_opener=lambda: asyncio.open_connection("127.0.0.1", port),
         )
         output = await client.exec_python("probe.py", "nested", 10)
@@ -419,13 +422,14 @@ async def test_worker_exec_command(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("ARK_API_KEY_1", "blocked")
     sem = asyncio.Semaphore(2)
     server = await asyncio.start_server(
-        lambda r, w: worker_daemon.handle_client(r, w, workspace_base=tmp_path, semaphore=sem),
+        lambda r, w: worker_daemon.handle_client(r, w, workspace_base=tmp_path.parent, semaphore=sem),
         "127.0.0.1", 0,
     )
     port = server.sockets[0].getsockname()[1]
     async with server:
         client = SandboxWorkerClient(
             workspace_root=tmp_path,
+            project_id=tmp_path.name,
             stream_opener=lambda: asyncio.open_connection("127.0.0.1", port),
         )
         command = "test -z \"${ENV}${BASH_ENV}${ARK_API_KEY_1}\" && printf 'worker' | cat"

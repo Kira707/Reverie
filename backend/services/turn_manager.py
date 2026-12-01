@@ -205,11 +205,10 @@ class TurnManager:
     def _build_sandbox(self, project_id: uuid.UUID) -> Sandbox:
         ws = self._projects.workspace_dir(project_id)
         if self._settings.effective_sandbox_mode == "worker":
-            prefix = f"{self._settings.sandbox_container_workspace_base.rstrip('/')}/{project_id}"
             return SandboxWorkerClient(
                 socket_path=self._settings.sandbox_socket_path,
                 workspace_root=ws,
-                container_workspace_prefix=prefix,
+                project_id=str(project_id),
             )
         return LocalRestrictedSandbox(ws)
 
@@ -499,6 +498,9 @@ class TurnManager:
             sandbox=self._build_sandbox(project_id),
             retriever=self._rag if include_rag else None,
             interrupt=interrupt_ctrl,
+            max_workspace_bytes=self._settings.max_workspace_bytes,
+            step_timeout_s=self._settings.step_timeout_s,
+            turn_timeout_s=self._settings.turn_timeout_s,
             hooks=hooks,
             metadata=metadata,
         )

@@ -9,6 +9,8 @@ from typing import Literal
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from backend.reverie_runtime.protocols import DEFAULT_MAX_WORKSPACE_BYTES
+
 _DEV_JWT_PLACEHOLDER = "dev-insecure-jwt-secret-change-in-production-32bytes"
 _DEV_BYOK_PLACEHOLDER = "0" * 64  # 32-byte hex dev key
 
@@ -42,11 +44,13 @@ class Settings(BaseSettings):
     byok_master_key: str = _DEV_BYOK_PLACEHOLDER
 
     data_dir: Path = Field(default_factory=lambda: Path("var/workspaces"))
-    max_workspace_bytes: int = 512 * 1024 * 1024  # 512 MiB per project
+    max_workspace_bytes: int = Field(default=DEFAULT_MAX_WORKSPACE_BYTES, gt=0)
     max_upload_bytes: int = 50 * 1024 * 1024  # 50 MiB per file
 
     rate_limit_per_min: int = 20
     turn_lock_ttl_seconds: int = 360
+    step_timeout_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    turn_timeout_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
     default_llm_protocol: Literal["openai", "anthropic"] = "openai"
     default_llm_base_url: str = ""

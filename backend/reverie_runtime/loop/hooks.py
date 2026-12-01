@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..context_engine.injector import ContextInjectionEngine
 from ..llm.types import LLMResult, LLMToolCall
 from ..protocols import ToolOutput
-from ..sandbox.workspace import contained_path
+from ..sandbox.workspace import WorkspaceQuotaError, WorkspaceQuotaManager
 
 if TYPE_CHECKING:
     from ..context import RuntimeContext
@@ -131,13 +131,21 @@ def make_l3_artifact_offload_hook(
 
         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", call.id)[:64] or "call"
         rel_path = f".artifacts/tool_{safe_id}.txt"
-        target = contained_path(ctx.workspace_root, rel_path)
-
-        def _write() -> None:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(encoded)
-
-        await asyncio.to_thread(_write)
+        quota = WorkspaceQuotaManager(ctx.workspace_root, ctx.max_workspace_bytes)
+        try:
+            await asyncio.to_thread(quota.write_bytes, rel_path, encoded)
+        except WorkspaceQuotaError:
+            return ToolOutput(
+                content=(
+                    f"{encoded[:preview_bytes].decode('utf-8', errors='ignore')}\n\n"
+                    f"[Output truncated: project disk quota prevented saving {len(encoded)} bytes.]"
+                ),
+                is_error=output.is_error,
+                artifacts=output.artifacts,
+                stops_turn=output.stops_turn,
+                ui_diff=output.ui_diff,
+                citations=output.citations,
+            )
         preview = encoded[:preview_bytes].decode("utf-8", errors="ignore")
         new_content = (
             f"{preview}\n\n"

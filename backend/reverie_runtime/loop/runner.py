@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -105,6 +106,27 @@ async def _emit_interrupted(
     yield ev_end
 
 
+async def _invoke_tool(ctx: RuntimeContext, call: LLMToolCall, tool_ctx: ToolContext) -> ToolOutput | None:
+    interrupt = ctx.interrupt
+    if interrupt is None:
+        return await ctx.tools.execute(call.name, call.arguments, tool_ctx)
+    if interrupt.is_set():
+        return None
+    execution = asyncio.create_task(ctx.tools.execute(call.name, call.arguments, tool_ctx))
+    stop = asyncio.create_task(interrupt.wait())
+    try:
+        done, _ = await asyncio.wait((execution, stop), return_when=asyncio.FIRST_COMPLETED)
+        if stop in done:
+            stop.result()
+            return None
+        return execution.result()
+    finally:
+        for task in (execution, stop):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(execution, stop, return_exceptions=True)
+
+
 async def _execute_tool_calls(
     ctx: RuntimeContext,
     hooks: HookBus,
@@ -177,9 +199,15 @@ async def _execute_tool_calls(
             sandbox=ctx.sandbox,
             retriever=ctx.retriever,
             metadata={**ctx.metadata, "runtime_context": ctx},
+            interrupt=ctx.interrupt,
+            max_workspace_bytes=ctx.max_workspace_bytes,
         )
-        raw_output = await ctx.tools.execute(call.name, call.arguments, tool_ctx)
-        output: ToolOutput = await hooks.emit_post_tool(ctx, call, raw_output)
+        raw_output = await _invoke_tool(ctx, call, tool_ctx)
+        interrupted = raw_output is None or (ctx.interrupt is not None and ctx.interrupt.is_set())
+        if interrupted:
+            output = ToolOutput(content="Tool execution interrupted.", is_error=True)
+        else:
+            output = await hooks.emit_post_tool(ctx, call, raw_output)
         ev_res = await _append_yield(
             ctx,
             TOOL_RESULT,
@@ -195,6 +223,11 @@ async def _execute_tool_calls(
             ),
         )
         yield ("event", ev_res)
+
+        if interrupted:
+            yield ("event", await _append_step_end(ctx, step, stopped=True))
+            yield ("status", "interrupted")
+            return
 
         pending_switch = ctx.metadata.pop("pending_mode_switch", None)
         if isinstance(pending_switch, dict):
@@ -642,6 +675,77 @@ async def _run_steps(
     yield ev_end
 
 
+@dataclass(slots=True)
+class _TurnDeadlines:
+    turn_id: str
+    turn: float | None
+    step: int | None = None
+    step_deadline: float | None = None
+    active_timer: asyncio.Timeout | None = None
+
+    def deadline(self) -> tuple[float | None, str]:
+        if self.step_deadline is not None and (self.turn is None or self.step_deadline < self.turn):
+            return self.step_deadline, "step_timeout"
+        return self.turn, "turn_timeout"
+
+    def begin_step(self, step: int, timeout: float | None) -> None:
+        self.step = step
+        if timeout is not None:
+            self.step_deadline = asyncio.get_running_loop().time() + timeout
+            self.reschedule()
+
+    def reschedule(self) -> None:
+        if self.active_timer is not None:
+            self.active_timer.reschedule(self.deadline()[0])
+
+
+async def _with_deadlines(
+    ctx: RuntimeContext, state: _TurnDeadlines, source: AsyncIterator[SessionEvent],
+) -> AsyncIterator[SessionEvent]:
+    loop = asyncio.get_running_loop()
+    async with aclosing(source):
+        while True:
+            deadline, _ = state.deadline()
+            timer = asyncio.timeout_at(deadline)
+            try:
+                if deadline is not None and deadline <= loop.time():
+                    break
+                async with timer:
+                    state.active_timer = timer
+                    event = await anext(source)
+            except StopAsyncIteration:
+                return
+            except TimeoutError:
+                if not timer.expired():
+                    raise
+                break
+            finally:
+                state.active_timer = None
+            if event.type == STEP_START:
+                state.begin_step(int(event.data["step"]), ctx.step_timeout_s)
+            elif event.type == STEP_END:
+                state.step = state.step_deadline = None
+            yield event
+            if event.type == TURN_END:
+                return
+
+    _, timeout_kind = state.deadline()
+    yield await _append_yield(
+        ctx, AGENT_ERROR,
+        {"stage": "loop", "kind": timeout_kind, "message": f"{timeout_kind.replace('_', ' ')} exceeded"},
+    )
+    if state.step is not None:
+        yield await _append_step_end(ctx, state.step, stopped=True)
+    yield await _append_turn_end(ctx, state.turn_id, stop_reason=timeout_kind)
+
+
+def _turn_deadlines(ctx: RuntimeContext) -> _TurnDeadlines:
+    timeout = ctx.turn_timeout_s
+    return _TurnDeadlines(
+        uuid.uuid4().hex[:12], asyncio.get_running_loop().time() + timeout if timeout is not None else None,
+    )
+
+
 async def run_turn(
     ctx: RuntimeContext,
     user_text: str,
@@ -650,8 +754,18 @@ async def run_turn(
     is_synthetic: bool = False,
 ) -> AsyncIterator[SessionEvent]:
     """Run a complete ReAct turn, persisting every event before yielding it."""
+    state = _turn_deadlines(ctx)
+    source = _run_turn(ctx, state.turn_id, user_text, attachments=attachments, is_synthetic=is_synthetic)
+    async with aclosing(_with_deadlines(ctx, state, source)) as events:
+        async for event in events:
+            yield event
+
+
+async def _run_turn(
+    ctx: RuntimeContext, turn_id: str, user_text: str, *,
+    attachments: list[dict[str, Any]] | None, is_synthetic: bool,
+) -> AsyncIterator[SessionEvent]:
     hooks = ctx.hooks or make_default_hook_bus()
-    turn_id = uuid.uuid4().hex[:12]
 
     ev_user = await _append_yield(
         ctx,
@@ -668,8 +782,9 @@ async def run_turn(
     for event in await _append_injections(ctx, await hooks.emit_pre_turn(ctx, user_text)):
         yield event
 
-    async for ev in _run_steps(ctx, hooks, turn_id, start_step=0):
-        yield ev
+    async with aclosing(_run_steps(ctx, hooks, turn_id, start_step=0)) as events:
+        async for ev in events:
+            yield ev
 
 
 async def resume_turn(
@@ -680,6 +795,16 @@ async def resume_turn(
     reason: str = "",
 ) -> AsyncIterator[SessionEvent]:
     """Resume a turn suspended on ``tool/approval`` and seamlessly continue the step loop."""
+    state = _turn_deadlines(ctx)
+    source = _resume_turn(ctx, state, call_id, approved, reason=reason)
+    async with aclosing(_with_deadlines(ctx, state, source)) as events:
+        async for event in events:
+            yield event
+
+
+async def _resume_turn(
+    ctx: RuntimeContext, state: _TurnDeadlines, call_id: str, approved: bool, *, reason: str,
+) -> AsyncIterator[SessionEvent]:
     hooks = ctx.hooks or make_default_hook_bus()
     log = await ctx.store.read(ctx.session_id)
     active = _filter_rolled_back(log)
@@ -702,7 +827,7 @@ async def resume_turn(
         raise ValueError(f"Tool call {call_id!r} has already been resolved")
 
     # Locate enclosing turn_id, step index, and assistant/message batch.
-    turn_id = uuid.uuid4().hex[:12]
+    turn_id = state.turn_id
     step = 0
     batch_calls: list[LLMToolCall] = []
     for ev in reversed(active):
@@ -722,7 +847,17 @@ async def resume_turn(
             step = int(ev.data.get("step") or 0)
         if ev.type == TURN_START:
             turn_id = str(ev.data.get("turn_id") or turn_id)
+            if ctx.turn_timeout_s is not None:
+                elapsed = max(0.0, time.time() - ev.time_ms / 1000)
+                remaining = ctx.turn_timeout_s - elapsed
+                state.turn = asyncio.get_running_loop().time() + remaining
+                state.reschedule()
+                if remaining <= 0:
+                    state.turn_id = turn_id
+                    await asyncio.sleep(0)  # Let the expired timer fire before running an approved tool.
             break
+    state.turn_id = turn_id
+    state.begin_step(step, ctx.step_timeout_s)
 
     already_done = {
         str(ev.data.get("tool_call_id"))
@@ -800,5 +935,6 @@ async def resume_turn(
     ev_step_end = await _append_yield(ctx, STEP_END, {"step": step, "stopped": False})
     yield ev_step_end
 
-    async for ev in _run_steps(ctx, hooks, turn_id, start_step=step + 1):
-        yield ev
+    async with aclosing(_run_steps(ctx, hooks, turn_id, start_step=step + 1)) as events:
+        async for ev in events:
+            yield ev

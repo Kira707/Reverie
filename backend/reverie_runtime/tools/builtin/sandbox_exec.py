@@ -1,78 +1,160 @@
-"""Sandboxed execution tools (run_python, run_command) with automatic .artifacts/ capture."""
+"""Sandbox execution and per-run artifact publication."""
 
 from __future__ import annotations
 
 import asyncio
 import mimetypes
-import re
+import os
+import shutil
+import stat
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+from weakref import WeakValueDictionary
 
-from ...protocols import ToolContext, ToolOutput
+from ...protocols import ExecResult, ToolContext, ToolOutput
 from ...sandbox.worker_client import validate_sandbox_argv, validate_sandbox_command
-from ...sandbox.workspace import contained_path
+from ...sandbox.workspace import (
+    WorkspaceQuotaError, WorkspaceQuotaManager, contained_path, execution_directory,
+)
 
 _ARTIFACT_EXTENSIONS = frozenset(
     {".png", ".svg", ".jpg", ".jpeg", ".webp", ".csv", ".tsv", ".json", ".html", ".pdf", ".txt"}
 )
+_SCRIPT_NAME = ".reverie-script.py"
+_legacy_locks: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, Path], asyncio.Lock] = (
+    WeakValueDictionary()
+)
 
 
-def _snapshot_artifacts(artifacts_dir: Path, workspace_root: Path) -> dict[str, tuple[int, int]]:
-    snap: dict[str, tuple[int, int]] = {}
-    if not artifacts_dir.exists():
-        return snap
-    root = workspace_root.resolve()
-    for fp in artifacts_dir.rglob("*"):
-        if not fp.is_file() or fp.is_symlink():
-            continue
-        if fp.name.startswith("_run_"):
-            continue
-        resolved = fp.resolve()
-        if not resolved.is_relative_to(root):
-            continue
-        st = resolved.stat()
-        snap[resolved.relative_to(root).as_posix()] = (st.st_mtime_ns, st.st_size)
-    return snap
+def _artifact_files(directory: Path) -> dict[Path, int]:
+    files = {}
+    for parent, dirs, names in os.walk(directory, followlinks=False):
+        dirs[:] = [name for name in dirs if name not in {".runs", ".legacy"}]
+        for name in names:
+            path = Path(parent) / name
+            if path.suffix.lower() not in _ARTIFACT_EXTENSIONS:
+                continue
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                relative = path.relative_to(directory)
+                if contained_path(directory, relative.as_posix()) == path:
+                    files[path] = info.st_size
+    return files
 
 
-def _collect_new_artifacts(
-    before: dict[str, tuple[int, int]],
-    after: dict[str, tuple[int, int]],
+def _finish_execution(
+    quota: WorkspaceQuotaManager, execution_id: str, *, publish: bool,
+    prior_legacy: dict[Path, int] | None, managed_writes: set[Path],
 ) -> list[dict[str, Any]]:
-    collected: list[dict[str, Any]] = []
-    for rel_path in sorted(after):
-        if before.get(rel_path) == after[rel_path]:
-            continue
-        ext = Path(rel_path).suffix.lower()
-        if ext not in _ARTIFACT_EXTENSIONS:
-            continue
-        mime, _ = mimetypes.guess_type(rel_path)
-        collected.append(
-            {
-                "kind": "sandbox_artifact",
-                "path": rel_path,
-                "size_bytes": after[rel_path][1],
-                "mime": mime or "application/octet-stream",
-            }
-        )
-    return collected
+    stage = execution_directory(quota.root, execution_id)
+    root = quota.root / ".artifacts"
+    with quota.transaction():
+        try:
+            staged = _artifact_files(stage) if publish else {}
+            candidates = [(source, source.relative_to(stage), size) for source, size in staged.items()]
+            # Development fallback: only new direct writes from the serialized sandbox call
+            # are candidates. Managed writes and other active staging directories are excluded.
+            if prior_legacy is not None:
+                created = _artifact_files(root)
+                for source in created.keys() - prior_legacy.keys() - managed_writes:
+                    if publish:
+                        rel = source.relative_to(root)
+                        legacy = contained_path(stage, f".legacy/{rel.as_posix()}")
+                        if legacy != stage / ".legacy" / rel:
+                            raise ValueError("Invalid legacy artifact path")
+                        legacy.parent.mkdir(parents=True, exist_ok=True)
+                        source.replace(legacy)
+                        candidates.append((legacy, rel, created[source]))
+                    else:
+                        source.unlink(missing_ok=True)
+            quota.check_quota(sum(size for _, _, size in candidates))
+            published = []
+            moved: list[Path] = []
+            try:
+                for source, relative, size in sorted(candidates, key=lambda item: item[1]):
+                    destination = root / relative
+                    if os.path.lexists(destination):
+                        destination = root / execution_id / relative
+                    rel_path = destination.relative_to(quota.root).as_posix()
+                    if quota.resolve(rel_path) != destination or os.path.lexists(destination):
+                        raise ValueError("Invalid sandbox artifact destination")
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    source.replace(destination)
+                    moved.append(destination)
+                    mime, _ = mimetypes.guess_type(rel_path)
+                    published.append({
+                        "kind": "sandbox_artifact", "path": rel_path, "size_bytes": size,
+                        "mime": mime or "application/octet-stream",
+                    })
+            except BaseException:
+                for destination in moved:
+                    destination.unlink(missing_ok=True)
+                raise
+            return published
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
 
 
-def _format_exec_output(
-    *,
-    exit_code: int,
-    stdout: str,
-    stderr: str,
-    timed_out: bool,
-    duration_ms: int,
-    artifacts: list[dict[str, Any]],
-) -> str:
-    parts = [f"[exit_code={exit_code} | duration_ms={duration_ms} | timed_out={timed_out}]"]
-    if stdout.strip():
-        parts.append(f"STDOUT:\n{stdout.rstrip()}")
-    if stderr.strip():
-        parts.append(f"STDERR:\n{stderr.rstrip()}")
+async def _execute(
+    ctx: ToolContext, method: str, value: Any, cwd: str, timeout_s: int,
+) -> tuple[ExecResult, list[dict[str, Any]]]:
+    sandbox = ctx.sandbox
+    assert sandbox is not None
+    quota = WorkspaceQuotaManager(ctx.workspace_root, ctx.max_workspace_bytes)
+    execution_id = uuid4().hex
+    stage = execution_directory(quota.root, execution_id)
+    legacy = not getattr(sandbox, "isolates_artifacts", False)
+    lock = nullcontext()
+    if legacy:
+        key = (asyncio.get_running_loop(), quota.root)
+        lock = _legacy_locks.setdefault(key, asyncio.Lock())
+    watch = quota.observe_writes() if legacy else nullcontext(set())
+
+    async with lock:
+        with watch as managed_writes:
+            prior = _artifact_files(quota.root / ".artifacts") if legacy else None
+            stage.mkdir(parents=True, exist_ok=False)
+            result = None
+            try:
+                options = {}
+                if getattr(sandbox, "supports_execution_options", False):
+                    options = {"cancel_event": ctx.interrupt, "execution_id": execution_id}
+                execute = getattr(sandbox, method, None)
+                if method == "exec_python":
+                    script = contained_path(stage, _SCRIPT_NAME)
+                    script.write_bytes(value.encode("utf-8"))
+                    script_rel = script.relative_to(quota.root).as_posix()
+                    if execute is None:
+                        execute, value = sandbox.exec, [sys.executable, script_rel]
+                    else:
+                        value = script_rel
+                result = await execute(value, cwd, timeout_s, **options)
+            finally:
+                publish = result is not None and not result.cancelled and not result.timed_out
+                finish = asyncio.create_task(asyncio.to_thread(
+                    _finish_execution, quota, execution_id, publish=publish,
+                    prior_legacy=prior, managed_writes=managed_writes,
+                ))
+                try:
+                    artifacts = await asyncio.shield(finish)
+                except asyncio.CancelledError:
+                    await asyncio.gather(finish, return_exceptions=True)
+                    raise
+            return result, artifacts
+
+
+def _format_exec_output(res: ExecResult, artifacts: list[dict[str, Any]]) -> str:
+    parts = [f"[exit_code={res.exit_code} | duration_ms={res.duration_ms} | timed_out={res.timed_out}]"]
+    if res.stdout.strip():
+        parts.append(f"STDOUT:\n{res.stdout.rstrip()}")
+    if res.stderr.strip():
+        parts.append(f"STDERR:\n{res.stderr.rstrip()}")
     if artifacts:
         art_lines = "\n".join(f"- {a['path']} ({a['size_bytes']} bytes)" for a in artifacts)
         parts.append(f"ARTIFACTS:\n{art_lines}")
@@ -83,50 +165,17 @@ def _format_exec_output(
 
 async def tool_run_python(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     if ctx.sandbox is None:
-        return ToolOutput(
-            content="Sandbox is not configured for this runtime context.",
-            is_error=True,
-        )
-
-    code = str(args["code"])
+        return ToolOutput(content="Sandbox is not configured for this runtime context.", is_error=True)
     timeout_s = max(1, min(30, int(args.get("timeout_s") or 20)))
-
-    artifacts_dir = contained_path(ctx.workspace_root, ".artifacts")
-    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", ctx.call_id)[:48] or "exec"
-    script_rel = f".artifacts/_run_{safe_id}.py"
-    script_abs = contained_path(ctx.workspace_root, script_rel)
-
-    def _prepare() -> dict[str, tuple[int, int]]:
-        artifacts_dir.mkdir(parents=True, exist_ok=True)
-        snap = _snapshot_artifacts(artifacts_dir, ctx.workspace_root)
-        script_abs.write_text(code, encoding="utf-8")
-        return snap
-
-    before_snap = await asyncio.to_thread(_prepare)
     try:
-        exec_python = getattr(ctx.sandbox, "exec_python", None)
-        if exec_python is not None:
-            res = await exec_python(script_rel, ".", timeout_s)
-        else:
-            res = await ctx.sandbox.exec([sys.executable, script_rel], ".", timeout_s)
-    finally:
-        await asyncio.to_thread(script_abs.unlink, missing_ok=True)
-
-    after_snap = await asyncio.to_thread(_snapshot_artifacts, artifacts_dir, ctx.workspace_root)
-    new_artifacts = _collect_new_artifacts(before_snap, after_snap)
-
-    content = _format_exec_output(
-        exit_code=res.exit_code,
-        stdout=res.stdout,
-        stderr=res.stderr,
-        timed_out=res.timed_out,
-        duration_ms=res.duration_ms,
-        artifacts=new_artifacts,
-    )
+        res, artifacts = await _execute(ctx, "exec_python", str(args["code"]), ".", timeout_s)
+    except WorkspaceQuotaError as exc:
+        return ToolOutput(content=str(exc), is_error=True)
+    if res.cancelled:
+        return ToolOutput(content="Sandbox execution cancelled.", is_error=True)
     return ToolOutput(
-        content=content,
-        is_error=res.exit_code != 0 or res.timed_out,
-        artifacts=new_artifacts,
+        content=_format_exec_output(res, artifacts), is_error=res.exit_code != 0 or res.timed_out,
+        artifacts=artifacts,
     )
 
 
@@ -139,11 +188,12 @@ async def tool_run_command(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
     try:
         if ("command" in args) == ("argv" in args):
             raise ValueError("Supply exactly one of command or argv")
-        command = validate_sandbox_command(args["command"]) if "command" in args else None
-        argv = validate_sandbox_argv(args["argv"]) if "argv" in args else None
-        cwd = args.get("cwd") or "."
+        if "command" in args:
+            method, value = "exec_command", validate_sandbox_command(args["command"])
+        else:
+            method, value = "exec", validate_sandbox_argv(args["argv"])
         timeout_s = max(1, min(30, int(args.get("timeout_s") or 20)))
-        target_cwd = contained_path(ctx.workspace_root, cwd)
+        target_cwd = contained_path(ctx.workspace_root, args.get("cwd") or ".")
         rel_cwd = target_cwd.relative_to(ctx.workspace_root.resolve()).as_posix()
     except (TypeError, ValueError) as exc:
         return command_failure(ctx, "invalid_arguments", str(exc))
@@ -152,30 +202,25 @@ async def tool_run_command(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
         return command_failure(ctx, "sandbox_unavailable", "Sandbox is not configured.")
 
     try:
-        if command is not None:
-            res = await ctx.sandbox.exec_command(command, rel_cwd, timeout_s)
-        else:
-            assert argv is not None
-            res = await ctx.sandbox.exec(argv, rel_cwd, timeout_s)
+        res, artifacts = await _execute(ctx, method, value, rel_cwd, timeout_s)
+    except WorkspaceQuotaError as exc:
+        return command_failure(ctx, "workspace_quota", str(exc))
     except FileNotFoundError:
         return command_failure(ctx, "executable_not_found", "Executable or shell is unavailable.")
     except ValueError as exc:
         return command_failure(ctx, "invalid_arguments", str(exc))
     except (OSError, RuntimeError):
         return command_failure(ctx, "sandbox_error", "Sandbox execution could not be completed.")
-    content = _format_exec_output(
-        exit_code=res.exit_code,
-        stdout=res.stdout,
-        stderr=res.stderr,
-        timed_out=res.timed_out,
-        duration_ms=res.duration_ms,
-        artifacts=[],
-    )
+    content = _format_exec_output(res, artifacts)
+    if res.cancelled:
+        return command_failure(ctx, "cancelled", content)
     if res.timed_out:
         return command_failure(ctx, "timed_out", content)
     if res.error_kind or res.exit_code != 0:
-        return command_failure(ctx, res.error_kind or "nonzero_exit", content)
-    return ToolOutput(content=content)
+        output = command_failure(ctx, res.error_kind or "nonzero_exit", content)
+        output.artifacts = artifacts
+        return output
+    return ToolOutput(content=content, artifacts=artifacts)
 
 
 HANDLERS = {

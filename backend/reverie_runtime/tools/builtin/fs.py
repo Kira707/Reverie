@@ -20,7 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from ...protocols import ToolContext, ToolOutput
-from ...sandbox.workspace import WorkspaceManager, contained_path
+from ...sandbox.process import run_process
+from ...sandbox.workspace import WorkspaceQuotaManager, contained_path
 
 _DEFAULT_READ_WINDOW = 250
 _READ_CHUNK_BYTES = 64 * 1024
@@ -138,23 +139,16 @@ async def tool_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     content = str(args["content"])
     encoded = content.encode("utf-8")
 
-    ws = WorkspaceManager(ctx.workspace_root)
-    previous = ""
-    existed = target.exists()
-    if existed:
-        if target.is_dir():
-            raise IsADirectoryError(f"Cannot overwrite directory: {args['path']}")
-        previous = await asyncio.to_thread(target.read_text, encoding="utf-8")
-        delta_bytes = max(0, len(encoded) - len(previous.encode("utf-8")))
-    else:
-        delta_bytes = len(encoded)
-    await asyncio.to_thread(ws.check_quota, delta_bytes)
+    ws = WorkspaceQuotaManager(ctx.workspace_root, ctx.max_workspace_bytes)
 
-    def _write_sync() -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+    def write() -> tuple[bool, str]:
+        with ws.transaction():
+            existed = target.exists()
+            previous = target.read_text(encoding="utf-8") if existed else ""
+            ws.write_bytes(args["path"], encoded)
+            return existed, previous
 
-    await asyncio.to_thread(_write_sync)
+    existed, previous = await asyncio.to_thread(write)
     rel = target.relative_to(ctx.workspace_root.resolve()).as_posix()
     diff_str = _unified_diff(rel, previous, content)
     line_count = len(content.splitlines())
@@ -178,34 +172,35 @@ async def tool_edit(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     if not old_text:
         raise ValueError("old_text must not be empty")
 
-    before = await asyncio.to_thread(target.read_text, encoding="utf-8")
-    occurrences = before.count(old_text)
-    if occurrences == 0:
+    ws = WorkspaceQuotaManager(ctx.workspace_root, ctx.max_workspace_bytes)
+
+    def edit() -> ToolOutput:
+        with ws.transaction():
+            before = target.read_text(encoding="utf-8")
+            occurrences = before.count(old_text)
+            if occurrences == 0:
+                return ToolOutput(
+                    content=f"Edit failed: old_text not found in {args['path']}. Read the file first to verify exact text.",
+                    is_error=True,
+                )
+            if occurrences > 1 and not replace_all:
+                return ToolOutput(
+                    content=(
+                        f"Edit failed: old_text matched {occurrences} times in {args['path']}. "
+                        "Provide more surrounding context or set replace_all=true."
+                    ),
+                    is_error=True,
+                )
+            count = occurrences if replace_all else 1
+            after = before.replace(old_text, new_text, count)
+            ws.write_bytes(args["path"], after.encode("utf-8"))
+        rel = target.relative_to(ws.root).as_posix()
         return ToolOutput(
-            content=f"Edit failed: old_text not found in {args['path']}. Read the file first to verify exact text.",
-            is_error=True,
-        )
-    if occurrences > 1 and not replace_all:
-        return ToolOutput(
-            content=(
-                f"Edit failed: old_text matched {occurrences} times in {args['path']}. "
-                "Provide more surrounding context or set replace_all=true."
-            ),
-            is_error=True,
+            content=f"Edited {rel}: replaced {count} occurrence(s).",
+            ui_diff=_unified_diff(rel, before, after),
         )
 
-    after = before.replace(old_text, new_text) if replace_all else before.replace(old_text, new_text, 1)
-    delta_bytes = max(0, len(after.encode("utf-8")) - len(before.encode("utf-8")))
-    await asyncio.to_thread(WorkspaceManager(ctx.workspace_root).check_quota, delta_bytes)
-    await asyncio.to_thread(target.write_text, after, encoding="utf-8")
-
-    rel = target.relative_to(ctx.workspace_root.resolve()).as_posix()
-    diff_str = _unified_diff(rel, before, after)
-    replaced = occurrences if replace_all else 1
-    return ToolOutput(
-        content=f"Edited {rel}: replaced {replaced} occurrence(s).",
-        ui_diff=diff_str,
-    )
+    return await asyncio.to_thread(edit)
 
 
 def _glob_sync(root: Path, base: Path, pattern: str) -> tuple[list[str], bool]:
@@ -352,17 +347,19 @@ async def tool_grep(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             argv.extend(["--glob", str(file_glob)])
         argv.extend(["--", pattern, rel_target])
 
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=str(root),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        exit_code, stdout, stderr, _ = await run_process(
+            argv, cwd=root, stdin=asyncio.subprocess.DEVNULL,
         )
-        stdout_b, stderr_b = await proc.communicate()
-        if proc.returncode in (0, 1):
+        if exit_code in (0, 1):
+            if stdout.omitted:
+                # Preserve the original first-match ordering and avoid parsing a cut line.
+                prefix = stdout.head
+                preview = prefix[:prefix.rfind(b"\n")] if b"\n" in prefix else prefix
+                text = preview.decode("utf-8", errors="replace")
+            else:
+                text = stdout.text()
             raw_lines = [
-                line[2:] if line.startswith("./") else line
-                for line in stdout_b.decode("utf-8", errors="replace").splitlines()
+                line[2:] if line.startswith("./") else line for line in text.splitlines()
             ]
             truncated = len(raw_lines) > max_matches
             lines = raw_lines[:max_matches]
@@ -371,8 +368,10 @@ async def tool_grep(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             out = "\n".join(lines)
             if truncated:
                 out += f"\n... (truncated to {max_matches} lines)"
+            if stdout.omitted:
+                out += "\n... (search output exceeded the capture limit)"
             return ToolOutput(content=out)
-        err = stderr_b.decode("utf-8", errors="replace").strip()
+        err = stderr.text().strip()
         if err:
             return ToolOutput(content=f"grep failed: {err}", is_error=True)
 

@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .events import UsagePurpose
-from .protocols import EventStore, KnowledgeRetriever, ModelAdapter, Sandbox, ToolExecutor
+from .protocols import (
+    DEFAULT_MAX_WORKSPACE_BYTES, EventStore, KnowledgeRetriever, ModelAdapter, Sandbox, ToolExecutor,
+)
 
 if TYPE_CHECKING:
     from .loop.hooks import HookBus
@@ -68,6 +70,9 @@ class RuntimeContext:
     corpus_fingerprint: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
     usage_purpose: UsagePurpose = "step"
+    max_workspace_bytes: int = DEFAULT_MAX_WORKSPACE_BYTES
+    step_timeout_s: float | None = None
+    turn_timeout_s: float | None = None
 
     def __post_init__(self) -> None:
         self.workspace_root = Path(self.workspace_root).resolve()

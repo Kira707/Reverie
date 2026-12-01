@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import shutil
 import time
 import uuid
@@ -17,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import Settings
 from backend.core.errors import ConflictError, NotFoundError, ValidationError
-from backend.core.paths import WorkspaceManager, contained_path
+from backend.core.paths import WorkspaceQuotaError, WorkspaceQuotaManager, contained_path
 from backend.models import Project
 from backend.schemas.projects import (
     FileEntry,
@@ -50,17 +49,9 @@ Modern autonomous agents often mutate in-memory chat histories in place, causing
 """
 
 
-def parse_document_worker(
-    src_path_str: str,
-    parsed_md_str: str,
-    catalog_path_str: str,
-    rel_src_path: str,
-    rel_parsed_path: str,
-) -> dict[str, Any]:
-    """Top-level CPU-bound worker executed inside ``ProcessPoolExecutor(max_workers=1)``."""
+def parse_document_worker(src_path_str: str) -> str:
+    """Extract companion Markdown in the CPU pool. The gateway publishes it under quota."""
     src_path = Path(src_path_str)
-    parsed_md_path = Path(parsed_md_str)
-    catalog_path = Path(catalog_path_str)
     ext = src_path.suffix.lower()
 
     if ext == ".pdf":
@@ -83,30 +74,7 @@ def parse_document_worker(
     else:
         raise ValueError(f"Unsupported document extension for companion parsing: {ext}")
 
-    parsed_md_path.parent.mkdir(parents=True, exist_ok=True)
-    parsed_md_path.write_text(markdown_text, encoding="utf-8")
-
-    # Update .parsed/catalog.json atomically.
-    catalog: dict[str, Any] = {"documents": {}}
-    if catalog_path.exists():
-        try:
-            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            catalog = {"documents": {}}
-    docs = catalog.setdefault("documents", {})
-    entry = {
-        "source_path": rel_src_path,
-        "parsed_path": rel_parsed_path,
-        "source_bytes": src_path.stat().st_size,
-        "markdown_chars": len(markdown_text),
-        "parsed_at_ms": int(time.time() * 1000),
-        "status": "completed",
-    }
-    docs[rel_src_path] = entry
-    tmp_catalog = catalog_path.with_suffix(".json.tmp")
-    tmp_catalog.write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_catalog, catalog_path)
-    return entry
+    return markdown_text
 
 
 class ProjectService:
@@ -125,8 +93,8 @@ class ProjectService:
         root.mkdir(parents=True, exist_ok=True)
         return root
 
-    def _workspace_manager(self, project_id: uuid.UUID) -> WorkspaceManager:
-        return WorkspaceManager(
+    def _workspace_manager(self, project_id: uuid.UUID) -> WorkspaceQuotaManager:
+        return WorkspaceQuotaManager(
             self.workspace_dir(project_id),
             max_bytes=self._settings.max_workspace_bytes,
         )
@@ -379,15 +347,12 @@ class ProjectService:
         if target.exists():
             raise ConflictError(f"Path already exists: {rel_path}")
         raw_bytes = content.encode("utf-8") if not is_dir else b""
-        if raw_bytes:
-            await asyncio.to_thread(ws.check_quota, len(raw_bytes))
 
         def _create() -> FileEntry:
             if is_dir:
                 target.mkdir(parents=True, exist_ok=False)
             else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(raw_bytes)
+                ws.write_bytes(rel_path, raw_bytes, create_only=True)
             st = target.stat()
             return FileEntry(
                 path=target.relative_to(ws.root).as_posix(),
@@ -397,7 +362,12 @@ class ProjectService:
                 modified_ms=int(st.st_mtime * 1000),
             )
 
-        return await asyncio.to_thread(_create)
+        try:
+            return await asyncio.to_thread(_create)
+        except FileExistsError as exc:
+            raise ConflictError(f"Path already exists: {rel_path}") from exc
+        except WorkspaceQuotaError as exc:
+            raise ValidationError(str(exc)) from exc
 
     async def rename_path(
         self, project_id: uuid.UUID, *, old_path: str, new_path: str
@@ -441,46 +411,62 @@ class ProjectService:
             )
         ws = self._workspace_manager(project_id)
         target = contained_path(ws.root, rel_path)
-        await asyncio.to_thread(ws.check_quota, len(data))
-
-        def _write() -> None:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-
-        await asyncio.to_thread(_write)
+        try:
+            await asyncio.to_thread(ws.write_bytes, rel_path, data)
+        except WorkspaceQuotaError as exc:
+            raise ValidationError(str(exc)) from exc
         norm_rel = target.relative_to(ws.root).as_posix()
 
         if target.suffix.lower() not in _PARSABLE_EXTENSIONS:
             return UploadResponse(path=norm_rel, size_bytes=len(data), parse_status="none")
 
         parsed_rel = f".parsed/{target.stem}.md"
-        parsed_abs = contained_path(ws.root, parsed_rel)
-        catalog_abs = contained_path(ws.root, ".parsed/catalog.json")
+        catalog_rel = ".parsed/catalog.json"
 
-        loop = asyncio.get_running_loop()
-        if self._parse_pool is not None:
-            fut = loop.run_in_executor(
-                self._parse_pool,
-                parse_document_worker,
-                str(target),
-                str(parsed_abs),
-                str(catalog_abs),
-                norm_rel,
-                parsed_rel,
-            )
-        else:
-            fut = asyncio.to_thread(
-                parse_document_worker,
-                str(target),
-                str(parsed_abs),
-                str(catalog_abs),
-                norm_rel,
-                parsed_rel,
-            )
+        def publish_companion(markdown: str) -> None:
+            with ws.transaction():
+                catalog_path = ws.resolve(catalog_rel)
+                try:
+                    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+                except (FileNotFoundError, json.JSONDecodeError):
+                    catalog = {"documents": {}}
+                catalog.setdefault("documents", {})[norm_rel] = {
+                    "source_path": norm_rel,
+                    "parsed_path": parsed_rel,
+                    "source_bytes": target.stat().st_size,
+                    "markdown_chars": len(markdown),
+                    "parsed_at_ms": int(time.time() * 1000),
+                    "status": "completed",
+                }
+                files = [
+                    (parsed_rel, markdown.encode("utf-8")),
+                    (catalog_rel, json.dumps(catalog, ensure_ascii=False, indent=2).encode("utf-8")),
+                ]
+                changes = []
+                for rel, contents in files:
+                    try:
+                        previous_size = ws.resolve(rel).stat().st_size
+                    except FileNotFoundError:
+                        previous_size = 0
+                    changes.append((len(contents) - previous_size, rel, contents))
+                ws.check_quota(sum(delta for delta, _, _ in changes))
+                # Account for any shrink before applying growth to the other file.
+                for _, rel, contents in sorted(changes, key=lambda change: change[0]):
+                    ws.write_bytes(rel, contents)
+
+        async def parse_and_publish() -> None:
+            loop = asyncio.get_running_loop()
+            if self._parse_pool is not None:
+                markdown = await loop.run_in_executor(
+                    self._parse_pool, parse_document_worker, str(target)
+                )
+            else:
+                markdown = await asyncio.to_thread(parse_document_worker, str(target))
+            await asyncio.to_thread(publish_companion, markdown)
 
         if await_parse:
             try:
-                await fut
+                await parse_and_publish()
                 return UploadResponse(
                     path=norm_rel,
                     size_bytes=len(data),
@@ -497,7 +483,8 @@ class ProjectService:
             except Exception:
                 pass
 
-        fut.add_done_callback(_log_bg_error)
+        task = asyncio.create_task(parse_and_publish())
+        task.add_done_callback(_log_bg_error)
         return UploadResponse(
             path=norm_rel,
             size_bytes=len(data),

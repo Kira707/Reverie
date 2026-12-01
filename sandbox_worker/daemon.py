@@ -1,73 +1,43 @@
-"""Resident network-isolated sandbox worker daemon (Unix Domain Socket + execve + setrlimit).
-
-Runs inside a rootless, read-only, network_mode:none container. Direct argv and the
-explicit POSIX shell entry point share the same process-group and resource limits.
-"""
+"""Resident Unix-socket worker for project-scoped sandbox execution."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import os
+import re
 import shutil
-import signal
 import sys
 import tempfile
 import time
-from pathlib import Path, PureWindowsPath
+from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
+
+from backend.reverie_runtime.sandbox.ipc import FrameError, read_frame, write_frame
+from backend.reverie_runtime.sandbox.process import run_process
+from backend.reverie_runtime.sandbox.worker_client import (
+    MAX_SANDBOX_TIMEOUT_S,
+    validate_sandbox_argv as validate_argv,
+    validate_sandbox_command,
+)
+from backend.reverie_runtime.sandbox.workspace import contained_path, execution_directory
 
 try:
     import resource
-except ImportError:  # pragma: no cover - Windows host importing module for unit tests
-    resource = None  # type: ignore[assignment]
+except ImportError:  # Windows host for containment-only tests
+    resource = None
 
-MAX_OUTPUT_BYTES = 256 * 1024
-MAX_TIMEOUT_S = 30
 MAX_MEMORY_BYTES = 512 * 1024 * 1024
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_PROCS = 64
 
-_FORBIDDEN_SHELLS = frozenset(
-    {"sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "cmd", "powershell", "pwsh"}
-)
-_SHELL_METACHARS = frozenset({"|", "||", "&&", ";", ">", ">>", "<", "<<", "`"})
-
-
-def validate_argv(argv: Any) -> list[str]:
-    """Validate argv for direct execve; reject shells, NUL bytes, and raw shell operators."""
-    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
-        raise ValueError("argv must be a non-empty list of non-empty strings")
-    if any("\x00" in arg for arg in argv):
-        raise ValueError("argv contains illegal NUL byte")
-
-    exe = PureWindowsPath(argv[0]).name.lower().removesuffix(".exe")
-    if exe in _FORBIDDEN_SHELLS:
-        raise ValueError(f"Direct shell invocation is forbidden in sandbox: {argv[0]!r}")
-    for token in argv[1:]:
-        if token in _SHELL_METACHARS:
-            raise ValueError(f"Shell pipe/redirection token is forbidden in argv: {token!r}")
-    return list(argv)
-
-
-def resolve_contained_cwd(workspace_base: Path, cwd: str) -> Path:
-    """Contain cwd strictly inside workspace_base."""
-    base = workspace_base.resolve()
-    raw = (cwd or ".").strip()
-    if raw in ("", "."):
-        return base
-    candidate = Path(raw)
-    if candidate.is_absolute():
-        resolved = candidate.resolve()
-    else:
-        if ".." in Path(raw).parts:
-            raise ValueError(f"Parent traversal forbidden in cwd: {cwd!r}")
-        resolved = (base / raw).resolve()
-    if not resolved.is_relative_to(base):
-        raise ValueError(f"cwd escapes sandbox workspace base: {cwd!r}")
-    if not resolved.exists() or not resolved.is_dir():
-        raise ValueError(f"cwd does not exist or is not a directory: {cwd!r}")
-    return resolved
+# Neither the workspace parent, daemon code, nor the socket volume is mounted here.
+_ISOLATION_CHECK = """
+test ! -e /run/reverie-sandbox &&
+test ! -e /app/daemon.py &&
+test -d /workspace && test -d /tmp || exit 125
+exec "$@"
+"""
 
 
 def _apply_posix_rlimits(timeout_s: int) -> None:
@@ -81,11 +51,13 @@ def _apply_posix_rlimits(timeout_s: int) -> None:
         resource.setrlimit(resource.RLIMIT_NPROC, (MAX_PROCS, MAX_PROCS))
 
 
-def _truncate_output(raw: bytes) -> str:
-    if len(raw) <= MAX_OUTPUT_BYTES:
-        return raw.decode("utf-8", errors="replace")
-    kept = raw[:MAX_OUTPUT_BYTES].decode("utf-8", errors="replace")
-    return f"{kept}\n... [truncated {len(raw) - MAX_OUTPUT_BYTES} bytes]"
+def _project_directory(base: Path, project_id: Any) -> Path:
+    if not isinstance(project_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project_id):
+        raise ValueError("Invalid sandbox project_id")
+    project = contained_path(base, project_id)
+    if project != base.resolve() / project_id or not project.is_dir():
+        raise ValueError("Sandbox project directory is missing or invalid")
+    return project
 
 
 def _request_argv(payload: dict[str, Any], cwd: Path) -> list[str]:
@@ -93,21 +65,87 @@ def _request_argv(payload: dict[str, Any], cwd: Path) -> list[str]:
     if len(invocation) != 1:
         raise ValueError("Supply exactly one of argv, command or python_script")
     if "command" in invocation:
-        command = payload["command"]
-        if not isinstance(command, str) or not command.strip() or "\x00" in command:
-            raise ValueError("command must be a non-blank string without NUL bytes")
-        return ["/bin/sh", "-c", command]
+        return ["/bin/sh", "-c", validate_sandbox_command(payload["command"])]
     if "python_script" in invocation:
-        script = payload["python_script"]
-        if not isinstance(script, str) or not script or "\x00" in script:
-            raise ValueError("python_script must be a non-empty relative path")
-        if Path(script).is_absolute() or ".." in Path(script).parts:
-            raise ValueError("python_script must be relative to cwd")
-        target = (cwd / script).resolve()
-        if not target.is_relative_to(cwd) or not target.is_file():
+        target = contained_path(cwd, payload["python_script"])
+        if not target.is_file():
             raise ValueError("python_script must be a file within cwd")
         return [sys.executable, str(target)]
     return validate_argv(payload["argv"])
+
+
+def _bubblewrap_argv(
+    bwrap: str, project: Path, cwd: Path, stage: Path | None, argv: list[str],
+    *, check_isolation: bool,
+) -> list[str]:
+    command = [
+        bwrap, "--unshare-user", "--disable-userns", "--unshare-pid", "--unshare-net",
+        "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--cap-drop", "ALL",
+        "--proc", "/proc", "--dev", "/dev", "--perms", "01777", "--tmpfs", "/tmp",
+    ]
+    for path in ("/usr", "/bin", "/lib", "/lib64"):
+        if Path(path).exists():
+            command.extend(("--ro-bind", path, path))
+    command.extend(("--bind", str(project), "/workspace"))
+    if stage is not None:
+        command.extend(("--bind", str(stage), "/workspace/.artifacts"))
+    command.extend(("--chdir", str(Path("/workspace") / cwd.relative_to(project)), "--"))
+    if check_isolation:
+        command.extend(("/bin/sh", "-c", _ISOLATION_CHECK, "reverie-isolation"))
+    return command + argv
+
+
+async def _check_isolation(bwrap: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="rev_sbx_probe_") as temp:
+        base = Path(temp)
+        project = base / "project"
+        project.mkdir()
+        stage = project / ".artifacts" / ".runs" / "probe"
+        stage.mkdir(parents=True)
+        (base / "sibling").mkdir()
+        (project / "visible").touch()
+        (stage / "own").touch()
+        (stage.parent / "other").mkdir()
+        marker = f"reverie-{base.name}"
+        exit_code, _, stderr, _ = await run_process(
+            _bubblewrap_argv(
+                bwrap, project, project, stage,
+                ["/bin/sh", "-ec", (
+                    "test -f /workspace/visible; test -f /workspace/.artifacts/own; "
+                    "test ! -e /workspace/.artifacts/.runs; test ! -e /workspace/sibling; "
+                    'touch "/tmp/$1"; test -w /workspace'
+                ), "reverie-probe", marker],
+                check_isolation=True,
+            ),
+            start_new_session=True, process_group=True, timeout_s=5,
+            stdin=asyncio.subprocess.DEVNULL,
+        )
+        if exit_code or (Path("/tmp") / marker).exists():
+            raise RuntimeError(f"Bubblewrap isolation self-test failed: {stderr.text()}")
+        exit_code, _, stderr, _ = await run_process(
+            _bubblewrap_argv(
+                bwrap, project, project, stage, [str(Path(sys.executable).resolve()), "-V"],
+                check_isolation=True,
+            ),
+            start_new_session=True, process_group=True, timeout_s=5,
+            stdin=asyncio.subprocess.DEVNULL,
+        )
+        if exit_code:
+            raise RuntimeError(f"Sandbox Python self-test failed: {stderr.text()}")
+
+
+def _result(execution_id: Any, **fields: Any) -> dict[str, Any]:
+    return {
+        "execution_id": execution_id,
+        "exit_code": 126,
+        "stdout": "",
+        "stderr": "",
+        "timed_out": False,
+        "cancelled": False,
+        "duration_ms": 0,
+        "error_kind": None,
+        **fields,
+    }
 
 
 async def execute_request(
@@ -115,76 +153,64 @@ async def execute_request(
     *,
     workspace_base: Path,
     semaphore: asyncio.Semaphore,
+    bwrap: str | None = None,
+    check_isolation: bool = True,
 ) -> dict[str, Any]:
-    """Execute one validated JSON request under concurrency and resource caps."""
-    timeout_s = max(1, min(MAX_TIMEOUT_S, int(payload.get("timeout_s") or MAX_TIMEOUT_S)))
-    cwd = resolve_contained_cwd(workspace_base, str(payload.get("cwd") or "."))
+    execution_id = payload.get("execution_id")
+    project = _project_directory(workspace_base, payload.get("project_id"))
+    run_dir = execution_directory(project, execution_id)
+    stage = run_dir if payload.get("stage_artifacts") is True else None
+    if stage is not None and not stage.is_dir():
+        raise ValueError("Sandbox execution staging directory is missing")
+    cwd = contained_path(project, payload.get("cwd", "."))
+    if not cwd.is_dir():
+        raise ValueError("Sandbox cwd does not exist or is not a directory")
     argv = _request_argv(payload, cwd)
+    timeout_s = max(1, min(MAX_SANDBOX_TIMEOUT_S, int(payload.get("timeout_s") or MAX_SANDBOX_TIMEOUT_S)))
 
     async with semaphore:
-        tmp_dir = tempfile.mkdtemp(prefix="rev_sbx_")
-        # Allowlist only. Shell startup variables (ENV/BASH_ENV) and host secrets stay outside.
-        env = {
-            "PATH": "/usr/local/bin:/usr/bin:/bin",
-            "HOME": tmp_dir,
-            "TMPDIR": tmp_dir,
-            "TEMP": tmp_dir,
-            "TMP": tmp_dir,
-            "PYTHONIOENCODING": "utf-8",
-            "MPLBACKEND": "Agg",
-            "GIT_OPTIONAL_LOCKS": "0",
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_NO_LAZY_FETCH": "1",
-            "GIT_CONFIG_COUNT": "2",
-            "GIT_CONFIG_KEY_0": "core.fsmonitor",
-            "GIT_CONFIG_VALUE_0": "false",
-            "GIT_CONFIG_KEY_1": "diff.ignoreSubmodules",
-            "GIT_CONFIG_VALUE_1": "all",
-        }
         start = time.monotonic()
-        proc: asyncio.subprocess.Process | None = None
-        timed_out = False
-        try:
-            kwargs: dict[str, Any] = {
-                "cwd": str(cwd),
-                "env": env,
-                "stdin": asyncio.subprocess.DEVNULL,
-                "stdout": asyncio.subprocess.PIPE,
-                "stderr": asyncio.subprocess.PIPE,
+        with (nullcontext("/tmp") if bwrap else tempfile.TemporaryDirectory(prefix="rev_sbx_")) as tmp:
+            env = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": tmp, "TMPDIR": tmp, "TEMP": tmp, "TMP": tmp,
+                "PYTHONIOENCODING": "utf-8",
+                "MPLBACKEND": "Agg",
+                "GIT_OPTIONAL_LOCKS": "0",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_NO_LAZY_FETCH": "1",
+                "GIT_CONFIG_COUNT": "2",
+                "GIT_CONFIG_KEY_0": "core.fsmonitor",
+                "GIT_CONFIG_VALUE_0": "false",
+                "GIT_CONFIG_KEY_1": "diff.ignoreSubmodules",
+                "GIT_CONFIG_VALUE_1": "all",
             }
+            if stage is not None:
+                env["REVERIE_ARTIFACTS_DIR"] = "/workspace/.artifacts" if bwrap else str(stage)
+            if bwrap:
+                if "python_script" in payload:
+                    argv[0] = str(Path(sys.executable).resolve())
+                    script = Path(argv[1])
+                    if stage is not None and script.is_relative_to(stage):
+                        argv[1] = str(Path("/workspace/.artifacts") / script.relative_to(stage))
+                    else:
+                        argv[1] = str(Path("/workspace") / script.relative_to(project))
+                argv = _bubblewrap_argv(bwrap, project, cwd, stage, argv, check_isolation=check_isolation)
+            kwargs = {}
             if os.name == "posix":
-                kwargs["start_new_session"] = True
-                kwargs["preexec_fn"] = lambda: _apply_posix_rlimits(timeout_s)
-
-            proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
-            output = asyncio.create_task(proc.communicate())
-            try:
-                stdout_b, stderr_b = await asyncio.wait_for(asyncio.shield(output), timeout=timeout_s)
-            except asyncio.TimeoutError:
-                timed_out = True
-                if os.name == "posix":
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                else:
-                    proc.kill()
-                stdout_b, stderr_b = await output
-
-            duration_ms = int((time.monotonic() - start) * 1000)
-            exit_code = -9 if timed_out else int(proc.returncode if proc.returncode is not None else -1)
-            return {
-                "exit_code": exit_code,
-                "stdout": _truncate_output(stdout_b),
-                "stderr": _truncate_output(stderr_b),
-                "timed_out": timed_out,
-                "duration_ms": duration_ms,
-                "error_kind": (
-                    "executable_not_found" if "command" in payload and exit_code == 127 else None
-                ),
-            }
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+                kwargs = {
+                    "start_new_session": True,
+                    "preexec_fn": lambda: _apply_posix_rlimits(timeout_s),
+                }
+            exit_code, stdout, stderr, timed_out = await run_process(
+                argv, cwd=project if bwrap else cwd, env=env, stdin=asyncio.subprocess.DEVNULL,
+                timeout_s=timeout_s, process_group=True, **kwargs,
+            )
+        return _result(
+            execution_id, exit_code=exit_code, stdout=stdout.text(), stderr=stderr.text(),
+            timed_out=timed_out, duration_ms=int((time.monotonic() - start) * 1000),
+            error_kind="executable_not_found" if "command" in payload and exit_code == 127 else None,
+        )
 
 
 async def handle_client(
@@ -193,53 +219,76 @@ async def handle_client(
     *,
     workspace_base: Path,
     semaphore: asyncio.Semaphore,
+    bwrap: str | None = None,
+    check_isolation: bool = True,
 ) -> None:
+    execution_id = None
+    execution = control = None
     try:
-        raw_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
-        if not raw_line:
-            return
         try:
-            req = json.loads(raw_line.decode("utf-8"))
-            if not isinstance(req, dict):
-                raise ValueError("Request payload must be a JSON object")
-            resp = await execute_request(req, workspace_base=workspace_base, semaphore=semaphore)
-        except Exception as exc:
-            if isinstance(exc, FileNotFoundError):
-                error_kind = "executable_not_found"
-                detail = "Executable is unavailable"
-            elif isinstance(exc, ValueError):
-                error_kind = "invalid_arguments"
-                detail = str(exc)
+            req = await asyncio.wait_for(read_frame(reader), timeout=10.0)
+            raw_id = req.get("execution_id")
+            if not isinstance(raw_id, str) or not re.fullmatch(r"[0-9a-f]{32}", raw_id):
+                raise FrameError("Invalid sandbox execution_id")
+            execution_id = raw_id
+            execution = asyncio.create_task(execute_request(
+                req, workspace_base=workspace_base, semaphore=semaphore,
+                bwrap=bwrap, check_isolation=check_isolation,
+            ))
+            control = asyncio.create_task(read_frame(reader))
+            done, _ = await asyncio.wait((execution, control), return_when=asyncio.FIRST_COMPLETED)
+            if control in done:
+                execution.cancel()
+                await asyncio.gather(execution, return_exceptions=True)
+                # EOF also reaches this branch, so disconnect always reaps before returning.
+                if control.result() != {"cancel": execution_id}:
+                    raise FrameError("Invalid sandbox cancellation frame")
+                resp = _result(execution_id, exit_code=-9, cancelled=True)
             else:
-                error_kind = "sandbox_error"
-                detail = "Unable to execute request"
-            resp = {
-                "exit_code": 126,
-                "stdout": "",
-                "stderr": f"Sandbox rejected request: {detail}",
-                "timed_out": False,
-                "duration_ms": 0,
-                "error_kind": error_kind,
-            }
-        writer.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
-        await writer.drain()
+                resp = execution.result()
+        except (FrameError, TimeoutError) as exc:
+            resp = _result(execution_id, error_kind="protocol_error", stderr=str(exc) or "Frame timed out")
+        except FileNotFoundError:
+            resp = _result(execution_id, error_kind="executable_not_found", stderr="Executable is unavailable")
+        except (TypeError, ValueError, OverflowError) as exc:
+            resp = _result(execution_id, error_kind="invalid_arguments", stderr=str(exc)[:1024])
+        except Exception:
+            resp = _result(execution_id, error_kind="sandbox_error", stderr="Unable to execute request")
+        await write_frame(writer, resp)
+    except (ConnectionError, FrameError):
+        pass
     finally:
+        tasks = [task for task in (execution, control) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         writer.close()
         try:
             await writer.wait_closed()
-        except Exception:
+        except OSError:
             pass
 
 
-async def serve(socket_path: str, workspace_base: Path, max_concurrency: int = 2) -> None:
+async def serve(
+    socket_path: str, workspace_base: Path, max_concurrency: int = 2,
+    *, use_bwrap: bool = True, check_isolation: bool = True,
+) -> None:
+    bwrap = shutil.which("bwrap") if use_bwrap else None
+    if use_bwrap and bwrap is None:
+        raise RuntimeError("Bubblewrap is required for sandbox isolation")
+    if bwrap and check_isolation:
+        await _check_isolation(bwrap)
+
     sock = Path(socket_path)
     sock.parent.mkdir(parents=True, exist_ok=True)
-    if sock.exists():
-        sock.unlink()
-
+    sock.unlink(missing_ok=True)
     sem = asyncio.Semaphore(max(1, max_concurrency))
     server = await asyncio.start_unix_server(
-        lambda r, w: handle_client(r, w, workspace_base=workspace_base, semaphore=sem),
+        lambda r, w: handle_client(
+            r, w, workspace_base=workspace_base, semaphore=sem,
+            bwrap=bwrap, check_isolation=check_isolation,
+        ),
         path=str(sock),
     )
     os.chmod(sock, 0o660)
@@ -251,7 +300,11 @@ def main() -> None:
     socket_path = os.environ.get("SANDBOX_SOCKET_PATH", "/run/reverie-sandbox/worker.sock")
     workspace_base = Path(os.environ.get("SANDBOX_WORKSPACE_BASE", "/workspace"))
     max_concurrency = int(os.environ.get("SANDBOX_MAX_CONCURRENCY", "2"))
-    asyncio.run(serve(socket_path, workspace_base, max_concurrency=max_concurrency))
+    asyncio.run(serve(
+        socket_path, workspace_base, max_concurrency,
+        use_bwrap=os.environ.get("SANDBOX_USE_BWRAP") != "0",
+        check_isolation=os.environ.get("SANDBOX_CHECK_ISOLATION") != "0",
+    ))
 
 
 if __name__ == "__main__":
