@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 _PROFILES_PATH = Path(__file__).resolve().parent.parent / "data" / "model_profiles.json"
+_TOKEN_CAPABILITIES = (
+    "context_window",
+    "max_output_tokens",
+    "auto_compact_soft_tokens",
+    "auto_compact_target_tokens",
+    "default_request_output_tokens",
+)
+DEFAULT_AUTO_COMPACT_THRESHOLD = 0.80
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +32,34 @@ class ModelProfile:
     input_per_1m_usd: float
     cached_input_per_1m_usd: float
     output_per_1m_usd: float
+    auto_compact_soft_tokens: int | None = None
+    auto_compact_target_tokens: int | None = None
+    default_request_output_tokens: int | None = None
+
+    def with_capabilities(self, overrides: Mapping[str, Any] | None) -> ModelProfile:
+        if not overrides:
+            return self
+        tokens = {
+            key: int(overrides[key])
+            for key in _TOKEN_CAPABILITIES
+            if overrides.get(key) is not None
+        }
+        if any(value <= 0 for value in tokens.values()):
+            raise ValueError("Model token capabilities must be positive")
+        if "max_output_tokens" in tokens and self.default_request_output_tokens is None:
+            tokens.setdefault(
+                "default_request_output_tokens",
+                min(self.max_output_tokens, tokens["max_output_tokens"]),
+            )
+        profile = replace(self, **tokens)
+        soft = profile.auto_compact_soft_tokens
+        if soft is not None:
+            soft = min(soft, profile.context_window)
+            target = profile.auto_compact_target_tokens
+            if target is None or target >= soft:
+                target = max(1, soft * 3 // 4)
+            profile = replace(profile, auto_compact_soft_tokens=soft, auto_compact_target_tokens=target)
+        return profile
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], *, pattern: str = "default") -> ModelProfile:
@@ -37,6 +74,11 @@ class ModelProfile:
             input_per_1m_usd=float(raw.get("input_per_1m_usd", 0.0)),
             cached_input_per_1m_usd=float(raw.get("cached_input_per_1m_usd", 0.0)),
             output_per_1m_usd=float(raw.get("output_per_1m_usd", 0.0)),
+            **{
+                key: int(raw[key])
+                for key in _TOKEN_CAPABILITIES[2:]
+                if raw.get(key) is not None
+            },
         )
 
 
@@ -48,13 +90,15 @@ def load_model_profiles() -> tuple[ModelProfile, tuple[ModelProfile, ...]]:
     return default_profile, profiles
 
 
-def match_model_profile(model_id: str) -> ModelProfile:
+def match_model_profile(
+    model_id: str, capabilities: Mapping[str, Any] | None = None
+) -> ModelProfile:
     default_profile, profiles = load_model_profiles()
     lower = model_id.lower()
     for profile in profiles:
         if profile.pattern.lower() in lower:
-            return profile
-    return default_profile
+            return profile.with_capabilities(capabilities)
+    return default_profile.with_capabilities(capabilities)
 
 
 class ParameterResolver:
@@ -62,17 +106,14 @@ class ParameterResolver:
 
     @staticmethod
     def resolve(
-        model_id: str, overrides: dict[str, Any] | None = None
+        model_id: str, overrides: dict[str, Any] | None = None, *, profile: ModelProfile | None = None
     ) -> tuple[dict[str, Any], list[str], ModelProfile]:
-        profile = match_model_profile(model_id)
-        if not overrides:
-            return {}, [], profile
-
+        profile = profile or match_model_profile(model_id)
         resolved: dict[str, Any] = {}
         warnings: list[str] = []
         unsupported = set(profile.unsupported_params)
 
-        for key, value in overrides.items():
+        for key, value in (overrides or {}).items():
             if value is None:
                 continue
             if key == "extra_body" and isinstance(value, dict):
@@ -120,4 +161,9 @@ class ParameterResolver:
 
             resolved[key] = value
 
+        if profile.default_request_output_tokens is not None:
+            resolved.setdefault(
+                profile.token_limit_key,
+                min(profile.default_request_output_tokens, profile.max_output_tokens),
+            )
         return resolved, warnings, profile

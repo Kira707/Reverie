@@ -8,9 +8,20 @@ from dataclasses import dataclass, field
 class LLMError(RuntimeError):
     """Raised on upstream HTTP failures, malformed streams, or length-truncated empty outputs."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        kind: str = "upstream",
+        retry_after_ms: int | None = None,
+        semantic_output_started: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.kind = kind
+        self.retry_after_ms = retry_after_ms
+        self.semantic_output_started = semantic_output_started
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,9 +62,10 @@ class LLMResult:
 
 @dataclass(frozen=True, slots=True)
 class LLMDelta:
-    """Single streamed increment; the terminal delta carries ``result``."""
+    """Streamed increment. Tool progress signals output without exposing incomplete arguments."""
 
     content_delta: str = ""
     reasoning_delta: str = ""
     finish_reason: str | None = None
     result: LLMResult | None = None
+    tool_delta: bool = False

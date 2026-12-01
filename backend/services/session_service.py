@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.errors import ConflictError, NotFoundError, ValidationError
 from backend.core.redis import CoordinationBackend
-from backend.models import Project, Session, SessionEventRecord
+from backend.models import Project, Session, SessionEventRecord, User
 from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
 from backend.reverie_runtime.events import (
     AGENT_ERROR,
@@ -28,7 +28,11 @@ from backend.reverie_runtime.events import (
     SessionEvent,
     now_ms,
 )
-from backend.reverie_runtime.llm.profiles import match_model_profile
+from backend.reverie_runtime.llm.profiles import (
+    DEFAULT_AUTO_COMPACT_THRESHOLD,
+    ModelProfile,
+    match_model_profile,
+)
 from backend.reverie_runtime.loop.modes import GoalContract, compute_goal_progress
 from backend.reverie_runtime.loop.runner import load_default_system_prompt
 from backend.reverie_runtime.session.compaction import compact_session as run_compaction
@@ -503,6 +507,29 @@ class SessionService:
             goal_progress=goal_progress,
         )
 
+    async def _session_model_profile(
+        self, db: AsyncSession, sess: Session, quota_service: QuotaService
+    ) -> tuple[str, str, ModelProfile]:
+        overrides = sess.model_overrides_json or {}
+        provider_id = str(overrides.get("provider_id") or "").strip()
+        model_id = str(overrides.get("model_id") or overrides.get("model") or "").strip()
+        preferences = None
+        if not provider_id:
+            user = await db.get(User, sess.user_id)
+            preferences = user.preferences_json if user is not None else None
+        try:
+            return await quota_service.resolve_model_profile(
+                db,
+                sess.user_id,
+                provider_id=provider_id,
+                model_id=model_id,
+                user_preferences=preferences,
+            )
+        except (NotFoundError, ValidationError):
+            # Status remains readable for historical sessions whose provider was removed.
+            model_id = model_id or self._default_model
+            return provider_id or PLATFORM_PROVIDER_ID, model_id, match_model_profile(model_id)
+
     async def get_session_status(
         self,
         db: AsyncSession,
@@ -523,13 +550,10 @@ class SessionService:
         registry = build_default_registry()
         view = build_structured_prompt_view(log, tools_schema=registry.schemas())
 
-        ov = dict(sess.model_overrides_json or {})
-        model_id = str(ov.get("model_id") or ov.get("model") or self._default_model)
-        provider_id = str(ov.get("provider_id") or PLATFORM_PROVIDER_ID)
-        effort = ov.get("thinking_effort")
+        provider_id, model_id, profile = await self._session_model_profile(db, sess, quota_service)
+        effort = (sess.model_overrides_json or {}).get("thinking_effort")
         if effort not in ("off", "low", "medium", "high"):
             effort = None
-        profile = match_model_profile(model_id)
 
         # Prefer latest live prompt_tokens when available, else estimated projected tokens.
         latest_prompt = 0
@@ -559,6 +583,10 @@ class SessionService:
             provider_id=provider_id,
             model_id=model_id,
             thinking_effort=effort,
+            context_window=limit_tokens,
+            auto_compact_soft_tokens=(
+                profile.auto_compact_soft_tokens or int(limit_tokens * DEFAULT_AUTO_COMPACT_THRESHOLD)
+            ),
             context=ContextTelemetryOut(
                 used_tokens=used_tokens,
                 limit_tokens=limit_tokens,
@@ -823,15 +851,15 @@ class SessionService:
         db: AsyncSession,
         user_id: uuid.UUID,
         session_id: uuid.UUID,
+        *,
+        quota_service: QuotaService,
     ) -> StructuredPromptViewOut:
         sess = await self.get_owned_session(db, user_id, session_id)
         log = await self._store.read(str(sess.id))
         registry = build_default_registry()
         view = build_structured_prompt_view(log, tools_schema=registry.schemas())
 
-        ov = sess.model_overrides_json or {}
-        model_id = str(ov.get("model_id") or ov.get("model") or self._default_model)
-        profile = match_model_profile(model_id)
+        _, _, profile = await self._session_model_profile(db, sess, quota_service)
         return StructuredPromptViewOut(
             session_id=sess.id,
             messages=view["messages"],

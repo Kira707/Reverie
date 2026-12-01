@@ -397,5 +397,6 @@ async def get_prompt_view(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     session_service: SessionService = Depends(get_session_service),
+    quota_service: QuotaService = Depends(get_quota_service),
 ) -> StructuredPromptViewOut:
-    return await session_service.get_prompt_view(db, user.id, session_id)
+    return await session_service.get_prompt_view(db, user.id, session_id, quota_service=quota_service)

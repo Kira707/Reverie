@@ -1,4 +1,4 @@
-"""Immutable event envelope and 18 canonical Reverie event types."""
+"""Immutable event envelope and 25 canonical Reverie event types."""
 
 from __future__ import annotations
 
@@ -40,6 +40,9 @@ COMPACTION_SUMMARY = "compaction/summary"
 MODE_CHANGED = "mode/changed"
 AGENT_INTERRUPT = "agent/interrupt"
 AGENT_ERROR = "agent/error"
+INTERACTION_QUESTION = "interaction/question"
+INTERACTION_RESOLVED = "interaction/resolved"
+GOAL_COMPLETION = "goal/completion"
 
 ALL_EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -65,6 +68,9 @@ ALL_EVENT_TYPES: frozenset[str] = frozenset(
         MODE_CHANGED,
         AGENT_INTERRUPT,
         AGENT_ERROR,
+        INTERACTION_QUESTION,
+        INTERACTION_RESOLVED,
+        GOAL_COMPLETION,
     }
 )
 

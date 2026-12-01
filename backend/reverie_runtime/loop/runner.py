@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import random
 import time
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from ..context import RuntimeContext, RuntimeMode
 from ..events import (
@@ -31,7 +36,8 @@ from ..events import (
     make_tool_result_data,
     make_user_message_data,
 )
-from ..llm.types import LLMError, LLMResult, LLMToolCall
+from ..llm._streaming import RETRYABLE_STATUS_CODES, transport_error
+from ..llm.types import LLMDelta, LLMError, LLMResult, LLMToolCall
 from ..protocols import ToolContext, ToolOutput
 from ..session.compaction import compact_session
 from ..session.projection import _filter_rolled_back, derive_messages
@@ -46,6 +52,7 @@ from .modes import (
 
 _CHUNK_CHAR_THRESHOLD = 32
 _CHUNK_TIME_THRESHOLD_S = 0.15
+_MAX_LLM_RETRIES = 3
 _PROMPTS_DIR = Path(__file__).resolve().parent.parent / "data" / "prompts"
 
 
@@ -259,6 +266,64 @@ async def _append_turn_end(
     return await _append_yield(ctx, TURN_END, data)
 
 
+class _LLMRetryInterrupted(Exception):
+    pass
+
+
+async def _stream_with_retry(
+    ctx: RuntimeContext, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+) -> AsyncIterator[LLMDelta]:
+    for attempt in range(_MAX_LLM_RETRIES + 1):
+        semantic_started = False
+        try:
+            stream = ctx.model.stream(
+                messages, tools=tools or None, overrides=ctx.model_overrides or None
+            )
+            try:
+                async for delta in stream:
+                    semantic_started |= bool(
+                        delta.content_delta or delta.reasoning_delta or delta.tool_delta
+                    )
+                    yield delta
+                    if delta.result is not None:
+                        return
+                raise LLMError(
+                    "Model stream ended without final LLMResult",
+                    kind="incomplete_stream",
+                    semantic_output_started=semantic_started,
+                )
+            finally:
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
+        except (LLMError, httpx.TransportError, ConnectionError) as exc:
+            error = (
+                exc if isinstance(exc, LLMError) else transport_error(exc, started=semantic_started)
+            )
+            error.semantic_output_started |= semantic_started
+            retryable = (
+                error.status_code in RETRYABLE_STATUS_CODES
+                or error.kind in ("rate_limit", "transient")
+            )
+            if error.semantic_output_started or not retryable or attempt == _MAX_LLM_RETRIES:
+                if error is exc:
+                    raise
+                raise error from exc
+
+            jitter = random.uniform(0, min(4.0, 0.5 * 2**attempt))
+            retry_after = min(15000, max(0, error.retry_after_ms or 0)) / 1000
+            delay = max(jitter, retry_after)
+            if ctx.interrupt is None:
+                await asyncio.sleep(delay)
+                continue
+            try:
+                await asyncio.wait_for(ctx.interrupt.wait(), timeout=delay)
+            except TimeoutError:
+                if not await _is_interrupted(ctx):
+                    continue
+            raise _LLMRetryInterrupted from None
+
+
 async def _run_steps(
     ctx: RuntimeContext,
     hooks: HookBus,
@@ -315,7 +380,8 @@ async def _run_steps(
             yield ev_end
             return
 
-        messages = derive_messages(log)
+        replay_source = getattr(ctx.model, "reasoning_replay_source", None)
+        messages = derive_messages(log, reasoning_replay_source=replay_source)
         tools_schema = ctx.tools.schemas()
 
         pending_c: list[str] = []
@@ -338,60 +404,59 @@ async def _run_steps(
             )
 
         try:
-            async for delta in ctx.model.stream(
-                messages,
-                tools=tools_schema or None,
-                overrides=ctx.model_overrides or None,
-            ):
-                if await _is_interrupted(ctx):
-                    for ev_chunk in await _flush_chunks():
-                        yield ev_chunk
-                    async for ev in _emit_interrupted(ctx, turn_id, f"step_{step}_stream"):
-                        yield ev
-                    return
+            async with aclosing(_stream_with_retry(ctx, messages, tools_schema)) as stream:
+                async for delta in stream:
+                    if await _is_interrupted(ctx):
+                        for ev_chunk in await _flush_chunks():
+                            yield ev_chunk
+                        async for ev in _emit_interrupted(ctx, turn_id, f"step_{step}_stream"):
+                            yield ev
+                        return
 
-                if delta.result is not None:
-                    for ev_chunk in await _flush_chunks():
-                        yield ev_chunk
-                    final_result = delta.result
-                    break
+                    if delta.result is not None:
+                        final_result = delta.result
+                        break
 
-                if delta.content_delta:
-                    pending_c.append(delta.content_delta)
-                if delta.reasoning_delta:
-                    pending_r.append(delta.reasoning_delta)
+                    if delta.content_delta:
+                        pending_c.append(delta.content_delta)
+                    if delta.reasoning_delta:
+                        pending_r.append(delta.reasoning_delta)
 
-                buffered_chars = sum(len(s) for s in pending_c) + sum(len(s) for s in pending_r)
-                if buffered_chars >= _CHUNK_CHAR_THRESHOLD or (
-                    buffered_chars > 0 and (time.monotonic() - last_flush) >= _CHUNK_TIME_THRESHOLD_S
-                ):
-                    for ev_chunk in await _flush_chunks():
-                        yield ev_chunk
+                    buffered_chars = sum(len(s) for s in pending_c) + sum(len(s) for s in pending_r)
+                    if buffered_chars >= _CHUNK_CHAR_THRESHOLD or (
+                        buffered_chars > 0 and (time.monotonic() - last_flush) >= _CHUNK_TIME_THRESHOLD_S
+                    ):
+                        for ev_chunk in await _flush_chunks():
+                            yield ev_chunk
 
             for ev_chunk in await _flush_chunks():
                 yield ev_chunk
+            if final_result is None:
+                raise LLMError(
+                    "Model stream ended without final LLMResult", kind="incomplete_stream"
+                )
+        except _LLMRetryInterrupted:
+            yield await _append_step_end(ctx, step, stopped=True)
+            async for ev in _emit_interrupted(ctx, turn_id, f"step_{step}_retry"):
+                yield ev
+            return
         except LLMError as exc:
+            for ev_chunk in await _flush_chunks():
+                yield ev_chunk
             ev_err = await _append_yield(
                 ctx,
                 AGENT_ERROR,
-                {"stage": "llm", "message": str(exc), "status_code": exc.status_code},
+                {
+                    "stage": "llm",
+                    "message": str(exc),
+                    "status_code": exc.status_code,
+                    "kind": exc.kind,
+                    "semantic_output_started": exc.semantic_output_started,
+                },
             )
             yield ev_err
             ev_step_end = await _append_yield(ctx, STEP_END, {"step": step, "stopped": True})
             yield ev_step_end
-            ev_end = await _append_yield(
-                ctx, TURN_END, {"turn_id": turn_id, "stop_reason": "error"}
-            )
-            yield ev_end
-            return
-
-        if final_result is None:
-            ev_err = await _append_yield(
-                ctx,
-                AGENT_ERROR,
-                {"stage": "llm", "message": "Model stream ended without final LLMResult"},
-            )
-            yield ev_err
             ev_end = await _append_yield(
                 ctx, TURN_END, {"turn_id": turn_id, "stop_reason": "error"}
             )
@@ -404,6 +469,14 @@ async def _run_steps(
             {
                 "content": final_result.content,
                 "reasoning": final_result.reasoning,
+                **(
+                    {
+                        "reasoning_content": final_result.reasoning,
+                        "reasoning_replay_source": replay_source,
+                    }
+                    if replay_source and final_result.reasoning
+                    else {}
+                ),
                 "tool_calls": [tc.to_openai_dict() for tc in final_result.tool_calls],
                 "finish_reason": final_result.finish_reason,
             },

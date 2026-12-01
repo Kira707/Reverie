@@ -91,12 +91,15 @@ def _default_model_factory(
             api_key=creds.api_key,
             model_id=creds.model_id,
             client=client,
+            profile=creds.profile if creds.model_capabilities else None,
         )
     return OpenAICompatibleAdapter(
         base_url=creds.base_url,
         api_key=creds.api_key,
         model_id=creds.model_id,
         client=client,
+        profile=creds.profile,
+        provider_id=creds.provider_id,
     )
 
 

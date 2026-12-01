@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 ProviderProtocol = Literal["openai", "anthropic"]
 ThinkingEffort = Literal["off", "low", "medium", "high"]
@@ -116,12 +116,28 @@ class QuotaOut(BaseModel):
     updated_at: datetime
 
 
+class ModelCapabilityOverride(BaseModel):
+    context_window: int | None = Field(default=None, gt=0, strict=True)
+    max_output_tokens: int | None = Field(default=None, gt=0, strict=True)
+    auto_compact_soft_tokens: int | None = Field(default=None, gt=0, strict=True)
+
+
+ModelCapabilities = dict[
+    Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)],
+    ModelCapabilityOverride,
+]
+_CAPABILITIES_INPUT = AliasChoices("model_capabilities", "model_capabilities_json")
+
+
 class ProviderCreate(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     protocol: ProviderProtocol = "openai"
     base_url: str = Field(min_length=8, max_length=512)
     api_key: str = Field(min_length=1, max_length=512)
     enabled_models: list[str] = Field(default_factory=list)
+    model_capabilities: ModelCapabilities = Field(
+        default_factory=dict, validation_alias=_CAPABILITIES_INPUT
+    )
     is_active: bool = True
 
 
@@ -131,6 +147,9 @@ class ProviderUpdate(BaseModel):
     base_url: str | None = Field(default=None, min_length=8, max_length=512)
     api_key: str | None = Field(default=None, min_length=1, max_length=512)
     enabled_models: list[str] | None = None
+    model_capabilities: ModelCapabilities | None = Field(
+        default=None, validation_alias=_CAPABILITIES_INPUT
+    )
     is_active: bool | None = None
 
 
@@ -141,6 +160,7 @@ class ProviderOut(BaseModel):
     base_url: str = ""
     masked_key: str | None = None
     enabled_models: list[str] = Field(default_factory=list)
+    model_capabilities: ModelCapabilities = Field(default_factory=dict)
     is_active: bool = True
     is_builtin: bool = False
     created_at: datetime | None = None
@@ -180,6 +200,9 @@ class ApiKeyCreate(BaseModel):
     api_key: str = Field(min_length=4, max_length=512)
     default_model: str = Field(default="", max_length=128)
     enabled_models: list[str] = Field(default_factory=list)
+    model_capabilities: ModelCapabilities = Field(
+        default_factory=dict, validation_alias=_CAPABILITIES_INPUT
+    )
     is_active: bool = True
 
 
@@ -190,6 +213,9 @@ class ApiKeyUpdate(BaseModel):
     api_key: str | None = Field(default=None, min_length=4, max_length=512)
     default_model: str | None = Field(default=None, max_length=128)
     enabled_models: list[str] | None = None
+    model_capabilities: ModelCapabilities | None = Field(
+        default=None, validation_alias=_CAPABILITIES_INPUT
+    )
     is_active: bool | None = None
 
 
@@ -202,6 +228,7 @@ class ApiKeyOut(BaseModel):
     masked_key: str
     default_model: str
     enabled_models: list[str] = Field(default_factory=list)
+    model_capabilities: ModelCapabilities = Field(default_factory=dict)
     is_active: bool
     created_at: datetime
     updated_at: datetime

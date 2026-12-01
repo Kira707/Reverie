@@ -4,13 +4,25 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from hashlib import sha256
 from typing import Any
 
 import httpx
 
+from ._streaming import http_response_error, is_json_object, stream_error, transport_error
 from .pricing import calculate_cost_usd
 from .profiles import ModelProfile, ParameterResolver, match_model_profile
 from .types import LLMDelta, LLMError, LLMResult, LLMToolCall, LLMUsage
+
+
+def _validate_tool_call(call: LLMToolCall, index: int) -> LLMToolCall:
+    if not call.name.strip() or not is_json_object(call.arguments):
+        raise LLMError(
+            f"Tool call at index {index} requires a name and complete JSON object arguments",
+            kind="invalid_tool_call",
+            semantic_output_started=True,
+        )
+    return call
 
 
 class ToolCallAccumulator:
@@ -21,7 +33,12 @@ class ToolCallAccumulator:
 
     def feed(self, deltas: list[dict[str, Any]]) -> None:
         for item in deltas:
-            idx = int(item.get("index", len(self._slots)))
+            try:
+                idx = int(item.get("index", len(self._slots)))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise LLMError("Invalid tool call index", kind="invalid_tool_call") from exc
+            if idx < 0:
+                raise LLMError("Invalid tool call index", kind="invalid_tool_call")
             slot = self._slots.setdefault(
                 idx, {"id": "", "name": "", "arguments": []}
             )
@@ -29,10 +46,16 @@ class ToolCallAccumulator:
                 slot["id"] = str(item["id"])
             fn = item.get("function")
             if isinstance(fn, dict):
-                if fn.get("name"):
-                    slot["name"] += str(fn["name"])
-                if fn.get("arguments"):
-                    slot["arguments"].append(str(fn["arguments"]))
+                for key in ("name", "arguments"):
+                    part = fn.get(key)
+                    if part is None:
+                        continue
+                    if not isinstance(part, str):
+                        raise LLMError(f"Invalid tool call {key}", kind="invalid_tool_call")
+                    if key == "name":
+                        slot["name"] += part
+                    else:
+                        slot["arguments"].append(part)
 
     def finalize(self) -> list[LLMToolCall]:
         calls: list[LLMToolCall] = []
@@ -40,13 +63,12 @@ class ToolCallAccumulator:
             slot = self._slots[idx]
             # Deterministic fallback ID when a provider omits tool_call.id.
             call_id = slot["id"] or f"call_{idx}"
-            calls.append(
-                LLMToolCall(
-                    id=call_id,
-                    name=slot["name"],
-                    arguments="".join(slot["arguments"]),
-                )
+            call = LLMToolCall(
+                id=call_id,
+                name=slot["name"],
+                arguments="".join(slot["arguments"]),
             )
+            calls.append(_validate_tool_call(call, idx))
         return calls
 
 
@@ -93,12 +115,21 @@ class OpenAICompatibleAdapter:
         client: httpx.AsyncClient | None = None,
         timeout_s: float = 120.0,
         default_overrides: dict[str, Any] | None = None,
+        profile: ModelProfile | None = None,
+        provider_id: str | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model_id = model_id
-        self._profile = match_model_profile(model_id)
-        self.context_window = self._profile.context_window
+        self.profile = profile or match_model_profile(model_id)
+        self.context_window = self.profile.context_window
+        lower_model = model_id.lower()
+        self.reasoning_replay_source: str | None = None
+        if "deepseek" in lower_model and (
+            self.profile.supports_reasoning or "deepseek-v4" in lower_model or "deepseek-flash" in lower_model
+        ):
+            route = json.dumps([provider_id, self._endpoint(), model_id])
+            self.reasoning_replay_source = sha256(route.encode("utf-8")).hexdigest()
         self._external_client = client
         self._timeout_s = timeout_s
         self._default_overrides = dict(default_overrides or {})
@@ -124,10 +155,25 @@ class OpenAICompatibleAdapter:
         overrides: dict[str, Any] | None,
     ) -> tuple[dict[str, Any], ModelProfile]:
         merged = {**self._default_overrides, **(overrides or {})}
-        resolved, _warnings, profile = ParameterResolver.resolve(self.model_id, merged)
+        resolved, _warnings, profile = ParameterResolver.resolve(
+            self.model_id, merged, profile=self.profile
+        )
+        thinking = resolved.get("thinking")
+        replay_reasoning = bool(
+            self.reasoning_replay_source
+            and tools
+            and profile.supports_tools
+            and not (isinstance(thinking, dict) and thinking.get("type") == "disabled")
+        )
+        wire_messages = [
+            {key: value for key, value in message.items() if key != "reasoning_content"}
+            if "reasoning_content" in message and (not replay_reasoning or message.get("role") != "assistant")
+            else message
+            for message in messages
+        ]
         payload: dict[str, Any] = {
             "model": self.model_id,
-            "messages": messages,
+            "messages": wire_messages,
             "stream": stream,
             **resolved,
         }
@@ -152,7 +198,8 @@ class OpenAICompatibleAdapter:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         acc = ToolCallAccumulator()
-        finish_reason = "stop"
+        finish_reason: str | None = None
+        semantic_started = False
         raw_usage: dict[str, Any] | None = None
         response_model = self.model_id
 
@@ -161,11 +208,7 @@ class OpenAICompatibleAdapter:
                 "POST", self._endpoint(), headers=self._headers(), json=payload
             ) as resp:
                 if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
-                    raise LLMError(
-                        f"Upstream LLM HTTP {resp.status_code}: {body}",
-                        status_code=resp.status_code,
-                    )
+                    raise await http_response_error(resp)
 
                 async for line in resp.aiter_lines():
                     if not line or line.startswith(":"):
@@ -178,7 +221,13 @@ class OpenAICompatibleAdapter:
                     try:
                         chunk = json.loads(raw_data)
                     except json.JSONDecodeError as exc:
-                        raise LLMError(f"Malformed SSE JSON chunk from upstream: {raw_data[:200]}") from exc
+                        raise LLMError(
+                            "Malformed OpenAI SSE JSON chunk", kind="incomplete_stream"
+                        ) from exc
+                    if not isinstance(chunk, dict):
+                        raise LLMError("Invalid OpenAI SSE chunk", kind="incomplete_stream")
+                    if chunk.get("error") is not None:
+                        raise stream_error(chunk["error"])
 
                     if chunk.get("model"):
                         response_model = str(chunk["model"])
@@ -188,40 +237,72 @@ class OpenAICompatibleAdapter:
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
+                    if not isinstance(choices, list) or not isinstance(choices[0], dict):
+                        raise LLMError("Invalid OpenAI SSE choices", kind="incomplete_stream")
                     choice = choices[0]
-                    if choice.get("finish_reason"):
-                        finish_reason = str(choice["finish_reason"])
+                    reason = choice.get("finish_reason")
+                    if isinstance(reason, str) and reason.strip():
+                        finish_reason = reason
 
                     delta = choice.get("delta") or {}
+                    if not isinstance(delta, dict):
+                        raise LLMError("Invalid OpenAI SSE delta", kind="incomplete_stream")
                     c_delta = str(delta.get("content") or "")
                     r_delta = str(
                         delta.get("reasoning_content") or delta.get("reasoning") or ""
                     )
-                    if delta.get("tool_calls"):
-                        acc.feed(delta["tool_calls"])
+                    tool_deltas = delta.get("tool_calls")
+                    if c_delta or r_delta or tool_deltas:
+                        semantic_started = True
+                    if tool_deltas:
+                        if not isinstance(tool_deltas, list) or not all(
+                            isinstance(item, dict) for item in tool_deltas
+                        ):
+                            raise LLMError("Malformed tool call delta", kind="invalid_tool_call")
+                        acc.feed(tool_deltas)
 
                     if c_delta:
                         content_parts.append(c_delta)
                     if r_delta:
                         reasoning_parts.append(r_delta)
-                    if c_delta or r_delta:
-                        yield LLMDelta(content_delta=c_delta, reasoning_delta=r_delta)
-        except httpx.HTTPError as exc:
-            raise LLMError(f"Upstream LLM transport error: {exc}") from exc
+                    if c_delta or r_delta or tool_deltas:
+                        yield LLMDelta(
+                            content_delta=c_delta, reasoning_delta=r_delta, tool_delta=bool(tool_deltas)
+                        )
+        except LLMError as exc:
+            exc.semantic_output_started |= semantic_started
+            raise
+        except (httpx.HTTPError, ConnectionError) as exc:
+            raise transport_error(exc, started=semantic_started) from exc
         finally:
             if owns_client:
                 await client.aclose()
 
+        if finish_reason is None:
+            raise LLMError(
+                "OpenAI stream ended without finish_reason",
+                kind="incomplete_stream",
+                semantic_output_started=semantic_started,
+            )
+
         content = "".join(content_parts)
         reasoning = "".join(reasoning_parts)
         tool_calls = acc.finalize()
+        if finish_reason == "tool_calls" and not tool_calls:
+            raise LLMError(
+                "OpenAI stream finished with tool_calls but no calls",
+                kind="invalid_tool_call",
+                semantic_output_started=semantic_started,
+            )
 
         # Reasoning-model empty content guard: surface truncation explicitly instead of silent empty text.
         if finish_reason == "length" and not content.strip() and not tool_calls:
             raise LLMError(
                 "Model stopped with finish_reason='length' and empty content "
                 "(output token budget likely exhausted by reasoning_content); "
-                "increase max_tokens or lower reasoning_effort."
+                "increase max_tokens or lower reasoning_effort.",
+                kind="length_exhausted",
+                semantic_output_started=semantic_started,
             )
 
         usage = _extract_usage(raw_usage, response_model, profile)
@@ -257,13 +338,10 @@ class OpenAICompatibleAdapter:
                 json=payload,
             )
             if resp.status_code >= 400:
-                raise LLMError(
-                    f"Upstream LLM HTTP {resp.status_code}: {resp.text[:500]}",
-                    status_code=resp.status_code,
-                )
+                raise await http_response_error(resp)
             data = resp.json()
-        except httpx.HTTPError as exc:
-            raise LLMError(f"Upstream LLM transport error: {exc}") from exc
+        except (httpx.HTTPError, ConnectionError) as exc:
+            raise transport_error(exc) from exc
         finally:
             if owns_client:
                 await client.aclose()
@@ -274,19 +352,23 @@ class OpenAICompatibleAdapter:
         content = str(msg.get("content") or "")
         reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
         raw_calls = msg.get("tool_calls") or []
-        tool_calls = [
-            LLMToolCall(
+        tool_calls = []
+        for i, tc in enumerate(raw_calls):
+            function = tc.get("function") or {}
+            name = function.get("name")
+            arguments = function.get("arguments")
+            call = LLMToolCall(
                 id=str(tc.get("id") or f"call_{i}"),
-                name=str((tc.get("function") or {}).get("name") or ""),
-                arguments=str((tc.get("function") or {}).get("arguments") or "{}"),
+                name=name if isinstance(name, str) else "",
+                arguments=arguments if isinstance(arguments, str) else "",
             )
-            for i, tc in enumerate(raw_calls)
-        ]
+            tool_calls.append(_validate_tool_call(call, i))
 
         if finish_reason == "length" and not content.strip() and not tool_calls:
             raise LLMError(
                 "Model stopped with finish_reason='length' and empty content "
-                "(output token budget exhausted)."
+                "(output token budget exhausted).",
+                kind="length_exhausted",
             )
 
         response_model = str(data.get("model") or self.model_id)

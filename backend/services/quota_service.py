@@ -6,7 +6,7 @@ import ipaddress
 import secrets
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal
@@ -36,6 +36,7 @@ from backend.core.security import (
     verify_password,
 )
 from backend.models import InviteCode, User, UserApiKey, UserQuota
+from backend.reverie_runtime.llm.profiles import ModelProfile, match_model_profile
 from backend.reverie_runtime.tools.builtin.web import SSRFSafeAsyncHTTPTransport
 from backend.schemas.auth import (
     ApiKeyCreate,
@@ -45,6 +46,7 @@ from backend.schemas.auth import (
     DiscoverModelsRequest,
     DiscoverModelsResponse,
     InviteCodeCreate,
+    ModelCapabilities,
     ProfileUpdate,
     ProviderCreate,
     ProviderOut,
@@ -106,6 +108,27 @@ class ResolvedLLMCredentials:
     is_byok: bool
     protocol: Literal["openai", "anthropic"] = "openai"
     provider_id: str = PLATFORM_PROVIDER_ID
+    model_capabilities: dict[str, Any] = field(default_factory=dict)
+    profile: ModelProfile = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "profile", match_model_profile(self.model_id, self.model_capabilities))
+
+    @property
+    def context_window(self) -> int:
+        return self.profile.context_window
+
+
+def _dump_model_capabilities(capabilities: ModelCapabilities) -> dict[str, object]:
+    return {
+        model_id: capability.model_dump(exclude_none=True)
+        for model_id, capability in capabilities.items()
+    }
+
+
+def _model_capabilities(record: UserApiKey, model_id: str) -> dict[str, Any]:
+    capabilities = (record.model_capabilities_json or {}).get(model_id)
+    return capabilities if isinstance(capabilities, dict) else {}
 
 
 class QuotaService:
@@ -343,6 +366,7 @@ class QuotaService:
             base_url=record.base_url,
             masked_key=mask_api_key(plaintext),
             enabled_models=models,
+            model_capabilities=record.model_capabilities_json or {},
             is_active=record.is_active,
             is_builtin=False,
             created_at=record.created_at,
@@ -393,6 +417,7 @@ class QuotaService:
             encrypted_key=encrypted,
             default_model=models[0] if models else "",
             enabled_models_json=models,
+            model_capabilities_json=_dump_model_capabilities(payload.model_capabilities),
             is_active=payload.is_active,
         )
         db.add(record)
@@ -421,6 +446,8 @@ class QuotaService:
             models = _clean_models(payload.enabled_models)
             record.enabled_models_json = models
             record.default_model = models[0] if models else ""
+        if payload.model_capabilities is not None:
+            record.model_capabilities_json = _dump_model_capabilities(payload.model_capabilities)
         if payload.is_active is not None:
             record.is_active = payload.is_active
         if payload.api_key is not None:
@@ -571,6 +598,7 @@ class QuotaService:
             masked_key=mask_api_key(plaintext),
             default_model=record.default_model or (models[0] if models else ""),
             enabled_models=models,
+            model_capabilities=record.model_capabilities_json or {},
             is_active=record.is_active,
             created_at=record.created_at,
             updated_at=record.updated_at,
@@ -605,6 +633,7 @@ class QuotaService:
             encrypted_key=encrypted,
             default_model=payload.default_model.strip() or (models[0] if models else ""),
             enabled_models_json=models,
+            model_capabilities_json=_dump_model_capabilities(payload.model_capabilities),
             is_active=payload.is_active,
         )
         db.add(record)
@@ -634,6 +663,8 @@ class QuotaService:
             record.enabled_models_json = _clean_models(
                 list(record.enabled_models_json or []), fallback=record.default_model
             )
+        if payload.model_capabilities is not None:
+            record.model_capabilities_json = _dump_model_capabilities(payload.model_capabilities)
         if payload.is_active is not None:
             record.is_active = payload.is_active
         if payload.api_key is not None:
@@ -666,7 +697,49 @@ class QuotaService:
         user_preferences: dict[str, Any] | None = None,
     ) -> ResolvedLLMCredentials:
         """Resolve exact (provider, model_id, protocol) deterministically without hidden routing."""
-        chosen_model = (model_id or model_override or "").strip()
+        record, requested_model = await self._resolve_model_route(
+            db,
+            user_id,
+            provider_id=provider_id,
+            model_id=model_id or model_override,
+            api_key_id=api_key_id,
+            user_preferences=user_preferences,
+        )
+        if record is None:
+            return await self._resolve_platform_credentials(db, user_id, requested_model)
+        return self._creds_from_provider(record, requested_model)
+
+    async def resolve_model_profile(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        *,
+        provider_id: str | None = None,
+        model_id: str | None = None,
+        user_preferences: dict[str, Any] | None = None,
+    ) -> tuple[str, str, ModelProfile]:
+        """Read the selected route's capabilities without decrypting keys or checking quota."""
+        record, requested_model = await self._resolve_model_route(
+            db, user_id, provider_id=provider_id, model_id=model_id, user_preferences=user_preferences
+        )
+        if record is None:
+            final_model = self._platform_model_id(requested_model)
+            return PLATFORM_PROVIDER_ID, final_model, match_model_profile(final_model)
+        final_model = self._provider_model_id(record, requested_model)
+        profile = match_model_profile(final_model, _model_capabilities(record, final_model))
+        return str(record.id), final_model, profile
+
+    async def _resolve_model_route(
+        self,
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        *,
+        provider_id: str | None = None,
+        model_id: str | None = None,
+        api_key_id: uuid.UUID | None = None,
+        user_preferences: dict[str, Any] | None = None,
+    ) -> tuple[UserApiKey | None, str]:
+        chosen_model = (model_id or "").strip()
         chosen_provider = (provider_id or "").strip()
         if not chosen_provider and api_key_id is not None:
             chosen_provider = str(api_key_id)
@@ -681,7 +754,7 @@ class QuotaService:
 
         # 1. Explicit platform built-in experience provider.
         if chosen_provider == PLATFORM_PROVIDER_ID:
-            return await self._resolve_platform_credentials(db, user_id, chosen_model)
+            return None, chosen_model
 
         # 2. Explicit custom provider UUID.
         if chosen_provider:
@@ -694,12 +767,12 @@ class QuotaService:
                 raise NotFoundError("Requested model provider not found")
             if not record.is_active:
                 raise ValidationError(f"Model provider '{record.label}' is disabled")
-            return self._creds_from_provider(record, chosen_model)
+            return record, chosen_model
 
         # 3. No provider specified anywhere: prefer built-in platform if configured;
         # otherwise use user's active custom provider if available.
         if self._settings.default_llm_base_url and self._settings.default_llm_api_key:
-            return await self._resolve_platform_credentials(db, user_id, chosen_model)
+            return None, chosen_model
 
         stmt = (
             select(UserApiKey)
@@ -709,21 +782,26 @@ class QuotaService:
         )
         fallback_rec = (await db.execute(stmt)).scalar_one_or_none()
         if fallback_rec is not None:
-            return self._creds_from_provider(fallback_rec, chosen_model)
+            return fallback_rec, chosen_model
 
         raise ValidationError(
             "未配置可用模型服务，请先在模型设置中添加自定义服务商或启用内置体验模型。"
         )
 
-    def _creds_from_provider(
-        self, record: UserApiKey, requested_model: str
-    ) -> ResolvedLLMCredentials:
+    @staticmethod
+    def _provider_model_id(record: UserApiKey, requested_model: str) -> str:
         models = _clean_models(list(record.enabled_models_json or []), fallback=record.default_model)
         final_model = requested_model or (models[0] if models else record.default_model)
         if not final_model:
             raise ValidationError(
                 f"模型服务 '{record.label}' 未启用任何模型，请先拉取或手动添加模型 ID。"
             )
+        return final_model
+
+    def _creds_from_provider(
+        self, record: UserApiKey, requested_model: str
+    ) -> ResolvedLLMCredentials:
+        final_model = self._provider_model_id(record, requested_model)
         proto: ProviderProtocol = (
             "anthropic" if record.protocol == "anthropic" else "openai"
         )
@@ -734,7 +812,12 @@ class QuotaService:
             is_byok=True,
             protocol=proto,
             provider_id=str(record.id),
+            model_capabilities=_model_capabilities(record, final_model),
         )
+
+    def _platform_model_id(self, requested_model: str) -> str:
+        allowed = self._settings.platform_models
+        return requested_model or (allowed[0] if allowed else self._settings.default_llm_model)
 
     async def _resolve_platform_credentials(
         self, db: AsyncSession, user_id: uuid.UUID, requested_model: str
@@ -742,12 +825,10 @@ class QuotaService:
         await self.check_trial_quota(db, user_id)
         if not self._settings.default_llm_base_url or not self._settings.default_llm_api_key:
             raise ValidationError("当前未配置内置体验模型服务，请在设置中添加自定义模型服务。")
-        allowed = self._settings.platform_models
-        final_model = requested_model or (allowed[0] if allowed else self._settings.default_llm_model)
         return ResolvedLLMCredentials(
             base_url=self._settings.default_llm_base_url,
             api_key=self._settings.default_llm_api_key,
-            model_id=final_model,
+            model_id=self._platform_model_id(requested_model),
             is_byok=False,
             protocol=self._settings.default_llm_protocol,
             provider_id=PLATFORM_PROVIDER_ID,

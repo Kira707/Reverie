@@ -13,8 +13,11 @@
   "profiles": [
     {
       "pattern": "deepseek-v4.1-flash",
-      "context_window": 128000,
-      "max_output_tokens": 16384,
+      "context_window": 1000000,
+      "max_output_tokens": 32768,
+      "default_request_output_tokens": 16384,
+      "auto_compact_soft_tokens": 256000,
+      "auto_compact_target_tokens": 192000,
       "supports_tools": true,
       "supports_reasoning": true,
       "token_limit_key": "max_tokens",

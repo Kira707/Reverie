@@ -188,6 +188,8 @@ class SessionStatusOut(BaseModel):
     provider_id: str | None = None
     model_id: str | None = None
     thinking_effort: ThinkingEffort | None = None
+    context_window: int
+    auto_compact_soft_tokens: int
     context: ContextTelemetryOut
     session_usage: SessionUsageSummary
     quota: QuotaOut

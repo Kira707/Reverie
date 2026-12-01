@@ -40,7 +40,7 @@ def _parse_sse(raw: str) -> list[dict[str, Any]]:
 class _RecordingModel:
     def __init__(self, steps: list[LLMResult], creds: ResolvedLLMCredentials, log_sink: list[dict[str, Any]]) -> None:
         self.model_id = creds.model_id
-        self.context_window = 128000
+        self.context_window = creds.context_window
         self._steps = steps
         self._creds = creds
         self._sink = log_sink
@@ -56,6 +56,8 @@ class _RecordingModel:
                 "provider_id": self._creds.provider_id,
                 "protocol": self._creds.protocol,
                 "model_id": self._creds.model_id,
+                "context_window": self.context_window,
+                "max_output_tokens": self._creds.profile.max_output_tokens,
                 "overrides": dict(overrides or {}),
                 "system": messages[0]["content"] if messages and messages[0]["role"] == "system" else "",
             }
@@ -86,10 +88,13 @@ async def test_anthropic_adapter_streaming_thinking_and_cache() -> None:
                 'data: {"type":"message_start","message":{"model":"claude-3-7-sonnet","usage":{"input_tokens":100,"cache_read_input_tokens":400,"output_tokens":0}}}',
                 'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
                 'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Step-by-step"}}',
+                'data: {"type":"content_block_stop","index":0}',
                 'data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}',
                 'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello Anthropic!"}}',
+                'data: {"type":"content_block_stop","index":1}',
                 'data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_1","name":"read","input":{}}}',
                 'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"a.md\\"}"}}',
+                'data: {"type":"content_block_stop","index":2}',
                 'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":35}}',
                 'data: {"type":"message_stop"}',
             ]
@@ -268,6 +273,13 @@ async def test_v2_product_refactor_full_gateway_flow(tmp_path: Path) -> None:
                     "base_url": "https://relay.example.com",
                     "api_key": "sk-ant-secret-9988",
                     "enabled_models": ["claude-3-7-sonnet", "claude-3-5-haiku"],
+                    "model_capabilities": {
+                        "claude-3-7-sonnet": {
+                            "context_window": 700000,
+                            "max_output_tokens": 12000,
+                            "auto_compact_soft_tokens": 400000,
+                        },
+                    },
                 },
             )
             assert r_add_p.status_code == 201
@@ -275,6 +287,28 @@ async def test_v2_product_refactor_full_gateway_flow(tmp_path: Path) -> None:
             assert r_add_p.json()["protocol"] == "anthropic"
             assert r_add_p.json()["masked_key"] == "sk-...9988"
             assert "secret" not in r_add_p.text
+            assert r_add_p.json()["model_capabilities"]["claude-3-7-sonnet"]["context_window"] == 700000
+            custom_capabilities = {
+                "claude-3-7-sonnet": {
+                    "context_window": 800000,
+                    "max_output_tokens": 14000,
+                    "auto_compact_soft_tokens": 420000,
+                },
+            }
+            r_update = await client.patch(
+                f"/api/providers/{custom_pid}",
+                headers=headers,
+                json={"model_capabilities_json": custom_capabilities},
+            )
+            assert r_update.status_code == 200
+            assert r_update.json()["model_capabilities"] == custom_capabilities
+            providers = (await client.get("/api/providers")).json()["providers"]
+            assert next(p for p in providers if p["id"] == custom_pid)["model_capabilities"] == custom_capabilities
+            invalid = await client.patch(
+                f"/api/providers/{custom_pid}", headers=headers,
+                json={"model_capabilities": {"claude-3-7-sonnet": {"context_window": -1}}},
+            )
+            assert invalid.status_code == 422
 
             # Proxy model discovery using mocked app http_client
             orig_client = app.state.http_client
@@ -347,6 +381,8 @@ async def test_v2_product_refactor_full_gateway_flow(tmp_path: Path) -> None:
             assert recorded_calls[1]["provider_id"] == custom_pid
             assert recorded_calls[1]["protocol"] == "anthropic"
             assert recorded_calls[1]["model_id"] == "claude-3-7-sonnet"
+            assert recorded_calls[1]["context_window"] == 800000
+            assert recorded_calls[1]["max_output_tokens"] == 14000
             assert recorded_calls[1]["overrides"] == {"thinking_effort": "high"}
 
             # --- 4. Passive & Active Mode Collaboration ---
@@ -477,9 +513,14 @@ async def test_v2_product_refactor_full_gateway_flow(tmp_path: Path) -> None:
             assert r_status.status_code == 200
             st = r_status.json()
             assert st["context"]["used_tokens"] > 0
-            assert st["context"]["limit_tokens"] > 0
+            assert st["context"]["limit_tokens"] == st["context_window"] == 800000
+            assert st["auto_compact_soft_tokens"] == 420000
             assert 0.0 <= st["context"]["cache_hit_rate"] <= 1.0
             assert st["quota"]["quota_usd_limit"] == pytest.approx(10.0)
+            assert (await client.get(f"/api/sessions/{qs_sid}/prompt-view")).json()["context_window"] == 800000
+            platform_status = (await client.get(f"/api/sessions/{s2_id}/status")).json()
+            assert platform_status["context"]["limit_tokens"] == platform_status["context_window"] == 1000000
+            assert platform_status["auto_compact_soft_tokens"] == 256000
 
             r_turns = await client.get(f"/api/sessions/{qs_sid}/turns")
             assert r_turns.status_code == 200

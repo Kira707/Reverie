@@ -107,6 +107,7 @@ def _project(
     *,
     tools_schema: list[dict[str, Any]] | None = None,
     skills_catalogue: str | None = None,
+    reasoning_replay_source: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Single-pass projection returning both LLM ``messages`` and Inspector ``blocks``."""
     active = _filter_rolled_back(log)
@@ -260,6 +261,14 @@ def _project(
                 assistant_msg["tool_calls"] = norm_calls
             else:
                 assistant_msg["content"] = content_str
+            reasoning = ev.data.get("reasoning_content")
+            if (
+                reasoning_replay_source
+                and ev.data.get("reasoning_replay_source") == reasoning_replay_source
+                and isinstance(reasoning, str)
+                and reasoning
+            ):
+                assistant_msg["reasoning_content"] = reasoning
             messages.append(assistant_msg)
 
             block_text = content_str
@@ -318,9 +327,11 @@ def _project(
     return messages, blocks
 
 
-def derive_messages(log: Sequence[SessionEvent]) -> list[dict[str, Any]]:
+def derive_messages(
+    log: Sequence[SessionEvent], *, reasoning_replay_source: str | None = None
+) -> list[dict[str, Any]]:
     """Pure function projecting an append-only event log into OpenAI-compatible ``messages``."""
-    messages, _ = _project(log)
+    messages, _ = _project(log, reasoning_replay_source=reasoning_replay_source)
     return messages
 
 

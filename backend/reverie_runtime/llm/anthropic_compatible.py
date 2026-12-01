@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from ._streaming import http_response_error, is_json_object, stream_error, transport_error
 from .pricing import calculate_cost_usd
 from .profiles import ModelProfile, match_model_profile
 from .types import LLMDelta, LLMError, LLMResult, LLMToolCall, LLMUsage
@@ -163,12 +164,14 @@ class AnthropicCompatibleAdapter:
         client: httpx.AsyncClient | None = None,
         timeout_s: float = 120.0,
         default_overrides: dict[str, Any] | None = None,
+        profile: ModelProfile | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model_id = model_id
-        self._profile = match_model_profile(model_id)
-        self.context_window = self._profile.context_window
+        self.profile = profile or match_model_profile(model_id)
+        self.context_window = self.profile.context_window
+        self._explicit_output_limit = profile.max_output_tokens if profile is not None else None
         self._external_client = client
         self._timeout_s = timeout_s
         self._default_overrides = dict(default_overrides or {})
@@ -200,14 +203,18 @@ class AnthropicCompatibleAdapter:
         fallback_max_tokens: int | None = None,
     ) -> tuple[dict[str, Any], ModelProfile]:
         merged = {**self._default_overrides, **(overrides or {})}
-        profile = match_model_profile(self.model_id)
+        profile = self.profile
         system_prompt, anthropic_msgs = _convert_messages(messages)
 
         # Anthropic /v1/messages requires max_tokens; use model default unless internally specified.
-        max_tokens = int(
-            fallback_max_tokens
-            or merged.get("max_tokens")
-            or min(8192, profile.max_output_tokens)
+        max_tokens = min(
+            profile.max_output_tokens,
+            int(
+                fallback_max_tokens
+                or merged.get("max_tokens")
+                or profile.default_request_output_tokens
+                or 8192
+            ),
         )
         payload: dict[str, Any] = {
             "model": self.model_id,
@@ -223,13 +230,14 @@ class AnthropicCompatibleAdapter:
         ).strip().lower()
         if effort in _THINKING_BUDGETS:
             budget = _THINKING_BUDGETS[effort]
-            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
-            # Anthropic requires max_tokens strictly greater than thinking.budget_tokens.
-            if payload["max_tokens"] <= budget:
-                payload["max_tokens"] = min(
-                    max(budget + 4096, profile.max_output_tokens),
-                    max(budget + 4096, 32768),
-                )
+            if self._explicit_output_limit is not None:
+                budget = min(budget, self._explicit_output_limit - 1)
+            if budget >= 1024:
+                payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                # Messages requires max_tokens to exceed thinking.budget_tokens.
+                if max_tokens <= budget:
+                    expanded = max(budget + 4096, min(profile.max_output_tokens, 32768))
+                    payload["max_tokens"] = min(expanded, self._explicit_output_limit or expanded)
 
         anth_tools = _convert_tools(tools)
         if anth_tools and profile.supports_tools:
@@ -251,7 +259,11 @@ class AnthropicCompatibleAdapter:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         tool_slots: dict[int, dict[str, Any]] = {}
-        finish_reason = "stop"
+        open_blocks: dict[int, str] = {}
+        seen_blocks: set[int] = set()
+        stop_reason: str | None = None
+        message_stopped = False
+        semantic_started = False
         usage_acc: dict[str, Any] = {}
         response_model = self.model_id
 
@@ -260,24 +272,24 @@ class AnthropicCompatibleAdapter:
                 "POST", self._endpoint(), headers=self._headers(stream=True), json=payload
             ) as resp:
                 if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
-                    raise LLMError(
-                        f"Upstream LLM HTTP {resp.status_code}: {body}",
-                        status_code=resp.status_code,
-                    )
+                    raise await http_response_error(resp)
 
                 async for line in resp.aiter_lines():
                     if not line or line.startswith(":") or not line.startswith("data:"):
                         continue
                     raw_data = line[5:].strip()
-                    if not raw_data or raw_data == "[DONE]":
+                    if raw_data == "[DONE]":
                         break
+                    if not raw_data:
+                        continue
                     try:
                         evt = json.loads(raw_data)
                     except json.JSONDecodeError as exc:
                         raise LLMError(
-                            f"Malformed Anthropic SSE JSON chunk: {raw_data[:200]}"
+                            "Malformed Anthropic SSE JSON chunk", kind="incomplete_stream"
                         ) from exc
+                    if not isinstance(evt, dict):
+                        raise LLMError("Invalid Anthropic SSE chunk", kind="incomplete_stream")
 
                     ev_type = str(evt.get("type") or "")
                     if ev_type == "message_start":
@@ -287,70 +299,140 @@ class AnthropicCompatibleAdapter:
                         if isinstance(msg.get("usage"), dict):
                             usage_acc.update(msg["usage"])
                     elif ev_type == "content_block_start":
-                        idx = int(evt.get("index") or 0)
+                        idx = evt.get("index")
+                        if type(idx) is not int or idx < 0 or idx in seen_blocks or stop_reason:
+                            raise LLMError("Invalid Anthropic block start", kind="incomplete_stream")
                         block = evt.get("content_block") or {}
-                        if block.get("type") == "tool_use":
-                            init_input = block.get("input")
-                            buf = (
-                                [json.dumps(init_input, ensure_ascii=False)]
-                                if isinstance(init_input, dict) and init_input
-                                else []
-                            )
+                        if not isinstance(block, dict) or not block.get("type"):
+                            raise LLMError("Invalid Anthropic block", kind="incomplete_stream")
+                        block_type = str(block.get("type") or "")
+                        open_blocks[idx] = block_type
+                        seen_blocks.add(idx)
+                        if block_type == "tool_use":
+                            semantic_started = True
                             tool_slots[idx] = {
                                 "id": str(block.get("id") or f"call_{idx}"),
-                                "name": str(block.get("name") or ""),
-                                "parts": buf,
+                                "name": block.get("name"),
+                                "input": block.get("input", {}),
+                                "parts": [],
                             }
+                            yield LLMDelta(tool_delta=True)
+                        elif block_type == "text" and (text := str(block.get("text") or "")):
+                            semantic_started = True
+                            content_parts.append(text)
+                            yield LLMDelta(content_delta=text)
+                        elif block_type == "thinking" and (thinking := str(block.get("thinking") or "")):
+                            semantic_started = True
+                            reasoning_parts.append(thinking)
+                            yield LLMDelta(reasoning_delta=thinking)
+                        elif block_type == "redacted_thinking" or block_type.endswith("_tool_use"):
+                            semantic_started = True
                     elif ev_type == "content_block_delta":
-                        idx = int(evt.get("index") or 0)
+                        idx = evt.get("index")
+                        if type(idx) is not int or idx not in open_blocks:
+                            raise LLMError("Delta for unopened Anthropic block", kind="incomplete_stream")
                         delta = evt.get("delta") or {}
+                        if not isinstance(delta, dict):
+                            raise LLMError("Invalid Anthropic block delta", kind="incomplete_stream")
                         d_type = str(delta.get("type") or "")
+                        if open_blocks[idx] == "tool_use" and d_type != "input_json_delta":
+                            raise LLMError("Invalid Anthropic tool block delta", kind="incomplete_stream")
                         if d_type == "text_delta":
                             text = str(delta.get("text") or "")
                             if text:
+                                semantic_started = True
                                 content_parts.append(text)
                                 yield LLMDelta(content_delta=text)
                         elif d_type == "thinking_delta":
                             thinking = str(delta.get("thinking") or "")
                             if thinking:
+                                semantic_started = True
                                 reasoning_parts.append(thinking)
                                 yield LLMDelta(reasoning_delta=thinking)
                         elif d_type == "input_json_delta":
                             slot = tool_slots.get(idx)
                             if slot is not None:
-                                partial = str(delta.get("partial_json") or "")
-                                if partial:
-                                    slot["parts"].append(partial)
+                                partial = delta.get("partial_json")
+                                if not isinstance(partial, str):
+                                    raise LLMError(
+                                        "Invalid Anthropic tool input delta", kind="incomplete_stream"
+                                    )
+                                slot["parts"].append(partial)
+                    elif ev_type == "content_block_stop":
+                        idx = evt.get("index")
+                        if type(idx) is not int or idx not in open_blocks:
+                            raise LLMError("Stop for unopened Anthropic block", kind="incomplete_stream")
+                        del open_blocks[idx]
                     elif ev_type == "message_delta":
                         delta = evt.get("delta") or {}
-                        if delta.get("stop_reason"):
-                            finish_reason = _map_stop_reason(str(delta["stop_reason"]))
+                        if not isinstance(delta, dict):
+                            raise LLMError("Invalid Anthropic message delta", kind="incomplete_stream")
+                        reason = delta.get("stop_reason")
+                        if isinstance(reason, str) and reason.strip():
+                            if open_blocks:
+                                raise LLMError(
+                                    "Anthropic message_delta arrived before all blocks closed",
+                                    kind="incomplete_stream",
+                                )
+                            stop_reason = reason
                         if isinstance(evt.get("usage"), dict):
                             usage_acc.update(evt["usage"])
+                    elif ev_type == "message_stop":
+                        message_stopped = True
+                        break
                     elif ev_type == "error":
-                        err = evt.get("error") or {}
-                        raise LLMError(str(err.get("message") or evt))
-        except httpx.HTTPError as exc:
-            raise LLMError(f"Upstream LLM transport error: {exc}") from exc
+                        raise stream_error(evt.get("error") or evt)
+        except LLMError as exc:
+            exc.semantic_output_started |= semantic_started
+            raise
+        except (httpx.HTTPError, ConnectionError) as exc:
+            raise transport_error(exc, started=semantic_started) from exc
         finally:
             if owns_client:
                 await client.aclose()
 
+        if stop_reason is None or not message_stopped or open_blocks:
+            raise LLMError(
+                "Anthropic stream ended without stop_reason, message_stop, or all blocks closed",
+                kind="incomplete_stream",
+                semantic_output_started=semantic_started,
+            )
+
         content = "".join(content_parts)
         reasoning = "".join(reasoning_parts)
-        tool_calls = [
-            LLMToolCall(
-                id=slot["id"],
-                name=slot["name"],
-                arguments="".join(slot["parts"]) or "{}",
-            )
-            for _idx, slot in sorted(tool_slots.items())
-        ]
+        tool_calls: list[LLMToolCall] = []
+        for idx, slot in sorted(tool_slots.items()):
+            parts = slot["parts"]
+            initial_input = slot["input"]
+            name = slot["name"]
+            arguments = "".join(parts) if parts else json.dumps(initial_input, ensure_ascii=False)
+            if (
+                not isinstance(name, str)
+                or not name.strip()
+                or not isinstance(initial_input, dict)
+                or (parts and initial_input)
+                or not is_json_object(arguments)
+            ):
+                raise LLMError(
+                    f"Anthropic tool block at index {idx} requires a name and complete JSON object input",
+                    kind="incomplete_stream",
+                    semantic_output_started=True,
+                )
+            tool_calls.append(LLMToolCall(id=slot["id"], name=name, arguments=arguments))
 
+        finish_reason = _map_stop_reason(stop_reason)
+        if finish_reason == "tool_calls" and not tool_calls:
+            raise LLMError(
+                "Anthropic stream stopped for tool_use without a tool block",
+                kind="incomplete_stream",
+                semantic_output_started=semantic_started,
+            )
         if finish_reason == "length" and not content.strip() and not tool_calls:
             raise LLMError(
                 "Model stopped with finish_reason='length' and empty content "
-                "(output token budget exhausted by thinking)."
+                "(output token budget exhausted by thinking).",
+                kind="length_exhausted",
+                semantic_output_started=semantic_started,
             )
 
         usage = _extract_anthropic_usage(usage_acc or None, response_model, profile)
@@ -386,13 +468,10 @@ class AnthropicCompatibleAdapter:
                 json=payload,
             )
             if resp.status_code >= 400:
-                raise LLMError(
-                    f"Upstream LLM HTTP {resp.status_code}: {resp.text[:500]}",
-                    status_code=resp.status_code,
-                )
+                raise await http_response_error(resp)
             data = resp.json()
-        except httpx.HTTPError as exc:
-            raise LLMError(f"Upstream LLM transport error: {exc}") from exc
+        except (httpx.HTTPError, ConnectionError) as exc:
+            raise transport_error(exc) from exc
         finally:
             if owns_client:
                 await client.aclose()
@@ -421,7 +500,8 @@ class AnthropicCompatibleAdapter:
         if finish_reason == "length" and not content.strip() and not tool_calls:
             raise LLMError(
                 "Model stopped with finish_reason='length' and empty content "
-                "(output token budget exhausted)."
+                "(output token budget exhausted).",
+                kind="length_exhausted",
             )
 
         response_model = str(data.get("model") or self.model_id)

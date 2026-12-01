@@ -20,6 +20,7 @@ from ..events import (
     USER_MESSAGE,
     SessionEvent,
 )
+from ..llm.profiles import DEFAULT_AUTO_COMPACT_THRESHOLD
 from .projection import (
     _filter_rolled_back,
     derive_messages,
@@ -127,15 +128,16 @@ def should_auto_compact(
     log: Sequence[SessionEvent],
     context_window: int,
     *,
-    threshold: float = 0.80,
+    threshold: float = DEFAULT_AUTO_COMPACT_THRESHOLD,
     min_net_gain: int = 800,
+    soft_tokens: int | None = None,
 ) -> bool:
     """Return True when real prompt_tokens crossed threshold AND meaningful savings exist."""
     if context_window <= 0:
         return False
     active = _filter_rolled_back(log)
     prompt_tokens = _latest_prompt_tokens(active)
-    if prompt_tokens < int(context_window * threshold):
+    if prompt_tokens < (soft_tokens if soft_tokens is not None else int(context_window * threshold)):
         return False
 
     covers_to_seq, existing_pruned, _ = _latest_baseline(active)
@@ -209,7 +211,7 @@ async def compact_session(
     *,
     keep_hint: str = "",
     force: bool = False,
-    threshold: float = 0.80,
+    threshold: float | None = None,
     min_net_gain: int = 800,
 ) -> CompactionResult:
     """Execute Cache-Aware compaction: L1 batch prune first, escalating to L2 rolling summary."""
@@ -220,11 +222,15 @@ async def compact_session(
 
     log = await ctx.store.read(ctx.session_id)
     active = _filter_rolled_back(log)
+    profile = getattr(ctx.model, "profile", None) if threshold is None else None
+    threshold = threshold if threshold is not None else DEFAULT_AUTO_COMPACT_THRESHOLD
+    soft_tokens = profile.auto_compact_soft_tokens if profile is not None else None
     if not force and not should_auto_compact(
         active,
         ctx.model.context_window,
         threshold=threshold,
         min_net_gain=min_net_gain,
+        soft_tokens=soft_tokens,
     ):
         return CompactionResult(compacted=False)
 
@@ -250,7 +256,9 @@ async def compact_session(
     )
     merged_pruned = {**existing_pruned, **l1_new}
     prompt_tokens = _latest_prompt_tokens(active)
-    target_tokens = int(ctx.model.context_window * max(0.5, threshold - 0.10))
+    target_tokens = profile.auto_compact_target_tokens if profile is not None else None
+    if target_tokens is None:
+        target_tokens = int(ctx.model.context_window * max(0.5, threshold - 0.10))
 
     use_l1_only = (
         bool(l1_new)

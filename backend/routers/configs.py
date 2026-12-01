@@ -141,6 +141,7 @@ async def create_provider(
     db: AsyncSession = Depends(get_db),
     quota_service: QuotaService = Depends(get_quota_service),
 ) -> ProviderOut:
+    """Create a provider with optional token capability overrides per model ID."""
     return await quota_service.create_provider(db, user.id, payload)
 
 
@@ -165,6 +166,7 @@ async def update_provider(
     db: AsyncSession = Depends(get_db),
     quota_service: QuotaService = Depends(get_quota_service),
 ) -> ProviderOut:
+    """Update a provider. A supplied model capability map replaces the stored map."""
     return await quota_service.update_provider(db, user.id, provider_id, payload)
 
 
