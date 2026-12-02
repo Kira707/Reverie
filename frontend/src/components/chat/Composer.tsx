@@ -1,17 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
+  Check,
   ListChecks,
   Paperclip,
   Plus,
+  ShieldAlert,
+  ShieldCheck,
   Square,
   Target,
   X,
+  Zap,
 } from 'lucide-react';
 import { useProjectStore } from '@/stores/projectStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useUiStore } from '@/stores/uiStore';
-import type { ExecutionMode } from '@/types/api';
+import type { ApprovalMode, ExecutionMode } from '@/types/api';
 import type { ContextWaterline } from '@/types/ui';
 import { ModelSelectorPopover } from './ModelSelectorPopover';
 import { StatusRingPopover } from './StatusRingPopover';
@@ -20,6 +24,40 @@ interface ComposerProps {
   projectId: string | null;
   waterline: ContextWaterline;
 }
+
+const APPROVAL_MODE_OPTIONS: Array<{
+  id: ApprovalMode;
+  shortLabel: string;
+  label: string;
+  desc: string;
+  icon: typeof ShieldCheck;
+  color: string;
+}> = [
+  {
+    id: 'confirm_mutations',
+    shortLabel: '每次确认',
+    label: '每次确认',
+    desc: '文件写入与命令执行前均暂停等待审批',
+    icon: ShieldAlert,
+    color: 'var(--accent-amber-solid)',
+  },
+  {
+    id: 'auto_edit',
+    shortLabel: '自动编辑',
+    label: '自动编辑',
+    desc: '自动放行文件写入，命令执行仍需人工确认',
+    icon: ShieldCheck,
+    color: 'var(--accent-cobalt-solid)',
+  },
+  {
+    id: 'auto_all',
+    shortLabel: '全部自动',
+    label: '全部自动',
+    desc: '自动放行文件写入与沙箱命令，全速自治执行',
+    icon: Zap,
+    color: 'var(--accent-emerald-solid)',
+  },
+];
 
 const SLASH_COMMANDS: Array<{
   command: '/plan' | '/goal';
@@ -58,10 +96,12 @@ export function Composer({ projectId, waterline }: ComposerProps) {
     composerDraft,
     pendingAttachments,
     isStreaming,
+    approvalMode,
     goalContract,
     setComposerDraft,
     addPendingAttachment,
     removePendingAttachment,
+    setApprovalMode,
     setGoalContract,
     sendMessage,
     interruptActiveTurn,
@@ -69,11 +109,13 @@ export function Composer({ projectId, waterline }: ComposerProps) {
 
   const [uploading, setUploading] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [approvalMenuOpen, setApprovalMenuOpen] = useState(false);
   const [goalSettingsOpen, setGoalSettingsOpen] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const plusRef = useRef<HTMLDivElement | null>(null);
+  const approvalRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -92,6 +134,9 @@ export function Composer({ projectId, waterline }: ComposerProps) {
     const onDocClick = (e: MouseEvent) => {
       if (plusRef.current && !plusRef.current.contains(e.target as Node)) {
         setPlusMenuOpen(false);
+      }
+      if (approvalRef.current && !approvalRef.current.contains(e.target as Node)) {
+        setApprovalMenuOpen(false);
       }
     };
     window.addEventListener('mousedown', onDocClick);
@@ -165,9 +210,16 @@ export function Composer({ projectId, waterline }: ComposerProps) {
   };
 
   const hasText = composerDraft.trim().length > 0;
+  const activeApprovalOpt =
+    APPROVAL_MODE_OPTIONS.find((o) => o.id === approvalMode) ?? APPROVAL_MODE_OPTIONS[1]!;
+  const ActiveApprovalIcon = activeApprovalOpt.icon;
 
   return (
-    <div className="rev-composer-aura shrink-0 px-4 pb-5 pt-2">
+    <div
+      data-testid="composer-aura-root"
+      data-streaming={isStreaming ? 'true' : 'false'}
+      className="rev-composer-aura shrink-0 px-4 pb-5 pt-2"
+    >
       <div className="relative mx-auto w-full max-w-[760px]">
         {/* Slash Command Autocomplete Popover */}
         {matchedSlash.length > 0 && (
@@ -316,7 +368,7 @@ export function Composer({ projectId, waterline }: ComposerProps) {
                     className="hover:underline"
                     title="点击调整步数与预算上限"
                   >
-                    目标模式 · {goalContract.max_steps} 步
+                    目标模式 · {goalContract.max_steps != null ? `${goalContract.max_steps} 步` : '无限制步数'}
                   </button>
                   <button
                     type="button"
@@ -391,12 +443,16 @@ export function Composer({ projectId, waterline }: ComposerProps) {
                   data-testid="composer-plus-btn"
                   onClick={() => setPlusMenuOpen((v) => !v)}
                   title="附件与模式"
-                  className="flex h-[32px] w-[32px] items-center justify-center rounded-full transition-colors"
-                  style={{
-                    backgroundColor: plusMenuOpen ? 'var(--pill-bg-hover)' : 'transparent',
-                    border: '1px solid var(--border-card)',
-                    color: 'var(--fg-secondary)',
-                  }}
+                  className="rev-composer-plus-btn flex h-[32px] w-[32px] items-center justify-center rounded-full"
+                  style={
+                    plusMenuOpen
+                      ? {
+                          backgroundColor: 'var(--pill-bg-hover)',
+                          borderColor: 'var(--accent-cobalt-border)',
+                          color: 'var(--fg-primary)',
+                        }
+                      : undefined
+                  }
                   aria-label="更多输入操作"
                 >
                   <Plus size={15} strokeWidth={1.8} />
@@ -470,8 +526,81 @@ export function Composer({ projectId, waterline }: ComposerProps) {
               <ModelSelectorPopover />
             </div>
 
-            {/* Right: Circular Status Ring (○ X%) + Pure-Icon Send / Stop Button */}
-            <div className="flex items-center gap-2">
+            {/* Right: 3-tier Approval Switcher + Circular Status Ring (○ X%) + Send / Stop */}
+            <div className="flex items-center gap-1.5">
+              {/* Approval Mode Switcher (USR-04: directly left of StatusRingPopover) */}
+              <div ref={approvalRef} className="relative">
+                <button
+                  type="button"
+                  data-testid="approval-mode-switcher"
+                  data-approval-mode={approvalMode}
+                  onClick={() => setApprovalMenuOpen((v) => !v)}
+                  title={`当前审批策略：${activeApprovalOpt.label}（点击切换）`}
+                  className="flex h-[30px] items-center gap-1 rounded-full px-2.5 text-[12px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
+                  style={{
+                    color: 'var(--fg-secondary)',
+                    backgroundColor: approvalMenuOpen ? 'var(--hover-wash)' : 'transparent',
+                  }}
+                >
+                  <ActiveApprovalIcon size={13} style={{ color: activeApprovalOpt.color }} />
+                  <span className="hidden sm:inline">{activeApprovalOpt.shortLabel}</span>
+                </button>
+
+                {approvalMenuOpen && (
+                  <div
+                    data-testid="approval-mode-popover"
+                    className="optical-popover absolute bottom-10 right-0 z-40 w-[248px] rounded-[14px] p-1.5 text-[12.5px]"
+                  >
+                    <div
+                      className="px-2.5 py-1 text-[11px] font-medium"
+                      style={{ color: 'var(--fg-muted)' }}
+                    >
+                      工具审批策略
+                    </div>
+                    {APPROVAL_MODE_OPTIONS.map((opt) => {
+                      const Icon = opt.icon;
+                      const selected = approvalMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-testid={`approval-option-${opt.id}`}
+                          onClick={() => {
+                            setApprovalMode(opt.id);
+                            setApprovalMenuOpen(false);
+                          }}
+                          className="flex w-full items-start gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--hover-wash)]"
+                          style={{
+                            backgroundColor: selected ? 'var(--bg-active)' : 'transparent',
+                          }}
+                        >
+                          <Icon size={14} className="mt-0.5 shrink-0" style={{ color: opt.color }} />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span
+                                className="font-medium"
+                                style={{ color: 'var(--fg-primary)' }}
+                              >
+                                {opt.label}
+                              </span>
+                              {selected && (
+                                <Check size={13} style={{ color: 'var(--accent-cobalt-solid)' }} />
+                              )}
+                            </div>
+                            <div
+                              className="mt-0.5 text-[11px] leading-snug"
+                              style={{ color: 'var(--fg-muted)' }}
+                            >
+                              {opt.desc}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               <StatusRingPopover waterline={waterline} />
 
               {isStreaming ? (

@@ -89,6 +89,18 @@
 }
 
 /* Bottom composer ambient glow (Airy Light blue-violet-pink / Dark restrained low-opacity glow) */
+@keyframes rev-aura-breathe {
+  0%,
+  100% {
+    opacity: 0.76;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(0, -3px, 0) scale(1.035);
+  }
+}
+
 .rev-composer-aura {
   position: relative;
 }
@@ -102,19 +114,61 @@
   height: 175px;
   pointer-events: none;
   z-index: 0;
+  opacity: 0.82;
   background:
     radial-gradient(48% 120% at 18% 100%, rgba(124, 178, 255, 0.42) 0%, rgba(124, 178, 255, 0) 76%),
     radial-gradient(42% 115% at 50% 100%, rgba(169, 134, 246, 0.34) 0%, rgba(169, 134, 246, 0) 74%),
     radial-gradient(48% 120% at 84% 100%, rgba(244, 168, 206, 0.36) 0%, rgba(244, 168, 206, 0) 76%);
   filter: blur(18px);
+  transition: opacity 280ms var(--ease-out-clean), transform 280ms var(--ease-out-clean);
+}
+
+/* Active-only GPU-composited breathing (strictly 0fps when idle & blurred, USR-09) */
+.rev-composer-aura:hover::before,
+.rev-composer-aura:focus-within::before,
+.rev-composer-aura[data-streaming='true']::before {
+  will-change: transform, opacity;
+  animation: rev-aura-breathe 4.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rev-composer-aura:hover::before,
+  .rev-composer-aura:focus-within::before,
+  .rev-composer-aura[data-streaming='true']::before {
+    animation: none;
+  }
 }
 
 :root[data-theme='dark'] .rev-composer-aura::before {
   background:
-    radial-gradient(48% 120% at 18% 100%, rgba(91, 139, 255, 0.11) 0%, rgba(91, 139, 255, 0) 74%),
-    radial-gradient(42% 115% at 50% 100%, rgba(154, 114, 238, 0.10) 0%, rgba(154, 114, 238, 0) 72%),
-    radial-gradient(48% 120% at 84% 100%, rgba(232, 132, 182, 0.085) 0%, rgba(232, 132, 182, 0) 74%);
+    radial-gradient(48% 120% at 18% 100%, rgba(91, 139, 255, 0.13) 0%, rgba(91, 139, 255, 0) 74%),
+    radial-gradient(42% 115% at 50% 100%, rgba(154, 114, 238, 0.115) 0%, rgba(154, 114, 238, 0) 72%),
+    radial-gradient(48% 120% at 84% 100%, rgba(232, 132, 182, 0.095) 0%, rgba(232, 132, 182, 0) 74%);
   filter: blur(22px);
+}
+
+/* Circular "+" composer trigger optical hover feedback (USR-13) */
+.rev-composer-plus-btn {
+  border: 1px solid var(--border-card);
+  color: var(--fg-secondary);
+  transition:
+    background-color 140ms var(--ease-out-clean),
+    border-color 140ms var(--ease-out-clean),
+    color 140ms var(--ease-out-clean),
+    transform 160ms var(--ease-out-clean),
+    box-shadow 160ms var(--ease-out-clean);
+}
+
+.rev-composer-plus-btn:hover {
+  background-color: var(--pill-bg-hover);
+  border-color: var(--accent-cobalt-border);
+  color: var(--fg-primary);
+  transform: translateY(-0.5px) scale(1.04);
+  box-shadow: 0 2px 8px rgba(53, 104, 246, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.rev-composer-plus-btn:active {
+  transform: scale(0.95);
 }
 
 /* Floating pure-white (light) / soft-dark (dark) composer card */

@@ -60,6 +60,7 @@ export function WorkbenchPage() {
     selectSession,
     createSession,
     sendMessage,
+    resolveInteraction,
     submitApproval,
     forkAtSeq,
     loadOlderEvents,
@@ -216,8 +217,17 @@ export function WorkbenchPage() {
     navigate(`/workbench/${projectId}/${created.id}`);
   };
 
-  const handlePlanRequestModify = (callId: string, feedback: string) => {
-    void submitApproval(callId, false, feedback);
+  const handlePlanRequestModify = (
+    callId: string,
+    feedback: string,
+    suspensionId?: string | null,
+  ) => {
+    void submitApproval(
+      callId,
+      false,
+      feedback,
+      suspensionId ?? projected.pendingApprovalSuspensionId,
+    );
     requestComposerFocus();
   };
 
@@ -301,8 +311,16 @@ export function WorkbenchPage() {
               onLoadOlderEvents={() => void loadOlderEvents()}
               onQuickPrompt={(prompt) => void sendMessage(prompt, { projectId: activeProject?.id })}
               onForkAtSeq={(seq) => void forkAtSeq(seq)}
-              onSubmitApproval={(callId, approved, reason) =>
-                void submitApproval(callId, approved, reason)
+              onSubmitApproval={(callId, approved, reason, suspensionId) =>
+                void submitApproval(
+                  callId,
+                  approved,
+                  reason,
+                  suspensionId ?? projected.pendingApprovalSuspensionId,
+                )
+              }
+              onResolveInteraction={(suspensionId, payload) =>
+                void resolveInteraction(suspensionId, payload)
               }
               onPlanRequestModify={handlePlanRequestModify}
               onOpenSubagentSession={handleSelectSessionById}

@@ -1,24 +1,51 @@
 import { useEffect, useState } from 'react';
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Loader2,
+  Plug,
   Plus,
   RotateCcw,
   RotateCw,
   Trash2,
+  X,
+  XCircle,
 } from 'lucide-react';
+import { testMcpExtensionApi } from '@/api/client';
 import { formatCompactTokens } from '@/core/eventProjector';
 import { useExtensionStore } from '@/stores/extensionStore';
 import { useUiStore } from '@/stores/uiStore';
-import type {
-  InjectionMode,
-  LorebookExtensionOut,
-  McpExtensionOut,
-  PresetExtensionOut,
-  SkillExtensionOut,
+import {
+  MCP_SECRET_MASK,
+  type InjectionMode,
+  type LorebookExtensionOut,
+  type McpConnectionTestOut,
+  type McpExtensionCreate,
+  type McpExtensionOut,
+  type McpExtensionUpdate,
+  type McpTransport,
+  type PresetExtensionOut,
+  type SkillExtensionOut,
 } from '@/types/api';
 
 type ExtSubTab = 'skills' | 'mcps' | 'presets_lorebooks';
+
+interface McpKvRow {
+  key: string;
+  value: string;
+  isExisting?: boolean;
+  deleted?: boolean;
+}
+
+function getUrlOrigin(rawUrl: string | null | undefined): string {
+  if (!rawUrl) return '';
+  try {
+    return new URL(rawUrl.trim()).origin;
+  } catch {
+    return '';
+  }
+}
 
 /**
  * Clean Minimal Flat Extensions Manager (Dynamic Right Tab 1):
@@ -63,13 +90,28 @@ export function ExtensionsTab() {
     triggers: '',
   });
 
-  // MCP draft
-  const [mcpDraft, setMcpDraft] = useState({
+  // MCP 3-transport draft (strictly honors extra="forbid" backend schema)
+  const [mcpDraft, setMcpDraft] = useState<{
+    name: string;
+    transport: McpTransport;
+    url: string;
+    command: string;
+    argsText: string;
+    cwd: string;
+    kvRows: McpKvRow[];
+    confirmHeaderReuse: boolean;
+  }>({
     name: '',
-    transport: 'sse' as 'sse' | 'stdio',
+    transport: 'streamable_http',
     url: '',
     command: '',
+    argsText: '',
+    cwd: '',
+    kvRows: [],
+    confirmHeaderReuse: false,
   });
+  const [testingMcpId, setTestingMcpId] = useState<string | null>(null);
+  const [mcpTestResults, setMcpTestResults] = useState<Record<string, McpConnectionTestOut>>({});
 
   // Preset or Lorebook create mode
   const [plCreateKind, setPlCreateKind] = useState<'preset' | 'lorebook'>('preset');
@@ -114,11 +156,21 @@ export function ExtensionsTab() {
     }
     setCreating(false);
     setExpandedId(m.id);
+    const kvSource = m.transport === 'stdio' ? (m.env ?? {}) : (m.headers ?? {});
     setMcpDraft({
       name: m.name,
-      transport: m.transport === 'stdio' ? 'stdio' : 'sse',
+      transport: m.transport,
       url: m.url ?? '',
-      command: [m.command ?? '', ...(m.args ?? [])].filter(Boolean).join(' '),
+      command: m.command ?? '',
+      argsText: (m.args ?? []).join(' '),
+      cwd: m.cwd ?? '',
+      kvRows: Object.entries(kvSource).map(([key, value]) => ({
+        key,
+        value,
+        isExisting: true,
+        deleted: false,
+      })),
+      confirmHeaderReuse: false,
     });
   };
 
@@ -157,7 +209,16 @@ export function ExtensionsTab() {
     setExpandedId(null);
     setCreating(true);
     setSkillDraft({ name: '', description: '', content: '', injection_mode: 'pull', triggers: '' });
-    setMcpDraft({ name: '', transport: 'sse', url: '', command: '' });
+    setMcpDraft({
+      name: '',
+      transport: 'streamable_http',
+      url: '',
+      command: '',
+      argsText: '',
+      cwd: '',
+      kvRows: [],
+      confirmHeaderReuse: false,
+    });
     setPresetDraft({ name: '', kind: 'preset', description: '', system_prompt: '' });
     setLoreDraft({ name: '', content: '', injection_mode: 'auto', keywords: '', always_inject: false });
   };
@@ -198,49 +259,127 @@ export function ExtensionsTab() {
     }
   };
 
+  const handleTestMcp = async (m: McpExtensionOut) => {
+    setTestingMcpId(m.id);
+    try {
+      const res = await testMcpExtensionApi(m.id);
+      setMcpTestResults((prev) => ({ ...prev, [m.id]: res }));
+      if (res.status === 'ok') {
+        showToast(
+          `MCP「${m.name}」连接成功（${res.elapsed_ms}ms，发现 ${res.tools.length} 个工具）`,
+          'success',
+        );
+      } else {
+        showToast(res.message || `MCP「${m.name}」连接失败`, 'error');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '测试连接失败';
+      setMcpTestResults((prev) => ({
+        ...prev,
+        [m.id]: {
+          status: 'failed',
+          transport: m.transport,
+          elapsed_ms: 0,
+          tools: [],
+          stage: 'request',
+          error_code: 'request_error',
+          message: msg,
+        },
+      }));
+      showToast(msg, 'error');
+    } finally {
+      setTestingMcpId(null);
+    }
+  };
+
   const handleSaveMcp = async (existing?: McpExtensionOut) => {
-    if (!mcpDraft.name.trim()) {
+    const name = mcpDraft.name.trim();
+    if (!name) {
       showToast('请填写 MCP 服务名称', 'error');
       return;
     }
-    const tokens = mcpDraft.command
+
+    const args = mcpDraft.argsText
       .trim()
       .split(/\s+/)
       .filter(Boolean);
+
+    if (mcpDraft.transport === 'stdio' && !mcpDraft.command.trim()) {
+      showToast('Stdio 传输必须填写启动命令（如 npx / python / uvx）', 'error');
+      return;
+    }
+    if (mcpDraft.transport !== 'stdio' && !/^https?:\/\//i.test(mcpDraft.url.trim())) {
+      showToast('远程 MCP 必须填写以 http:// 或 https:// 开头的服务地址', 'error');
+      return;
+    }
+
     try {
       if (existing) {
-        await updateMcp(
-          existing.id,
+        const kvPatch: Record<string, string | null> = {};
+        for (const row of mcpDraft.kvRows) {
+          const k = row.key.trim();
+          if (!k) continue;
+          if (row.deleted) {
+            kvPatch[k] = null;
+          } else if (row.value !== MCP_SECRET_MASK) {
+            kvPatch[k] = row.value;
+          }
+        }
+
+        const originChanged =
+          mcpDraft.transport !== 'stdio' &&
+          existing.transport !== 'stdio' &&
+          getUrlOrigin(existing.url) !== '' &&
+          getUrlOrigin(mcpDraft.url) !== '' &&
+          getUrlOrigin(existing.url) !== getUrlOrigin(mcpDraft.url);
+        const hasStoredHeaders = Object.keys(existing.headers ?? {}).length > 0;
+
+        const patch: McpExtensionUpdate =
           mcpDraft.transport === 'stdio'
             ? {
-                name: mcpDraft.name.trim(),
+                name,
                 transport: 'stdio',
-                command: tokens[0] ?? '',
-                args: tokens.slice(1),
+                command: mcpDraft.command.trim(),
+                args,
+                cwd: mcpDraft.cwd.trim() || null,
+                ...(Object.keys(kvPatch).length > 0 ? { env: kvPatch } : {}),
               }
             : {
-                name: mcpDraft.name.trim(),
-                transport: 'sse',
+                name,
+                transport: mcpDraft.transport,
                 url: mcpDraft.url.trim(),
-              },
-        );
+                ...(Object.keys(kvPatch).length > 0 ? { headers: kvPatch } : {}),
+                ...(originChanged && hasStoredHeaders && mcpDraft.confirmHeaderReuse
+                  ? { confirm_header_reuse: true }
+                  : {}),
+              };
+        await updateMcp(existing.id, patch);
         setExpandedId(null);
         showToast('已更新 MCP 服务', 'success');
       } else {
-        await createMcp(
+        const kvCreate: Record<string, string> = {};
+        for (const row of mcpDraft.kvRows) {
+          const k = row.key.trim();
+          if (!k || row.deleted) continue;
+          kvCreate[k] = row.value;
+        }
+        const createPayload: McpExtensionCreate =
           mcpDraft.transport === 'stdio'
             ? {
-                name: mcpDraft.name.trim(),
+                name,
                 transport: 'stdio',
-                command: tokens[0] ?? '',
-                args: tokens.slice(1),
+                command: mcpDraft.command.trim(),
+                args,
+                cwd: mcpDraft.cwd.trim() || null,
+                env: kvCreate,
               }
             : {
-                name: mcpDraft.name.trim(),
-                transport: 'sse',
+                name,
+                transport: mcpDraft.transport,
                 url: mcpDraft.url.trim(),
-              },
-        );
+                headers: kvCreate,
+              };
+        await createMcp(createPayload);
         setCreating(false);
         showToast('已添加 MCP 服务', 'success');
       }
@@ -315,6 +454,203 @@ export function ExtensionsTab() {
   };
 
   const autoTokens = tokenEstimate.total_auto_injected_tokens;
+
+  const renderMcpFormFields = (existing?: McpExtensionOut) => {
+    const isStdio = mcpDraft.transport === 'stdio';
+    const kvLabel = isStdio ? '环境变量 (Env)' : '请求头 (Headers)';
+    const originChanged =
+      Boolean(existing) &&
+      !isStdio &&
+      existing!.transport !== 'stdio' &&
+      getUrlOrigin(existing!.url) !== '' &&
+      getUrlOrigin(mcpDraft.url) !== '' &&
+      getUrlOrigin(existing!.url) !== getUrlOrigin(mcpDraft.url) &&
+      Object.keys(existing!.headers ?? {}).length > 0;
+
+    return (
+      <div className="space-y-2.5">
+        <div className="flex gap-2">
+          <input
+            type="text"
+            data-testid="mcp-form-name"
+            placeholder="服务名称"
+            value={mcpDraft.name}
+            onChange={(e) => setMcpDraft((m) => ({ ...m, name: e.target.value }))}
+            className="h-9 flex-1 rounded-[9px] px-3 text-[13px] outline-none"
+            style={{ backgroundColor: 'var(--bg-surface)' }}
+          />
+          <select
+            data-testid="mcp-form-transport"
+            value={mcpDraft.transport}
+            onChange={(e) => {
+              const nextTransport = e.target.value as McpTransport;
+              setMcpDraft((m) => ({
+                ...m,
+                transport: nextTransport,
+                kvRows:
+                  (m.transport === 'stdio') !== (nextTransport === 'stdio') ? [] : m.kvRows,
+              }));
+            }}
+            className="h-9 rounded-[9px] px-2.5 font-mono text-[12px] outline-none"
+            style={{ backgroundColor: 'var(--bg-surface)' }}
+          >
+            <option value="streamable_http">Streamable HTTP</option>
+            <option value="sse">SSE</option>
+            <option value="stdio">Stdio</option>
+          </select>
+        </div>
+
+        {isStdio ? (
+          <div className="space-y-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                data-testid="mcp-form-command"
+                placeholder="可执行命令（如 npx / python / uvx）"
+                value={mcpDraft.command}
+                onChange={(e) => setMcpDraft((m) => ({ ...m, command: e.target.value }))}
+                className="h-9 w-full rounded-[9px] px-3 font-mono text-[12px] outline-none"
+                style={{ backgroundColor: 'var(--bg-surface)' }}
+              />
+              <input
+                type="text"
+                data-testid="mcp-form-args"
+                placeholder="命令参数（空格分隔，如 -y @mcp/server）"
+                value={mcpDraft.argsText}
+                onChange={(e) => setMcpDraft((m) => ({ ...m, argsText: e.target.value }))}
+                className="h-9 w-full rounded-[9px] px-3 font-mono text-[12px] outline-none"
+                style={{ backgroundColor: 'var(--bg-surface)' }}
+              />
+            </div>
+            <input
+              type="text"
+              data-testid="mcp-form-cwd"
+              placeholder="工作目录 cwd（可选，留空默认项目根）"
+              value={mcpDraft.cwd}
+              onChange={(e) => setMcpDraft((m) => ({ ...m, cwd: e.target.value }))}
+              className="h-8 w-full rounded-[8px] px-3 font-mono text-[12px] outline-none"
+              style={{ backgroundColor: 'var(--bg-surface)' }}
+            />
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <input
+              type="url"
+              data-testid="mcp-form-url"
+              placeholder={
+                mcpDraft.transport === 'streamable_http'
+                  ? '服务地址（如 https://mcp.example.com/mcp）'
+                  : '服务地址（如 https://mcp.example.com/sse）'
+              }
+              value={mcpDraft.url}
+              onChange={(e) => setMcpDraft((m) => ({ ...m, url: e.target.value }))}
+              className="h-9 w-full rounded-[9px] px-3 font-mono text-[12px] outline-none"
+              style={{ backgroundColor: 'var(--bg-surface)' }}
+            />
+            {originChanged && (
+              <label
+                className="flex items-start gap-2 rounded-[8px] px-2.5 py-2 text-[11.5px]"
+                style={{
+                  backgroundColor: 'var(--accent-amber-soft)',
+                  color: 'var(--accent-amber-solid)',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={mcpDraft.confirmHeaderReuse}
+                  onChange={(e) =>
+                    setMcpDraft((m) => ({ ...m, confirmHeaderReuse: e.target.checked }))
+                  }
+                  className="mt-0.5"
+                />
+                <span>检测到服务器域名变更，确认将已保存的 Headers 密钥复用至新地址</span>
+              </label>
+            )}
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11.5px] font-medium" style={{ color: 'var(--fg-muted)' }}>
+              {kvLabel}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setMcpDraft((m) => ({
+                  ...m,
+                  kvRows: [...m.kvRows, { key: '', value: '' }],
+                }))
+              }
+              className="inline-flex items-center gap-0.5 rounded-[6px] px-1.5 py-0.5 text-[11px] hover:bg-[var(--hover-wash)]"
+              style={{ color: 'var(--accent-cobalt-solid)' }}
+            >
+              <Plus size={11} />
+              <span>添加项</span>
+            </button>
+          </div>
+          {mcpDraft.kvRows.map((row, idx) => (
+            <div
+              key={`${idx}-${row.isExisting ? 'ex' : 'new'}`}
+              className="flex items-center gap-1.5"
+              style={{ opacity: row.deleted ? 0.45 : 1 }}
+            >
+              <input
+                type="text"
+                disabled={row.deleted}
+                placeholder={isStdio ? 'ENV_KEY' : 'Authorization'}
+                value={row.key}
+                onChange={(e) =>
+                  setMcpDraft((m) => ({
+                    ...m,
+                    kvRows: m.kvRows.map((r, i) => (i === idx ? { ...r, key: e.target.value } : r)),
+                  }))
+                }
+                className="h-8 w-[38%] rounded-[7px] px-2 font-mono text-[11.5px] outline-none"
+                style={{ backgroundColor: 'var(--bg-surface)' }}
+              />
+              <input
+                type="text"
+                disabled={row.deleted}
+                placeholder={
+                  row.value === MCP_SECRET_MASK ? `已加密保存 (${MCP_SECRET_MASK})` : '值'
+                }
+                value={row.value}
+                onChange={(e) =>
+                  setMcpDraft((m) => ({
+                    ...m,
+                    kvRows: m.kvRows.map((r, i) =>
+                      i === idx ? { ...r, value: e.target.value } : r,
+                    ),
+                  }))
+                }
+                className="h-8 flex-1 rounded-[7px] px-2 font-mono text-[11.5px] outline-none"
+                style={{ backgroundColor: 'var(--bg-surface)' }}
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  setMcpDraft((m) => ({
+                    ...m,
+                    kvRows: row.isExisting
+                      ? m.kvRows.map((r, i) => (i === idx ? { ...r, deleted: !r.deleted } : r))
+                      : m.kvRows.filter((_, i) => i !== idx),
+                  }))
+                }
+                title={row.deleted ? '撤销删除' : '删除此项'}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] hover:bg-[var(--hover-wash)]"
+                style={{
+                  color: row.deleted ? 'var(--accent-cobalt-solid)' : 'var(--fg-muted)',
+                }}
+              >
+                {row.deleted ? <RotateCcw size={12} /> : <X size={12} />}
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div data-testid="extensions-tab" className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -518,46 +854,7 @@ export function ExtensionsTab() {
 
             {subTab === 'mcps' && (
               <>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    placeholder="服务名称"
-                    value={mcpDraft.name}
-                    onChange={(e) => setMcpDraft((m) => ({ ...m, name: e.target.value }))}
-                    className="h-9 flex-1 rounded-[9px] px-3 text-[13px] outline-none"
-                    style={{ backgroundColor: 'var(--bg-surface)' }}
-                  />
-                  <select
-                    value={mcpDraft.transport}
-                    onChange={(e) =>
-                      setMcpDraft((m) => ({ ...m, transport: e.target.value as 'sse' | 'stdio' }))
-                    }
-                    className="h-9 rounded-[9px] px-2.5 text-[12.5px] outline-none"
-                    style={{ backgroundColor: 'var(--bg-surface)' }}
-                  >
-                    <option value="sse">SSE</option>
-                    <option value="stdio">Stdio</option>
-                  </select>
-                </div>
-                {mcpDraft.transport === 'sse' ? (
-                  <input
-                    type="text"
-                    placeholder="服务地址（如 https://mcp.example.com/sse）"
-                    value={mcpDraft.url}
-                    onChange={(e) => setMcpDraft((m) => ({ ...m, url: e.target.value }))}
-                    className="h-9 w-full rounded-[9px] px-3 text-[12.5px] outline-none"
-                    style={{ backgroundColor: 'var(--bg-surface)' }}
-                  />
-                ) : (
-                  <input
-                    type="text"
-                    placeholder="启动命令（如 npx -y @modelcontextprotocol/server-github）"
-                    value={mcpDraft.command}
-                    onChange={(e) => setMcpDraft((m) => ({ ...m, command: e.target.value }))}
-                    className="h-9 w-full rounded-[9px] px-3 font-mono text-[12.5px] outline-none"
-                    style={{ backgroundColor: 'var(--bg-surface)' }}
-                  />
-                )}
+                {renderMcpFormFields()}
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"
@@ -569,6 +866,7 @@ export function ExtensionsTab() {
                   </button>
                   <button
                     type="button"
+                    data-testid="mcp-save-create-btn"
                     onClick={() => void handleSaveMcp()}
                     className="h-8 rounded-[8px] px-3.5 text-[12.5px] font-medium text-white"
                     style={{ backgroundColor: 'var(--accent-cobalt-solid)' }}
@@ -874,9 +1172,11 @@ export function ExtensionsTab() {
             ) : (
               mcps.map((m) => {
                 const isOpen = expandedId === m.id;
+                const testResult = mcpTestResults[m.id] ?? null;
+                const isTesting = testingMcpId === m.id;
                 return (
-                  <div key={m.id} className="py-3">
-                    <div className="flex items-center justify-between gap-3">
+                  <div key={m.id} data-testid={`mcp-item-${m.id}`} className="py-3">
+                    <div className="flex items-center justify-between gap-2.5">
                       <button
                         type="button"
                         onClick={() => openMcpEditor(m)}
@@ -902,52 +1202,112 @@ export function ExtensionsTab() {
                             className="mt-0.5 truncate font-mono text-[12px]"
                             style={{ color: 'var(--fg-muted)' }}
                           >
-                            {m.url || [m.command, ...(m.args ?? [])].filter(Boolean).join(' ') || '未填写端点'}
+                            {m.url ||
+                              [m.command, ...(m.args ?? [])].filter(Boolean).join(' ') ||
+                              '未填写端点'}
                           </div>
                         </div>
                       </button>
 
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={m.enabled}
-                        data-checked={m.enabled ? 'true' : 'false'}
-                        onClick={() => void updateMcp(m.id, { enabled: !m.enabled })}
-                        className="rev-switch"
-                      >
-                        <span className="rev-switch-thumb" />
-                      </button>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid={`mcp-test-btn-${m.id}`}
+                          disabled={isTesting}
+                          onClick={() => void handleTestMcp(m)}
+                          title="测试 MCP 连通性与发现工具"
+                          className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11.5px] transition-colors hover:bg-[var(--hover-wash-strong)] disabled:opacity-50"
+                          style={{
+                            backgroundColor: 'var(--bg-subtle)',
+                            color: 'var(--fg-secondary)',
+                          }}
+                        >
+                          {isTesting ? (
+                            <Loader2 size={12} className="animate-rev-spin" />
+                          ) : (
+                            <Plug size={12} />
+                          )}
+                          <span>{isTesting ? '测试中' : '测试连接'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={m.enabled}
+                          data-checked={m.enabled ? 'true' : 'false'}
+                          onClick={() => void updateMcp(m.id, { enabled: !m.enabled })}
+                          className="rev-switch"
+                        >
+                          <span className="rev-switch-thumb" />
+                        </button>
+                      </div>
                     </div>
+
+                    {testResult && (
+                      <div
+                        data-testid={`mcp-test-result-${m.id}`}
+                        className="mt-2 rounded-[9px] px-3 py-2 text-[11.5px]"
+                        style={{
+                          backgroundColor:
+                            testResult.status === 'ok'
+                              ? 'var(--accent-emerald-soft)'
+                              : 'var(--accent-coral-soft)',
+                          color:
+                            testResult.status === 'ok'
+                              ? 'var(--accent-emerald-solid)'
+                              : 'var(--accent-coral-solid)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2 font-medium">
+                          <span className="flex items-center gap-1.5">
+                            {testResult.status === 'ok' ? (
+                              <CheckCircle2 size={13} />
+                            ) : (
+                              <XCircle size={13} />
+                            )}
+                            <span>
+                              {testResult.status === 'ok'
+                                ? `连接正常 · 发现 ${testResult.tools.length} 个工具`
+                                : `连接失败${testResult.stage ? ` [${testResult.stage}]` : ''}${testResult.error_code ? ` (${testResult.error_code})` : ''}`}
+                            </span>
+                          </span>
+                          <span className="tabular-nums font-mono text-[11px]">
+                            {testResult.elapsed_ms}ms
+                          </span>
+                        </div>
+                        {testResult.message && (
+                          <div className="mt-1 break-words opacity-90">{testResult.message}</div>
+                        )}
+                        {testResult.tools.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap gap-1">
+                            {testResult.tools.slice(0, 12).map((t) => (
+                              <span
+                                key={t}
+                                className="rounded-full px-2 py-0.5 font-mono text-[10.5px]"
+                                style={{
+                                  backgroundColor: 'var(--bg-surface)',
+                                  color: 'var(--fg-primary)',
+                                }}
+                              >
+                                {t}
+                              </span>
+                            ))}
+                            {testResult.tools.length > 12 && (
+                              <span className="text-[10.5px] opacity-80">
+                                +{testResult.tools.length - 12}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {isOpen && (
                       <div
-                        className="mt-3 space-y-2 rounded-[12px] p-3"
+                        className="mt-3 space-y-2.5 rounded-[12px] p-3"
                         style={{ backgroundColor: 'var(--bg-subtle)' }}
                       >
-                        <input
-                          type="text"
-                          value={mcpDraft.name}
-                          onChange={(e) => setMcpDraft((d) => ({ ...d, name: e.target.value }))}
-                          className="h-8 w-full rounded-[8px] px-2.5 text-[12.5px] outline-none"
-                          style={{ backgroundColor: 'var(--bg-surface)' }}
-                        />
-                        {mcpDraft.transport === 'sse' ? (
-                          <input
-                            type="text"
-                            value={mcpDraft.url}
-                            onChange={(e) => setMcpDraft((d) => ({ ...d, url: e.target.value }))}
-                            className="h-8 w-full rounded-[8px] px-2.5 text-[12.5px] outline-none"
-                            style={{ backgroundColor: 'var(--bg-surface)' }}
-                          />
-                        ) : (
-                          <input
-                            type="text"
-                            value={mcpDraft.command}
-                            onChange={(e) => setMcpDraft((d) => ({ ...d, command: e.target.value }))}
-                            className="h-8 w-full rounded-[8px] px-2.5 font-mono text-[12px] outline-none"
-                            style={{ backgroundColor: 'var(--bg-surface)' }}
-                          />
-                        )}
+                        {renderMcpFormFields(m)}
                         <div className="flex justify-between pt-1">
                           <button
                             type="button"

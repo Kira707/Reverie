@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight, Loader2, RotateCw } from 'lucide-react';
+import { ChevronDown, ChevronRight, Loader2, RotateCw, Wrench } from 'lucide-react';
 import { getTurnTraceApi, listSessionTurnsApi } from '@/api/client';
 import { formatCompactTokens } from '@/core/eventProjector';
 import type { TurnSummaryOut, TurnTraceOut } from '@/types/api';
@@ -21,6 +21,7 @@ export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps)
   const [trace, setTrace] = useState<TurnTraceOut | null>(null);
   const [loading, setLoading] = useState(false);
   const [expandedBlockIds, setExpandedBlockIds] = useState<Record<string, boolean>>({});
+  const [toolsExpanded, setToolsExpanded] = useState(false);
 
   const loadTurnTrace = useCallback(async (sid: string, idx: number) => {
     setLoading(true);
@@ -161,7 +162,76 @@ export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps)
             当前轮次暂无请求轨迹记录
           </div>
         ) : (
-          <div className="space-y-1.5">
+          <div className="space-y-2">
+            {/* Effective Tools Schema Snapshot Card */}
+            <div
+              data-testid="turn-trace-tools-snapshot"
+              data-schema-status={trace.schema_status}
+              className="overflow-hidden rounded-[10px]"
+              style={{
+                backgroundColor: 'var(--bg-rail)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setToolsExpanded((v) => !v)}
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px]"
+              >
+                <span className="flex items-center gap-1.5 font-medium" style={{ color: 'var(--fg-secondary)' }}>
+                  <Wrench size={12} style={{ color: 'var(--fg-muted)' }} />
+                  <span>本轮工具快照</span>
+                </span>
+                <span className="flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--fg-muted)' }}>
+                  {trace.schema_status === 'available' ? (
+                    <span className="tabular-nums">
+                      共 {trace.effective_tools.length} 个可用工具
+                    </span>
+                  ) : (
+                    <span>历史轮次未记录工具快照</span>
+                  )}
+                  {trace.schema_status === 'available' &&
+                    (toolsExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />)}
+                </span>
+              </button>
+
+              {toolsExpanded && trace.schema_status === 'available' && (
+                <div
+                  className="flex flex-wrap gap-1.5 px-3 pb-2.5 pt-1"
+                  style={{ borderTop: '1px solid var(--border-subtle)' }}
+                >
+                  {trace.effective_tools.length === 0 ? (
+                    <span className="text-[11.5px]" style={{ color: 'var(--fg-muted)' }}>
+                      本轮无挂载工具
+                    </span>
+                  ) : (
+                    trace.effective_tools.map((tool, idx) => {
+                      const name =
+                        typeof tool.name === 'string'
+                          ? tool.name
+                          : typeof (tool.function as Record<string, unknown> | undefined)?.name ===
+                              'string'
+                            ? String((tool.function as Record<string, unknown>).name)
+                            : `tool_${idx}`;
+                      return (
+                        <span
+                          key={`${name}-${idx}`}
+                          className="rounded-full px-2 py-0.5 font-mono text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            color: 'var(--fg-primary)',
+                            border: '1px solid var(--border-subtle)',
+                          }}
+                        >
+                          {name}
+                        </span>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+
             {trace.blocks.map((block) => {
               const isOpen = Boolean(expandedBlockIds[block.id]);
               return (

@@ -1,7 +1,10 @@
-import { useState } from 'react';
-import { Check, Copy, Paperclip } from 'lucide-react';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { Check, ChevronDown, ChevronUp, Copy, Paperclip } from 'lucide-react';
 import { formatRelativeTime } from '@/core/formatTime';
 import type { UserAttachment } from '@/types/events';
+
+const COLLAPSE_HEIGHT_THRESHOLD_PX = 236;
+const COLLAPSE_LINE_THRESHOLD = 8;
 
 interface UserBubbleProps {
   content: string;
@@ -12,8 +15,9 @@ interface UserBubbleProps {
 }
 
 /**
- * Right-aligned pure-white (light) / soft-dark (dark) pill bubble with soft diffuse shadow (no hard border).
- * Only the last user message shows subtle timestamp + copy button on hover (rollback completely removed).
+ * Right-aligned pure-white (light) / soft-dark (dark) pill bubble with soft diffuse shadow.
+ * Auto-collapses long user prompts (>8 lines or >236px) with a smooth bottom fade mask
+ * and expand/collapse toggle (USR-05).
  */
 export function UserBubble({
   content,
@@ -23,6 +27,20 @@ export function UserBubble({
   isSynthetic = false,
 }: UserBubbleProps) {
   const [copied, setCopied] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [isOverflowing, setIsOverflowing] = useState(
+    () => content.split('\n').length > COLLAPSE_LINE_THRESHOLD || content.length > 480,
+  );
+  const contentRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    const el = contentRef.current;
+    if (!el) return;
+    const lineCount = content.split('\n').length;
+    const overflows =
+      lineCount > COLLAPSE_LINE_THRESHOLD || el.scrollHeight > COLLAPSE_HEIGHT_THRESHOLD_PX;
+    setIsOverflowing(overflows);
+  }, [content]);
 
   if (isSynthetic) {
     return (
@@ -51,6 +69,8 @@ export function UserBubble({
     }
   };
 
+  const shouldClamp = isOverflowing && !expanded;
+
   return (
     <div className="group flex justify-end">
       <div className="flex max-w-[78%] flex-col items-end gap-1.5">
@@ -78,14 +98,62 @@ export function UserBubble({
 
         <div
           data-testid="user-message-bubble"
-          className="rounded-[20px] px-4 py-2.5 text-[14.5px] leading-[1.68] whitespace-pre-wrap break-words"
+          data-collapsed={shouldClamp ? 'true' : 'false'}
+          className="relative overflow-hidden rounded-[20px] px-4 py-2.5 text-[14.5px] leading-[1.68]"
           style={{
             backgroundColor: 'var(--user-bubble-bg)',
             boxShadow: 'var(--shadow-bubble)',
             color: 'var(--fg-primary)',
           }}
         >
-          {content}
+          <div
+            ref={contentRef}
+            className="whitespace-pre-wrap break-words"
+            style={
+              shouldClamp
+                ? { maxHeight: `${COLLAPSE_HEIGHT_THRESHOLD_PX - 28}px`, overflow: 'hidden' }
+                : undefined
+            }
+          >
+            {content}
+          </div>
+
+          {shouldClamp && (
+            <div
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-14"
+              style={{
+                background:
+                  'linear-gradient(to bottom, transparent 0%, var(--user-bubble-bg) 82%)',
+              }}
+            />
+          )}
+
+          {isOverflowing && (
+            <div className={shouldClamp ? 'relative z-10 -mt-1 flex justify-end pt-1' : 'mt-1.5 flex justify-end'}>
+              <button
+                type="button"
+                data-testid="user-bubble-toggle-btn"
+                onClick={() => setExpanded((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--accent-cobalt-solid)',
+                }}
+              >
+                {expanded ? (
+                  <>
+                    <ChevronUp size={12} />
+                    <span>收起</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown size={12} />
+                    <span>展开全部</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
         </div>
 
         {isLastUserMessage && (

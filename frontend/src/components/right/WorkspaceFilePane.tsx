@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Code2,
   Copy,
+  Database,
   Download,
   Eye,
   FileArchive,
@@ -82,7 +83,12 @@ export function WorkspaceFilePane({
   const {
     fileTreeByProject,
     fileRefreshNonceByProject,
+    kbStatusByProject,
+    indexingKb,
     fetchFiles,
+    fetchKbStatus,
+    indexProjectKb,
+    clearProjectKb,
     uploadFile,
     createFileOrDir,
     updateFileContent,
@@ -114,6 +120,8 @@ export function WorkspaceFilePane({
   const [isEditing, setIsEditing] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const [externalUpdateDetected, setExternalUpdateDetected] = useState(false);
+  const [kbPanelOpen, setKbPanelOpen] = useState(false);
+  const kbStatus = projectId ? (kbStatusByProject[projectId] ?? null) : null;
 
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [copiedFile, setCopiedFile] = useState(false);
@@ -985,6 +993,25 @@ export function WorkspaceFilePane({
                   </button>
                   <button
                     type="button"
+                    data-testid="workspace-kb-btn"
+                    onClick={() => {
+                      const next = !kbPanelOpen;
+                      setKbPanelOpen(next);
+                      if (next && projectId) {
+                        void fetchKbStatus(projectId);
+                      }
+                    }}
+                    title="项目知识库索引状态 (Hybrid RAG)"
+                    className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
+                    style={{
+                      backgroundColor: kbPanelOpen ? 'var(--accent-cobalt-soft)' : 'transparent',
+                      color: kbPanelOpen ? 'var(--accent-cobalt-solid)' : 'var(--fg-muted)',
+                    }}
+                  >
+                    <Database size={13} />
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => projectId && void fetchFiles(projectId)}
                     title="刷新文件树"
                     className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
@@ -994,6 +1021,93 @@ export function WorkspaceFilePane({
                   </button>
                 </div>
               </div>
+
+              {/* Project Hybrid RAG KB Compact Status & Sync Drawer (ISS-FB09) */}
+              {kbPanelOpen && projectId && (
+                <div
+                  data-testid="workspace-kb-panel"
+                  className="mx-2.5 mb-2 space-y-2 rounded-[10px] p-2.5 text-[11.5px]"
+                  style={{
+                    backgroundColor: 'var(--bg-rail)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium" style={{ color: 'var(--fg-primary)' }}>
+                      知识库索引
+                    </span>
+                    <span className="tabular-nums" style={{ color: 'var(--fg-muted)' }}>
+                      {kbStatus
+                        ? `${kbStatus.docs_count} 文档 · ${kbStatus.chunks_count} 切片 · v${kbStatus.active_generation}`
+                        : '读取中…'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    <button
+                      type="button"
+                      data-testid="kb-sync-incremental-btn"
+                      disabled={indexingKb}
+                      onClick={async () => {
+                        try {
+                          const res = await indexProjectKb(projectId, 'incremental');
+                          showToast(
+                            `增量同步完成：${res.docs_indexed} 篇文档，${res.chunks_indexed} 切片`,
+                            'success',
+                          );
+                        } catch (err) {
+                          showToast(err instanceof Error ? err.message : '同步失败', 'error');
+                        }
+                      }}
+                      className="h-6 rounded-[6px] px-2 text-[11px] font-medium text-white disabled:opacity-50"
+                      style={{ backgroundColor: 'var(--accent-cobalt-solid)' }}
+                    >
+                      {indexingKb ? '索引中…' : '增量同步'}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="kb-sync-rebuild-btn"
+                      disabled={indexingKb}
+                      onClick={async () => {
+                        try {
+                          const res = await indexProjectKb(projectId, 'rebuild');
+                          showToast(
+                            `全量重建完成：${res.docs_indexed} 篇文档，${res.chunks_indexed} 切片`,
+                            'success',
+                          );
+                        } catch (err) {
+                          showToast(err instanceof Error ? err.message : '重建失败', 'error');
+                        }
+                      }}
+                      className="h-6 rounded-[6px] px-2 text-[11px] transition-colors hover:bg-[var(--hover-wash-strong)] disabled:opacity-50"
+                      style={{
+                        backgroundColor: 'var(--bg-surface)',
+                        color: 'var(--fg-secondary)',
+                      }}
+                    >
+                      全量重建
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="kb-clear-btn"
+                      disabled={indexingKb}
+                      onClick={async () => {
+                        const ok = window.confirm('确定清空当前项目的知识库检索索引吗？');
+                        if (!ok) return;
+                        try {
+                          await clearProjectKb(projectId);
+                          showToast('已清空项目知识库索引', 'info');
+                        } catch (err) {
+                          showToast(err instanceof Error ? err.message : '清空失败', 'error');
+                        }
+                      }}
+                      className="h-6 rounded-[6px] px-2 text-[11px] transition-colors hover:bg-[var(--hover-wash)] disabled:opacity-50"
+                      style={{ color: 'var(--accent-coral-solid)' }}
+                    >
+                      清空索引
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Inline Create File/Folder Bar */}
               {creatingKind && (

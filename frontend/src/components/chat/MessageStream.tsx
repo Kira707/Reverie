@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowDown,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -15,9 +17,10 @@ import {
 } from 'lucide-react';
 import { formatRelativeTime } from '@/core/formatTime';
 import { sharedStreamFeather } from '@/core/streamFeather';
-import type { GoalProgressOut, ProjectOut } from '@/types/api';
+import type { GoalProgressOut, ProjectOut, ResolveInteractionRequest } from '@/types/api';
 import type { RagCitation } from '@/types/events';
-import type { CompactionDividerItem, RenderTurn, StreamItem } from '@/types/ui';
+import type { CompactionDividerItem, GoalCompletionReport, RenderTurn, StreamItem } from '@/types/ui';
+import { AskUserCard } from './AskUserCard';
 import { GoalBanner } from './GoalBanner';
 import { HitlApprovalCard } from './HitlApprovalCard';
 import { NavigatorRail } from './NavigatorRail';
@@ -55,10 +58,113 @@ interface MessageStreamProps {
   onLoadOlderEvents: () => void;
   onQuickPrompt: (prompt: string) => void;
   onForkAtSeq: (atSeq: number) => void;
-  onSubmitApproval: (callId: string, approved: boolean, reason?: string) => void;
-  onPlanRequestModify: (callId: string, feedback: string) => void;
+  onSubmitApproval: (
+    callId: string,
+    approved: boolean,
+    reason?: string,
+    suspensionId?: string | null,
+  ) => void;
+  onResolveInteraction?: (suspensionId: string, payload: ResolveInteractionRequest) => void;
+  onPlanRequestModify: (callId: string, feedback: string, suspensionId?: string | null) => void;
   onOpenSubagentSession: (childSessionId: string) => void;
   onOpenFilePreview: (path: string, startLine?: number, endLine?: number) => void;
+}
+
+const GOAL_REPORT_BADGE: Record<
+  GoalCompletionReport['reportStatus'],
+  { label: string; color: string; bg: string }
+> = {
+  reported: {
+    label: '目标已达成',
+    color: 'var(--accent-emerald-solid)',
+    bg: 'var(--accent-emerald-soft)',
+  },
+  fallback: {
+    label: '自动汇总报告',
+    color: 'var(--accent-cobalt-solid)',
+    bg: 'var(--accent-cobalt-soft)',
+  },
+  truncated: {
+    label: '报告已截断',
+    color: 'var(--accent-amber-solid)',
+    bg: 'var(--accent-amber-soft)',
+  },
+  incomplete: {
+    label: '未完全达成',
+    color: 'var(--accent-amber-solid)',
+    bg: 'var(--accent-amber-soft)',
+  },
+  pending: {
+    label: '正在整理报告',
+    color: 'var(--fg-muted)',
+    bg: 'var(--bg-subtle)',
+  },
+};
+
+function GoalCompletionCard({ report }: { report: GoalCompletionReport }) {
+  const badge = GOAL_REPORT_BADGE[report.reportStatus] ?? GOAL_REPORT_BADGE.reported;
+  return (
+    <div
+      data-testid="goal-completion-card"
+      data-report-status={report.reportStatus}
+      className="my-2 overflow-hidden rounded-[14px]"
+      style={{
+        backgroundColor: 'var(--bg-surface)',
+        border: '1px solid var(--border-subtle)',
+        boxShadow: 'var(--shadow-card)',
+      }}
+    >
+      <div
+        className="flex items-center justify-between gap-2 px-4 py-2.5"
+        style={{
+          backgroundColor: badge.bg,
+          borderBottom: '1px solid var(--border-subtle)',
+        }}
+      >
+        <span
+          className="flex items-center gap-1.5 text-[12.5px] font-medium"
+          style={{ color: badge.color }}
+        >
+          <CheckCircle2 size={14} />
+          <span>Goal 执行完成总结</span>
+        </span>
+        <span
+          className="rounded-full px-2 py-0.5 text-[11px] font-medium"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            color: badge.color,
+          }}
+        >
+          {badge.label}
+        </span>
+      </div>
+
+      <div className="space-y-3 px-4 py-3 text-[13.5px]">
+        {report.summary && <SafeMarkdown content={report.summary} />}
+
+        {report.evidence.length > 0 && (
+          <div
+            className="rounded-[10px] px-3 py-2.5"
+            style={{ backgroundColor: 'var(--bg-rail)' }}
+          >
+            <div
+              className="mb-1.5 text-[11.5px] font-medium"
+              style={{ color: 'var(--fg-muted)' }}
+            >
+              关键证据与核验项
+            </div>
+            <ul className="list-disc space-y-1 pl-4 text-[12.5px]" style={{ color: 'var(--fg-secondary)' }}>
+              {report.evidence.map((item, idx) => (
+                <li key={idx} className="break-words">
+                  {item}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function CompactionDivider({ item }: { item: CompactionDividerItem }) {
@@ -152,8 +258,14 @@ export interface TurnViewProps {
   highlighted?: boolean;
   isPulsing?: boolean;
   onForkAtSeq?: (atSeq: number) => void;
-  onSubmitApproval?: (callId: string, approved: boolean, reason?: string) => void;
-  onPlanRequestModify?: (callId: string, feedback: string) => void;
+  onSubmitApproval?: (
+    callId: string,
+    approved: boolean,
+    reason?: string,
+    suspensionId?: string | null,
+  ) => void;
+  onResolveInteraction?: (suspensionId: string, payload: ResolveInteractionRequest) => void;
+  onPlanRequestModify?: (callId: string, feedback: string, suspensionId?: string | null) => void;
   onOpenSubagentSession?: (childSessionId: string) => void;
   onOpenFilePreview?: (path: string, startLine?: number, endLine?: number) => void;
 }
@@ -168,6 +280,7 @@ export function TurnView({
   highlighted = false,
   isPulsing = false,
   onSubmitApproval,
+  onResolveInteraction,
   onPlanRequestModify,
   onOpenSubagentSession,
   onOpenFilePreview,
@@ -263,8 +376,10 @@ export function TurnView({
                           key={tc.id}
                           item={tc}
                           submitting={isStreaming}
-                          onApprove={(id) => onSubmitApproval(id, true)}
-                          onRequestModify={onPlanRequestModify}
+                          onApprove={(id) => onSubmitApproval(id, true, '', tc.suspensionId)}
+                          onRequestModify={(id, fb) =>
+                            onPlanRequestModify(id, fb, tc.suspensionId)
+                          }
                         />
                       );
                     }
@@ -275,8 +390,10 @@ export function TurnView({
                           item={tc}
                           isPrimaryPending={primaryPendingApprovalId === tc.id}
                           submitting={isStreaming}
-                          onApprove={(id) => onSubmitApproval(id, true)}
-                          onDeny={(id, reason) => onSubmitApproval(id, false, reason)}
+                          onApprove={(id) => onSubmitApproval(id, true, '', tc.suspensionId)}
+                          onDeny={(id, reason) =>
+                            onSubmitApproval(id, false, reason, tc.suspensionId)
+                          }
                         />
                       );
                     }
@@ -373,6 +490,34 @@ export function TurnView({
           );
         })}
 
+        {/* Structured Ask-User Question Cards (interaction/question) */}
+        {turn.questionItems.map((qItem) => (
+          <AskUserCard
+            key={qItem.suspensionId}
+            item={qItem}
+            submitting={isStreaming || readOnly}
+            onResolve={(suspId, payload) => onResolveInteraction?.(suspId, payload)}
+          />
+        ))}
+
+        {/* Structured Goal Completion Report Card (USR-17) */}
+        {turn.goalCompletion && <GoalCompletionCard report={turn.goalCompletion} />}
+
+        {/* Output Truncation Gentle Badge */}
+        {turn.truncated && !turn.isRunning && (
+          <div
+            data-testid="turn-truncated-badge"
+            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px]"
+            style={{
+              backgroundColor: 'var(--accent-amber-soft)',
+              color: 'var(--accent-amber-solid)',
+            }}
+          >
+            <AlertTriangle size={12} />
+            <span>输出达到长度上限已截断，可发送「继续」补全剩余内容</span>
+          </div>
+        )}
+
         {/* Running Indicator */}
         {turn.isRunning && (
           <div className="flex items-center gap-2 py-1 text-[13px]" style={{ color: 'var(--fg-muted)' }}>
@@ -439,6 +584,7 @@ export function MessageStream({
   onQuickPrompt,
   onForkAtSeq,
   onSubmitApproval,
+  onResolveInteraction,
   onPlanRequestModify,
   onOpenSubagentSession,
   onOpenFilePreview,
@@ -699,6 +845,7 @@ export function MessageStream({
                       highlighted={pulsingTurnSeq === item.turn.userSeq}
                       onForkAtSeq={onForkAtSeq}
                       onSubmitApproval={onSubmitApproval}
+                      onResolveInteraction={onResolveInteraction}
                       onPlanRequestModify={onPlanRequestModify}
                       onOpenSubagentSession={onOpenSubagentSession}
                       onOpenFilePreview={onOpenFilePreview}
