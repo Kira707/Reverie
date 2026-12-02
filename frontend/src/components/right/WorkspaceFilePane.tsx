@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   Eye,
+  FileArchive,
   FilePlus2,
   FolderPlus,
   Loader2,
@@ -16,18 +17,22 @@ import {
   RotateCw,
   Trash2,
   Upload,
+  WrapText,
   X,
 } from 'lucide-react';
 import {
   getProjectFileDownloadUrl,
+  getProjectFileRawUrl,
   previewProjectFileApi,
 } from '@/api/client';
 import { SafeMarkdown } from '@/components/chat/SafeMarkdown';
-import { SYNTAX_TOKEN_COLOR, tokenizeCodeLine } from '@/core/syntaxHighlight';
 import { useProjectStore } from '@/stores/projectStore';
 import { useUiStore } from '@/stores/uiStore';
 import type { FilePreviewResponse, FileTreeNode } from '@/types/api';
 import { FileTypeIcon } from './FileTypeIcon';
+import { InlineFileEditor } from './InlineFileEditor';
+import { PdfDualViewer } from './PdfDualViewer';
+import { VirtualizedCodeViewer } from './VirtualizedCodeViewer';
 
 interface WorkspaceFilePaneProps {
   projectId: string | null;
@@ -80,12 +85,15 @@ export function WorkspaceFilePane({
     fetchFiles,
     uploadFile,
     createFileOrDir,
+    updateFileContent,
     renameFileOrDir,
     deleteFile,
   } = useProjectStore();
   const {
     rightFileTreeOpen,
+    wordWrap,
     toggleRightFileTree,
+    toggleWordWrap,
     openFileTab,
     showToast,
   } = useUiStore();
@@ -103,6 +111,9 @@ export function WorkspaceFilePane({
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [mdMode, setMdMode] = useState<'rendered' | 'source'>('source');
+  const [isEditing, setIsEditing] = useState(false);
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [externalUpdateDetected, setExternalUpdateDetected] = useState(false);
 
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [copiedFile, setCopiedFile] = useState(false);
@@ -120,7 +131,6 @@ export function WorkspaceFilePane({
   const moreRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
-  const codeContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -133,7 +143,7 @@ export function WorkspaceFilePane({
   }, []);
 
   const loadPreview = useCallback(
-    async (pid: string, path: string) => {
+    async (pid: string, path: string, full = false) => {
       if (isImagePath(path)) {
         setPreview({
           path,
@@ -143,21 +153,23 @@ export function WorkspaceFilePane({
           preview_kind: 'image',
           editable: false,
           etag: '',
-          inline_url: `/api/projects/${encodeURIComponent(pid)}/files/raw?path=${encodeURIComponent(path)}`,
+          inline_url: getProjectFileRawUrl(pid, path),
           parsed_path: null,
           parse_status: 'none',
           parse_error: null,
           parsed_content: null,
         });
         setPreviewError(null);
+        setExternalUpdateDetected(false);
         setLoadingPreview(false);
         return;
       }
       setLoadingPreview(true);
       setPreviewError(null);
       try {
-        const res = await previewProjectFileApi(pid, path);
+        const res = await previewProjectFileApi(pid, path, full);
         setPreview(res);
+        setExternalUpdateDetected(false);
       } catch (err) {
         setPreview(null);
         setPreviewError(err instanceof Error ? err.message : '读取文件失败');
@@ -168,13 +180,19 @@ export function WorkspaceFilePane({
     [],
   );
 
-  // Reset selected upload folder when switching projects
+  // Reset selected upload folder & editing mode when switching projects
   useEffect(() => {
     setSelectedDirPath('');
     setDragOverDirPath(null);
+    setIsEditing(false);
+    setEditorDirty(false);
+    setExternalUpdateDetected(false);
   }, [projectId]);
 
   useEffect(() => {
+    setIsEditing(false);
+    setEditorDirty(false);
+    setExternalUpdateDetected(false);
     if (!projectId || !activeFilePath) {
       setPreview(null);
       setPreviewError(null);
@@ -189,22 +207,13 @@ export function WorkspaceFilePane({
   useEffect(() => {
     if (fileRefreshNonce === prevRefreshNonceRef.current) return;
     prevRefreshNonceRef.current = fileRefreshNonce;
-    if (projectId && activeFilePath) {
-      void loadPreview(projectId, activeFilePath);
+    if (!projectId || !activeFilePath) return;
+    if (isEditing && editorDirty) {
+      setExternalUpdateDetected(true);
+      return;
     }
-  }, [fileRefreshNonce, projectId, activeFilePath, loadPreview]);
-
-  // Scroll to highlighted line span when jumping from citation
-  useEffect(() => {
-    if (!highlightSpan || !codeContainerRef.current) return;
-    const raf = window.requestAnimationFrame(() => {
-      const target = codeContainerRef.current?.querySelector<HTMLElement>(
-        `[data-code-line="${highlightSpan.start}"]`,
-      );
-      target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [highlightSpan, preview?.path]);
+    void loadPreview(projectId, activeFilePath, isEditing);
+  }, [fileRefreshNonce, projectId, activeFilePath, isEditing, editorDirty, loadPreview]);
 
   // Expand parent directories of activeFilePath automatically
   useEffect(() => {
@@ -381,11 +390,6 @@ export function WorkspaceFilePane({
     if (!activeFilePath) return [];
     return activeFilePath.split('/').filter(Boolean);
   }, [activeFilePath]);
-
-  const codeLines = useMemo(
-    () => (preview?.content ? preview.content.replace(/\r\n/g, '\n').split('\n') : []),
-    [preview?.content],
-  );
 
   const renderTreeNodes = (nodes: FileTreeNode[], depth = 0) => {
     return nodes.map((node) => {
@@ -584,7 +588,51 @@ export function WorkspaceFilePane({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {activeFilePath && isMarkdownPath(activeFilePath) && (
+          {activeFilePath && preview?.editable && (
+            <button
+              type="button"
+              data-testid="toggle-file-edit-btn"
+              onClick={() => {
+                if (isEditing && editorDirty) {
+                  const ok = window.confirm('当前有未保存修改，确定放弃并切换至只读视图吗？');
+                  if (!ok) return;
+                }
+                setIsEditing((v) => !v);
+              }}
+              title={isEditing ? '切换至只读视图' : '原位编辑文件'}
+              className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11.5px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
+              style={{
+                backgroundColor: isEditing ? 'var(--accent-cobalt-soft)' : 'transparent',
+                color: isEditing ? 'var(--accent-cobalt-solid)' : 'var(--fg-secondary)',
+              }}
+            >
+              <Pencil size={12} />
+              <span>{isEditing ? '编辑中' : '编辑'}</span>
+            </button>
+          )}
+
+          {activeFilePath &&
+            preview &&
+            preview.preview_kind !== 'pdf' &&
+            preview.preview_kind !== 'image' &&
+            preview.preview_kind !== 'binary' && (
+              <button
+                type="button"
+                data-testid="toggle-word-wrap-btn"
+                onClick={toggleWordWrap}
+                title={wordWrap ? '关闭自动换行' : '开启自动换行 (Word Wrap)'}
+                className="flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--hover-wash)]"
+                style={{
+                  backgroundColor: wordWrap ? 'var(--accent-cobalt-soft)' : 'transparent',
+                  color: wordWrap ? 'var(--accent-cobalt-solid)' : 'var(--fg-secondary)',
+                }}
+                aria-label="切换自动换行"
+              >
+                <WrapText size={14} />
+              </button>
+            )}
+
+          {activeFilePath && !isEditing && isMarkdownPath(activeFilePath) && (
             <button
               type="button"
               onClick={() => setMdMode((m) => (m === 'rendered' ? 'source' : 'rendered'))}
@@ -689,10 +737,9 @@ export function WorkspaceFilePane({
         ref={splitContainerRef}
         className={`flex min-h-0 flex-1 overflow-hidden ${draggingSplit ? 'select-none' : ''}`}
       >
-        {/* Left: Pure Code / Markdown / Image / Table Reader */}
+        {/* Left: Virtualized Code / Inline Editor / Dual PDF / Markdown / Image / Table / Binary Reader */}
         <div
-          ref={codeContainerRef}
-          className="rev-scroll min-w-0 flex-1 overflow-auto"
+          className="flex min-w-0 flex-1 flex-col overflow-hidden"
           style={{ backgroundColor: 'var(--bg-code)' }}
         >
           {!activeFilePath ? (
@@ -701,7 +748,7 @@ export function WorkspaceFilePane({
                 从右侧工作区选择文件即可阅读内容
               </p>
               <p className="mt-1 text-[12px]" style={{ color: 'var(--fg-placeholder)' }}>
-                支持拖拽上传文件、新建目录、重命名与代码语法高亮
+                支持按目录拖拽上传、原位编辑、PDF 原件/解析对照与万行虚拟滚动
               </p>
             </div>
           ) : loadingPreview ? (
@@ -716,14 +763,78 @@ export function WorkspaceFilePane({
             <div className="p-5 text-[13px]" style={{ color: 'var(--accent-coral-solid)' }}>
               {previewError}
             </div>
-          ) : isImagePath(activeFilePath) && projectId ? (
-            <div className="flex h-full items-center justify-center p-6">
+          ) : isEditing && preview && projectId ? (
+            <InlineFileEditor
+              projectId={projectId}
+              preview={preview}
+              wordWrap={wordWrap}
+              externalUpdateDetected={externalUpdateDetected}
+              onSave={updateFileContent}
+              onReloadLatest={async (full = true) => {
+                await loadPreview(projectId, activeFilePath, full);
+              }}
+              onSaved={(updated, nextContent) => {
+                setPreview((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        content: nextContent,
+                        etag: updated.etag,
+                        size_bytes: updated.size_bytes,
+                        truncated: false,
+                      }
+                    : prev,
+                );
+                setExternalUpdateDetected(false);
+                showToast('文件已保存', 'success');
+              }}
+              onExitEdit={() => setIsEditing(false)}
+              onDirtyChange={setEditorDirty}
+            />
+          ) : preview?.preview_kind === 'pdf' && projectId ? (
+            <PdfDualViewer
+              projectId={projectId}
+              preview={preview}
+              onRefresh={() => void loadPreview(projectId, activeFilePath)}
+            />
+          ) : (preview?.preview_kind === 'image' || isImagePath(activeFilePath)) && projectId ? (
+            <div className="rev-scroll flex h-full items-center justify-center overflow-auto p-6">
               <img
-                src={getProjectFileDownloadUrl(projectId, activeFilePath)}
+                src={preview?.inline_url || getProjectFileRawUrl(projectId, activeFilePath)}
                 alt={activeFilePath}
                 className="max-h-full max-w-full rounded-[10px] object-contain"
                 style={{ boxShadow: 'var(--shadow-card)' }}
               />
+            </div>
+          ) : preview?.preview_kind === 'binary' && projectId ? (
+            <div
+              data-testid="binary-file-card"
+              className="flex h-full flex-col items-center justify-center px-6 text-center"
+            >
+              <div
+                className="flex h-12 w-12 items-center justify-center rounded-[14px]"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--fg-secondary)',
+                }}
+              >
+                <FileArchive size={22} />
+              </div>
+              <div className="mt-3 text-[14px] font-medium" style={{ color: 'var(--fg-primary)' }}>
+                {activeFilePath.split('/').pop()}
+              </div>
+              <div className="tabular-nums mt-1 text-[12px]" style={{ color: 'var(--fg-muted)' }}>
+                二进制文件 · {(preview.size_bytes / 1024).toFixed(1)} KB（不支持纯文本预览）
+              </div>
+              <a
+                href={getProjectFileDownloadUrl(projectId, activeFilePath)}
+                download
+                className="mt-4 inline-flex h-9 items-center gap-1.5 rounded-[10px] px-4 text-[13px] font-medium text-white"
+                style={{ backgroundColor: 'var(--accent-cobalt-solid)' }}
+              >
+                <Download size={14} />
+                <span>下载原文件</span>
+              </a>
             </div>
           ) : isHtmlPath(activeFilePath) && preview ? (
             <iframe
@@ -733,7 +844,7 @@ export function WorkspaceFilePane({
               className="h-full w-full border-0 bg-white"
             />
           ) : isCsvPath(activeFilePath) && preview ? (
-            <div className="overflow-auto p-3">
+            <div className="rev-scroll h-full overflow-auto p-3">
               {(() => {
                 const rows = parseDelimitedRows(
                   preview.content,
@@ -779,45 +890,19 @@ export function WorkspaceFilePane({
               })()}
             </div>
           ) : isMarkdownPath(activeFilePath) && mdMode === 'rendered' && preview ? (
-            <div className="mx-auto max-w-[720px] px-6 py-5">
-              <SafeMarkdown content={preview.content} />
+            <div className="rev-scroll h-full overflow-y-auto">
+              <div className="mx-auto max-w-[720px] px-6 py-5">
+                <SafeMarkdown content={preview.content} />
+              </div>
             </div>
-          ) : (
-            <div className="font-mono-code min-w-max py-3">
-              {codeLines.map((line, idx) => {
-                const lineNo = idx + 1;
-                const isHl =
-                  highlightSpan !== null &&
-                  lineNo >= highlightSpan.start &&
-                  lineNo <= highlightSpan.end;
-                const tokens = tokenizeCodeLine(line, activeFilePath);
-                return (
-                  <div
-                    key={lineNo}
-                    data-code-line={lineNo}
-                    className="flex px-4 leading-[1.68]"
-                    style={{
-                      backgroundColor: isHl ? 'var(--accent-cobalt-soft)' : 'transparent',
-                    }}
-                  >
-                    <span
-                      className="tabular-nums mr-5 w-8 shrink-0 select-none text-right text-[12px]"
-                      style={{ color: 'var(--fg-placeholder)' }}
-                    >
-                      {lineNo}
-                    </span>
-                    <span className="whitespace-pre">
-                      {tokens.map((tok, tIdx) => (
-                        <span key={tIdx} style={{ color: SYNTAX_TOKEN_COLOR[tok.kind] }}>
-                          {tok.text}
-                        </span>
-                      ))}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          ) : preview ? (
+            <VirtualizedCodeViewer
+              filePath={activeFilePath}
+              content={preview.content}
+              wordWrap={wordWrap}
+              highlightSpan={highlightSpan}
+            />
+          ) : null}
         </div>
 
         {/* Hairline Draggable Vertical Divider + Right Workspace File Tree */}
