@@ -90,18 +90,19 @@ export function RightSidebar({
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>, idx: number) => {
     e.preventDefault();
-    if (dragIndex === null) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const side: 'before' | 'after' =
-      e.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
-    let targetIdx = side === 'before' ? idx : idx + 1;
-    if (dragIndex < targetIdx) {
-      targetIdx -= 1;
+    const rawTransfer = e.dataTransfer.getData('text/plain');
+    const parsedFrom =
+      dragIndex !== null
+        ? dragIndex
+        : rawTransfer !== '' && !Number.isNaN(Number(rawTransfer))
+          ? Number(rawTransfer)
+          : null;
+    if (parsedFrom === null || parsedFrom === idx) {
+      setDragIndex(null);
+      setDropIndicator(null);
+      return;
     }
-    const clampedTarget = Math.max(0, Math.min(rightTabs.length - 1, targetIdx));
-    if (clampedTarget !== dragIndex) {
-      reorderRightTabs(dragIndex, clampedTarget, scope);
-    }
+    reorderRightTabs(parsedFrom, idx, scope);
     setDragIndex(null);
     setDropIndicator(null);
   };
@@ -189,6 +190,7 @@ export function RightSidebar({
 
                   <button
                     type="button"
+                    draggable={false}
                     onClick={() => setActiveRightTab(tab.id, scope)}
                     className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                   >

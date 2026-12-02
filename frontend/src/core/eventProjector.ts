@@ -137,9 +137,9 @@ const MODEL_PROFILE_HINTS: Array<{ pattern: string; profile: ModelProfileHint }>
 ];
 
 const DEFAULT_MODEL_PROFILE: ModelProfileHint = {
-  contextWindow: 128_000,
-  maxOutputTokens: 8_192,
-  supportsReasoning: false,
+  contextWindow: 1_000_000,
+  maxOutputTokens: 32_768,
+  supportsReasoning: true,
   tokenLimitKey: 'max_tokens',
   unsupportedParams: [],
 };

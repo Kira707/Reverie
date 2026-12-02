@@ -63,10 +63,6 @@ export function LoginPage() {
       setLocalError('密码至少需要 8 位字符');
       return;
     }
-    if (inviteCode.trim().length < 4) {
-      setLocalError('请输入有效的邀请码');
-      return;
-    }
 
     try {
       await register({
@@ -74,7 +70,7 @@ export function LoginPage() {
         display_name: displayName.trim() || undefined,
         email: email.trim(),
         password,
-        invite_code: inviteCode.trim(),
+        invite_code: inviteCode.trim() || undefined,
       });
       navigate('/workbench', { replace: true });
     } catch {
@@ -247,13 +243,13 @@ export function LoginPage() {
 
               <div>
                 <label className="mb-1.5 block text-[12.5px]" style={{ color: 'var(--fg-secondary)' }}>
-                  邀请码
+                  邀请码（可选）
                 </label>
                 <input
                   type="text"
                   value={inviteCode}
                   onChange={(e) => setInviteCode(e.target.value)}
-                  placeholder="请输入邀请码"
+                  placeholder="开放注册环境可留空"
                   className="h-10 w-full rounded-[10px] px-3.5 font-mono text-[13px] outline-none focus:ring-2 focus:ring-[var(--accent-cobalt-border)]"
                   style={{ backgroundColor: 'var(--bg-subtle)' }}
                 />

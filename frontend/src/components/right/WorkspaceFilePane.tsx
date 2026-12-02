@@ -904,12 +904,37 @@ export function WorkspaceFilePane({
               </div>
             </div>
           ) : preview ? (
-            <VirtualizedCodeViewer
-              filePath={activeFilePath}
-              content={preview.content}
-              wordWrap={wordWrap}
-              highlightSpan={highlightSpan}
-            />
+            <div className="flex h-full flex-col overflow-hidden">
+              {preview.truncated && projectId && (
+                <div
+                  data-testid="preview-truncated-banner"
+                  className="flex shrink-0 items-center justify-between gap-2 px-4 py-1.5 text-[11.5px]"
+                  style={{
+                    backgroundColor: 'var(--accent-amber-soft)',
+                    color: 'var(--accent-amber-solid)',
+                    borderBottom: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <span>当前仅显示文件前段预览（{(preview.size_bytes / 1024).toFixed(0)} KB）</span>
+                  <button
+                    type="button"
+                    data-testid="preview-load-full-btn"
+                    onClick={() => void loadPreview(projectId, activeFilePath, true)}
+                    className="rounded-[6px] px-2 py-0.5 font-medium underline hover:opacity-85"
+                  >
+                    加载完整内容
+                  </button>
+                </div>
+              )}
+              <div className="min-h-0 flex-1">
+                <VirtualizedCodeViewer
+                  filePath={activeFilePath}
+                  content={preview.content}
+                  wordWrap={wordWrap}
+                  highlightSpan={highlightSpan}
+                />
+              </div>
+            </div>
           ) : null}
         </div>
 
