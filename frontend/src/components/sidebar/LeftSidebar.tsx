@@ -220,7 +220,7 @@ export function LeftSidebar({
         <button
           type="button"
           data-testid="sidebar-extensions-btn"
-          onClick={openExtensionsTab}
+          onClick={() => openExtensionsTab()}
           className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-[14px] font-normal transition-colors hover:bg-[var(--hover-wash)]"
           style={{ color: 'var(--fg-primary)' }}
         >

@@ -227,6 +227,10 @@ export function WorkbenchPage() {
     projectTree[0] ??
     null;
 
+  useEffect(() => {
+    useUiStore.getState().setActiveTabProject(activeProject?.id ?? null);
+  }, [activeProject?.id]);
+
   const allSessions = useMemo(() => projectTree.flatMap((p) => p.sessions), [projectTree]);
   const parentSessionTitle = activeSessionDetail?.parent_id
     ? (allSessions.find((s) => s.id === activeSessionDetail.parent_id)?.title ?? null)

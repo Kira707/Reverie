@@ -167,6 +167,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       });
 
       if (nextActive) {
+        useUiStore.getState().setActiveTabProject(nextActive);
         void get().fetchFiles(nextActive);
       }
       return tree;
@@ -188,6 +189,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         ? { ...s.expandedProjectIds, [projectId]: true }
         : s.expandedProjectIds,
     }));
+    useUiStore.getState().setActiveTabProject(projectId);
     if (projectId) {
       void get().fetchFiles(projectId);
     }
@@ -222,6 +224,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         [project.id]: project.files_revision ?? 0,
       },
     }));
+    useUiStore.getState().setActiveTabProject(project.id);
     void get().fetchFiles(project.id);
     return project;
   },
@@ -239,10 +242,12 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
 
   deleteProject: async (projectId) => {
     await deleteProjectApi(projectId);
+    useUiStore.getState().clearProjectTabs(projectId);
     set((s) => {
       const remaining = s.projectTree.filter((p) => p.id !== projectId);
       const nextActive =
         s.activeProjectId === projectId ? (remaining[0]?.id ?? null) : s.activeProjectId;
+      useUiStore.getState().setActiveTabProject(nextActive);
       return {
         projectTree: remaining,
         projects: remaining,
@@ -390,14 +395,14 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       old_path: oldPath,
       new_path: newPath,
     });
-    useUiStore.getState().renameOpenFileTab(oldPath, renamed.path);
+    useUiStore.getState().renameOpenFileTab(oldPath, renamed.path, projectId);
     await get().fetchFiles(projectId);
     return renamed;
   },
 
   deleteFile: async (projectId, filePath) => {
     await deleteProjectFileApi(projectId, filePath);
-    useUiStore.getState().closeDeletedFileTab(filePath);
+    useUiStore.getState().closeDeletedFileTab(filePath, projectId);
     await get().fetchFiles(projectId);
   },
 

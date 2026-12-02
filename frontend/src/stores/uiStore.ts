@@ -9,6 +9,8 @@ import type {
 } from '@/types/ui';
 
 const THEME_PREF_KEY = 'reverie-theme-pref';
+const WORD_WRAP_KEY = 'reverie-word-wrap';
+const DEFAULT_PROJECT_SCOPE = '__default__';
 
 function resolveEffectiveTheme(pref: ThemePreference): ThemeMode {
   if (pref === 'dark') return 'dark';
@@ -31,6 +33,17 @@ function readInitialThemePref(): ThemePreference {
     }
   }
   return 'light';
+}
+
+function readInitialWordWrap(): boolean {
+  if (typeof window !== 'undefined') {
+    try {
+      return window.localStorage.getItem(WORD_WRAP_KEY) === 'true';
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+  return false;
 }
 
 function applyThemeToDom(effective: ThemeMode, pref: ThemePreference): void {
@@ -57,6 +70,7 @@ interface UiState {
   themePreference: ThemePreference;
   theme: ThemeMode;
   mode: ExecutionMode;
+  wordWrap: boolean;
 
   leftWidth: number;
   leftOpen: boolean;
@@ -65,6 +79,12 @@ interface UiState {
   rightOpen: boolean;
   rightFullscreen: boolean;
   rightFileTreeOpen: boolean;
+
+  /** Per-project isolated right-pane tab state (USR-15). */
+  activeTabProjectId: string;
+  rightTabsByProject: Record<string, RightPaneTab[]>;
+  activeRightTabIdByProject: Record<string, string | null>;
+  /** Convenience mirrors of the currently active project's tabs for legacy readers. */
   rightTabs: RightPaneTab[];
   activeRightTabId: string | null;
 
@@ -91,6 +111,8 @@ interface UiState {
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setMode: (mode: ExecutionMode) => void;
+  setWordWrap: (wrap: boolean) => void;
+  toggleWordWrap: () => void;
 
   setLeftWidth: (width: number) => void;
   resetLeftWidth: () => void;
@@ -106,13 +128,22 @@ interface UiState {
   setRightFileTreeOpen: (open: boolean) => void;
   toggleRightFileTree: () => void;
 
-  openFileTab: (path: string, startLine?: number, endLine?: number) => void;
-  openExtensionsTab: () => void;
-  openTraceTab: (turnIndex?: number) => void;
-  setActiveRightTab: (tabId: string) => void;
-  closeRightTab: (tabId: string) => void;
-  renameOpenFileTab: (oldPath: string, newPath: string) => void;
-  closeDeletedFileTab: (deletedPath: string) => void;
+  setActiveTabProject: (projectId: string | null) => void;
+  clearProjectTabs: (projectId: string) => void;
+  openFileTab: (path: string, startLine?: number, endLine?: number, projectId?: string | null) => void;
+  openExtensionsTab: (projectId?: string | null) => void;
+  openTraceTab: (turnIndex?: number, projectId?: string | null) => void;
+  openLauncherTab: (projectId?: string | null) => void;
+  replaceLauncherTab: (
+    launcherTabId: string,
+    target: 'workspace' | 'extensions' | 'trace',
+    projectId?: string | null,
+  ) => void;
+  reorderRightTabs: (fromIndex: number, toIndex: number, projectId?: string | null) => void;
+  setActiveRightTab: (tabId: string, projectId?: string | null) => void;
+  closeRightTab: (tabId: string, projectId?: string | null) => void;
+  renameOpenFileTab: (oldPath: string, newPath: string, projectId?: string | null) => void;
+  closeDeletedFileTab: (deletedPath: string, projectId?: string | null) => void;
 
   openSettings: (section?: SettingsSection) => void;
   closeSettings: () => void;
@@ -140,10 +171,47 @@ interface UiState {
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let pulseTimer: ReturnType<typeof setTimeout> | null = null;
 let goalAuraTimer: ReturnType<typeof setTimeout> | null = null;
+let launcherSeq = 1;
 
 function basename(filePath: string): string {
   const parts = filePath.split('/').filter(Boolean);
   return parts[parts.length - 1] ?? filePath;
+}
+
+function resolveScope(
+  explicitProjectId: string | null | undefined,
+  activeTabProjectId: string,
+): string {
+  if (typeof explicitProjectId === 'string' && explicitProjectId.length > 0) {
+    return explicitProjectId;
+  }
+  return activeTabProjectId || DEFAULT_PROJECT_SCOPE;
+}
+
+function updateProjectTabState(
+  state: UiState,
+  scope: string,
+  nextTabs: RightPaneTab[],
+  nextActiveId: string | null,
+): Pick<
+  UiState,
+  'rightTabsByProject' | 'activeRightTabIdByProject' | 'rightTabs' | 'activeRightTabId'
+> {
+  const rightTabsByProject = {
+    ...state.rightTabsByProject,
+    [scope]: nextTabs,
+  };
+  const activeRightTabIdByProject = {
+    ...state.activeRightTabIdByProject,
+    [scope]: nextActiveId,
+  };
+  const isCurrentScope = scope === state.activeTabProjectId;
+  return {
+    rightTabsByProject,
+    activeRightTabIdByProject,
+    rightTabs: isCurrentScope ? nextTabs : state.rightTabs,
+    activeRightTabId: isCurrentScope ? nextActiveId : state.activeRightTabId,
+  };
 }
 
 const initialPref = readInitialThemePref();
@@ -153,6 +221,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   themePreference: initialPref,
   theme: initialEffective,
   mode: 'standard',
+  wordWrap: readInitialWordWrap(),
 
   leftWidth: 260,
   leftOpen: true,
@@ -160,6 +229,10 @@ export const useUiStore = create<UiState>((set, get) => ({
   rightOpen: false,
   rightFullscreen: false,
   rightFileTreeOpen: true,
+
+  activeTabProjectId: DEFAULT_PROJECT_SCOPE,
+  rightTabsByProject: {},
+  activeRightTabIdByProject: {},
   rightTabs: [],
   activeRightTabId: null,
 
@@ -203,6 +276,21 @@ export const useUiStore = create<UiState>((set, get) => ({
     set({ mode });
   },
 
+  setWordWrap: (wrap) => {
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(WORD_WRAP_KEY, String(wrap));
+      } catch {
+        // Ignore storage access errors
+      }
+    }
+    set({ wordWrap: wrap });
+  },
+
+  toggleWordWrap: () => {
+    get().setWordWrap(!get().wordWrap);
+  },
+
   setLeftWidth: (width) => {
     const clamped = Math.max(220, Math.min(340, Math.round(width)));
     set({ leftWidth: clamped, leftOpen: true });
@@ -241,10 +329,41 @@ export const useUiStore = create<UiState>((set, get) => ({
   setRightFileTreeOpen: (open) => set({ rightFileTreeOpen: open }),
   toggleRightFileTree: () => set((s) => ({ rightFileTreeOpen: !s.rightFileTreeOpen })),
 
-  openFileTab: (path, startLine, endLine) => {
+  setActiveTabProject: (projectId) => {
+    const scope = projectId || DEFAULT_PROJECT_SCOPE;
+    set((s) => {
+      if (s.activeTabProjectId === scope) return s;
+      const tabs = s.rightTabsByProject[scope] ?? [];
+      const activeId = s.activeRightTabIdByProject[scope] ?? tabs[tabs.length - 1]?.id ?? null;
+      return {
+        activeTabProjectId: scope,
+        rightTabs: tabs,
+        activeRightTabId: activeId,
+      };
+    });
+  },
+
+  clearProjectTabs: (projectId) =>
+    set((s) => {
+      const nextByProject = { ...s.rightTabsByProject };
+      const nextActiveByProject = { ...s.activeRightTabIdByProject };
+      delete nextByProject[projectId];
+      delete nextActiveByProject[projectId];
+      const isCurrent = s.activeTabProjectId === projectId;
+      return {
+        rightTabsByProject: nextByProject,
+        activeRightTabIdByProject: nextActiveByProject,
+        rightTabs: isCurrent ? [] : s.rightTabs,
+        activeRightTabId: isCurrent ? null : s.activeRightTabId,
+      };
+    }),
+
+  openFileTab: (path, startLine, endLine, projectId) => {
     const id = `file:${path}`;
     set((s) => {
-      const exists = s.rightTabs.some((t) => t.id === id);
+      const scope = resolveScope(projectId, s.activeTabProjectId);
+      const currentTabs = s.rightTabsByProject[scope] ?? [];
+      const exists = currentTabs.some((t) => t.id === id);
       const nextTab: RightPaneTab = {
         id,
         kind: 'file',
@@ -254,26 +373,27 @@ export const useUiStore = create<UiState>((set, get) => ({
         endLine,
       };
       const nextTabs = exists
-        ? s.rightTabs.map((t) => (t.id === id ? { ...t, startLine, endLine } : t))
-        : [...s.rightTabs, nextTab];
+        ? currentTabs.map((t) => (t.id === id ? { ...t, startLine, endLine } : t))
+        : [...currentTabs, nextTab];
       return {
         rightOpen: true,
-        rightTabs: nextTabs,
-        activeRightTabId: id,
         inspectorTab: 'files',
         previewAnchor: { path, startLine, endLine, token: Date.now() },
+        ...updateProjectTabState(s, scope, nextTabs, id),
       };
     });
   },
 
-  openExtensionsTab: () => {
+  openExtensionsTab: (projectId) => {
     const id = 'special:extensions';
     set((s) => {
-      const exists = s.rightTabs.some((t) => t.id === id);
+      const scope = resolveScope(projectId, s.activeTabProjectId);
+      const currentTabs = s.rightTabsByProject[scope] ?? [];
+      const exists = currentTabs.some((t) => t.id === id);
       const nextTabs = exists
-        ? s.rightTabs
+        ? currentTabs
         : [
-            ...s.rightTabs,
+            ...currentTabs,
             {
               id,
               kind: 'extensions' as const,
@@ -282,21 +402,22 @@ export const useUiStore = create<UiState>((set, get) => ({
           ];
       return {
         rightOpen: true,
-        rightTabs: nextTabs,
-        activeRightTabId: id,
         inspectorTab: 'skills',
+        ...updateProjectTabState(s, scope, nextTabs, id),
       };
     });
   },
 
-  openTraceTab: (turnIndex) => {
+  openTraceTab: (turnIndex, projectId) => {
     const id = 'special:trace';
     set((s) => {
-      const exists = s.rightTabs.some((t) => t.id === id);
+      const scope = resolveScope(projectId, s.activeTabProjectId);
+      const currentTabs = s.rightTabsByProject[scope] ?? [];
+      const exists = currentTabs.some((t) => t.id === id);
       const nextTabs = exists
-        ? s.rightTabs.map((t) => (t.id === id ? { ...t, turnIndex } : t))
+        ? currentTabs.map((t) => (t.id === id ? { ...t, turnIndex } : t))
         : [
-            ...s.rightTabs,
+            ...currentTabs,
             {
               id,
               kind: 'trace' as const,
@@ -306,50 +427,135 @@ export const useUiStore = create<UiState>((set, get) => ({
           ];
       return {
         rightOpen: true,
-        rightTabs: nextTabs,
-        activeRightTabId: id,
         inspectorTab: 'prompt',
+        ...updateProjectTabState(s, scope, nextTabs, id),
       };
     });
   },
 
-  setActiveRightTab: (tabId) => set({ activeRightTabId: tabId, rightOpen: true }),
-
-  closeRightTab: (tabId) =>
+  openLauncherTab: (projectId) => {
+    const id = `launcher:${Date.now()}-${launcherSeq++}`;
     set((s) => {
-      const idx = s.rightTabs.findIndex((t) => t.id === tabId);
-      if (idx === -1) return s;
-      const nextTabs = s.rightTabs.filter((t) => t.id !== tabId);
-      let nextActive = s.activeRightTabId;
-      if (s.activeRightTabId === tabId) {
-        nextActive =
-          nextTabs[Math.min(idx, nextTabs.length - 1)]?.id ?? null;
-      }
+      const scope = resolveScope(projectId, s.activeTabProjectId);
+      const currentTabs = s.rightTabsByProject[scope] ?? [];
+      const nextTabs: RightPaneTab[] = [
+        ...currentTabs,
+        {
+          id,
+          kind: 'launcher',
+          title: '新标签页',
+        },
+      ];
       return {
-        rightTabs: nextTabs,
-        activeRightTabId: nextActive,
+        rightOpen: true,
+        ...updateProjectTabState(s, scope, nextTabs, id),
+      };
+    });
+  },
+
+  replaceLauncherTab: (launcherTabId, target, projectId) => {
+    set((s) => {
+      const scope = resolveScope(projectId, s.activeTabProjectId);
+      const currentTabs = s.rightTabsByProject[scope] ?? [];
+
+      if (target === 'workspace') {
+        const nextTabs = currentTabs.filter((t) => t.id !== launcherTabId);
+        const existingFile = nextTabs.find((t) => t.kind === 'file');
+        const nextActive = existingFile?.id ?? null;
+        return {
+          rightOpen: true,
+          rightFileTreeOpen: true,
+          inspectorTab: 'files',
+          ...updateProjectTabState(s, scope, nextTabs, nextActive),
+        };
+      }
+
+      const targetId = target === 'extensions' ? 'special:extensions' : 'special:trace';
+      const targetTab: RightPaneTab =
+        target === 'extensions'
+          ? { id: targetId, kind: 'extensions', title: '技能与扩展' }
+          : { id: targetId, kind: 'trace', title: '请求明细' };
+
+      const alreadyExists = currentTabs.some((t) => t.id === targetId);
+      const nextTabs = alreadyExists
+        ? currentTabs.filter((t) => t.id !== launcherTabId)
+        : currentTabs.map((t) => (t.id === launcherTabId ? targetTab : t));
+
+      return {
+        rightOpen: true,
+        inspectorTab: target === 'extensions' ? 'skills' : 'prompt',
+        ...updateProjectTabState(s, scope, nextTabs, targetId),
+      };
+    });
+  },
+
+  reorderRightTabs: (fromIndex, toIndex, projectId) =>
+    set((s) => {
+      const scope = resolveScope(projectId, s.activeTabProjectId);
+      const currentTabs = s.rightTabsByProject[scope] ?? [];
+      if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= currentTabs.length ||
+        toIndex >= currentTabs.length
+      ) {
+        return s;
+      }
+      const nextTabs = [...currentTabs];
+      const [moved] = nextTabs.splice(fromIndex, 1);
+      if (!moved) return s;
+      nextTabs.splice(toIndex, 0, moved);
+      const activeId = s.activeRightTabIdByProject[scope] ?? null;
+      return updateProjectTabState(s, scope, nextTabs, activeId);
+    }),
+
+  setActiveRightTab: (tabId, projectId) =>
+    set((s) => {
+      const scope = resolveScope(projectId, s.activeTabProjectId);
+      const currentTabs = s.rightTabsByProject[scope] ?? [];
+      return {
+        rightOpen: true,
+        ...updateProjectTabState(s, scope, currentTabs, tabId),
       };
     }),
 
-  renameOpenFileTab: (oldPath, newPath) =>
+  closeRightTab: (tabId, projectId) =>
     set((s) => {
+      const scope = resolveScope(projectId, s.activeTabProjectId);
+      const currentTabs = s.rightTabsByProject[scope] ?? [];
+      const idx = currentTabs.findIndex((t) => t.id === tabId);
+      if (idx === -1) return s;
+      const nextTabs = currentTabs.filter((t) => t.id !== tabId);
+      let nextActive = s.activeRightTabIdByProject[scope] ?? null;
+      if (nextActive === tabId) {
+        nextActive = nextTabs[Math.min(idx, nextTabs.length - 1)]?.id ?? null;
+      }
+      return updateProjectTabState(s, scope, nextTabs, nextActive);
+    }),
+
+  renameOpenFileTab: (oldPath, newPath, projectId) =>
+    set((s) => {
+      const scope = resolveScope(projectId, s.activeTabProjectId);
+      const currentTabs = s.rightTabsByProject[scope] ?? [];
       const oldId = `file:${oldPath}`;
       const newId = `file:${newPath}`;
-      const nextTabs = s.rightTabs.map((t) =>
+      const nextTabs = currentTabs.map((t) =>
         t.id === oldId
           ? { ...t, id: newId, title: basename(newPath), filePath: newPath }
           : t,
       );
-      return {
-        rightTabs: nextTabs,
-        activeRightTabId: s.activeRightTabId === oldId ? newId : s.activeRightTabId,
-      };
+      const currentActive = s.activeRightTabIdByProject[scope] ?? null;
+      const nextActive = currentActive === oldId ? newId : currentActive;
+      return updateProjectTabState(s, scope, nextTabs, nextActive);
     }),
 
-  closeDeletedFileTab: (deletedPath) => {
+  closeDeletedFileTab: (deletedPath, projectId) => {
+    const scope = resolveScope(projectId, get().activeTabProjectId);
     const id = `file:${deletedPath}`;
-    if (get().rightTabs.some((t) => t.id === id)) {
-      get().closeRightTab(id);
+    const tabs = get().rightTabsByProject[scope] ?? [];
+    if (tabs.some((t) => t.id === id)) {
+      get().closeRightTab(id, scope);
     }
   },
 

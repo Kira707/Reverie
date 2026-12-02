@@ -16,6 +16,7 @@ import {
   RotateCw,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   getProjectFileDownloadUrl,
@@ -75,6 +76,7 @@ export function WorkspaceFilePane({
 }: WorkspaceFilePaneProps) {
   const {
     fileTreeByProject,
+    fileRefreshNonceByProject,
     fetchFiles,
     uploadFile,
     createFileOrDir,
@@ -92,6 +94,7 @@ export function WorkspaceFilePane({
     () => (projectId ? (fileTreeByProject[projectId] ?? []) : []),
     [projectId, fileTreeByProject],
   );
+  const fileRefreshNonce = projectId ? (fileRefreshNonceByProject[projectId] ?? 0) : 0;
 
   const [treeWidth, setTreeWidth] = useState(235);
   const [draggingSplit, setDraggingSplit] = useState(false);
@@ -104,7 +107,9 @@ export function WorkspaceFilePane({
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [copiedFile, setCopiedFile] = useState(false);
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [selectedDirPath, setSelectedDirPath] = useState('');
   const [dragOverTree, setDragOverTree] = useState(false);
+  const [dragOverDirPath, setDragOverDirPath] = useState<string | null>(null);
 
   const [creatingKind, setCreatingKind] = useState<'file' | 'dir' | null>(null);
   const [createDraft, setCreateDraft] = useState('');
@@ -163,6 +168,12 @@ export function WorkspaceFilePane({
     [],
   );
 
+  // Reset selected upload folder when switching projects
+  useEffect(() => {
+    setSelectedDirPath('');
+    setDragOverDirPath(null);
+  }, [projectId]);
+
   useEffect(() => {
     if (!projectId || !activeFilePath) {
       setPreview(null);
@@ -172,6 +183,16 @@ export function WorkspaceFilePane({
     setMdMode(isMarkdownPath(activeFilePath) ? 'rendered' : 'source');
     void loadPreview(projectId, activeFilePath);
   }, [projectId, activeFilePath, loadPreview]);
+
+  // Real-time refresh of open file preview when backend broadcasts project.files_changed (USR-18)
+  const prevRefreshNonceRef = useRef(fileRefreshNonce);
+  useEffect(() => {
+    if (fileRefreshNonce === prevRefreshNonceRef.current) return;
+    prevRefreshNonceRef.current = fileRefreshNonce;
+    if (projectId && activeFilePath) {
+      void loadPreview(projectId, activeFilePath);
+    }
+  }, [fileRefreshNonce, projectId, activeFilePath, loadPreview]);
 
   // Scroll to highlighted line span when jumping from citation
   useEffect(() => {
@@ -246,6 +267,50 @@ export function WorkspaceFilePane({
     }
   };
 
+  const expandPathAncestors = useCallback((dirPath: string) => {
+    const parts = dirPath.split('/').filter(Boolean);
+    if (parts.length === 0) return;
+    setExpandedDirs((prev) => {
+      const next = { ...prev };
+      let acc = '';
+      for (const part of parts) {
+        acc = acc ? `${acc}/${part}` : part;
+        next[acc] = true;
+      }
+      return next;
+    });
+  }, []);
+
+  const uploadFilesToDir = useCallback(
+    async (files: File[], targetDir: string) => {
+      if (!projectId || files.length === 0) return;
+      const cleanDir = targetDir.replace(/^\/+|\/+$/g, '');
+      let uploadedCount = 0;
+      for (const file of files) {
+        const relPath = cleanDir ? `${cleanDir}/${file.name}` : file.name;
+        try {
+          const res = await uploadFile(projectId, file, false, relPath);
+          uploadedCount += 1;
+          if (cleanDir) {
+            expandPathAncestors(cleanDir);
+          }
+          openFileTab(res.path, undefined, undefined, projectId);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : `上传 ${file.name} 失败`, 'error');
+        }
+      }
+      if (uploadedCount > 0) {
+        showToast(
+          cleanDir
+            ? `已上传 ${uploadedCount} 个文件至 ${cleanDir}/`
+            : `已上传 ${uploadedCount} 个文件`,
+          'success',
+        );
+      }
+    },
+    [projectId, uploadFile, expandPathAncestors, openFileTab, showToast],
+  );
+
   const handleCreateSubmit = async () => {
     if (!projectId || !creatingKind) return;
     const cleaned = createDraft.trim().replace(/^\/+/, '');
@@ -253,12 +318,20 @@ export function WorkspaceFilePane({
       setCreatingKind(null);
       return;
     }
+    const targetPath =
+      selectedDirPath && !cleaned.includes('/') ? `${selectedDirPath}/${cleaned}` : cleaned;
     try {
-      const created = await createFileOrDir(projectId, cleaned, creatingKind === 'dir', '');
+      const created = await createFileOrDir(projectId, targetPath, creatingKind === 'dir', '');
       setCreatingKind(null);
       setCreateDraft('');
+      if (selectedDirPath) {
+        expandPathAncestors(selectedDirPath);
+      }
       if (!created.is_dir) {
-        openFileTab(created.path);
+        openFileTab(created.path, undefined, undefined, projectId);
+      } else {
+        setSelectedDirPath(created.path);
+        expandPathAncestors(created.path);
       }
       showToast(`已创建 ${created.name}`, 'success');
     } catch (err) {
@@ -294,21 +367,14 @@ export function WorkspaceFilePane({
     }
   };
 
-  const handleDropFiles = async (e: React.DragEvent<HTMLElement>) => {
+  const handleDropFiles = async (e: React.DragEvent<HTMLElement>, overrideDir?: string) => {
     e.preventDefault();
+    e.stopPropagation();
     setDragOverTree(false);
-    if (!projectId) return;
+    setDragOverDirPath(null);
     const files = Array.from(e.dataTransfer.files);
     if (files.length === 0) return;
-    for (const file of files) {
-      try {
-        const res = await uploadFile(projectId, file);
-        openFileTab(res.path);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : `上传 ${file.name} 失败`, 'error');
-      }
-    }
-    showToast(`已上传 ${files.length} 个文件`, 'success');
+    await uploadFilesToDir(files, overrideDir !== undefined ? overrideDir : selectedDirPath);
   };
 
   const breadcrumbSegments = useMemo(() => {
@@ -324,32 +390,75 @@ export function WorkspaceFilePane({
   const renderTreeNodes = (nodes: FileTreeNode[], depth = 0) => {
     return nodes.map((node) => {
       const isExpanded = Boolean(expandedDirs[node.path]);
-      const isSelected = !node.is_dir && node.path === activeFilePath;
+      const isSelectedFile = !node.is_dir && node.path === activeFilePath;
+      const isSelectedDir = node.is_dir && node.path === selectedDirPath;
+      const isDragTargetDir = node.is_dir && dragOverDirPath === node.path;
+      const isSelected = isSelectedFile || isSelectedDir;
       const isRenaming = renamingPath === node.path;
 
       return (
         <div key={node.path}>
           <div
             data-testid={`file-tree-node-${node.path}`}
+            data-selected-dir={isSelectedDir ? 'true' : undefined}
+            onDragOver={
+              node.is_dir
+                ? (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDragOverDirPath(node.path);
+                    setDragOverTree(false);
+                  }
+                : undefined
+            }
+            onDragLeave={
+              node.is_dir
+                ? (e) => {
+                    e.stopPropagation();
+                    if (dragOverDirPath === node.path) setDragOverDirPath(null);
+                  }
+                : undefined
+            }
+            onDrop={
+              node.is_dir
+                ? (e) => {
+                    void handleDropFiles(e, node.path);
+                  }
+                : undefined
+            }
             className="group flex items-center gap-1 rounded-[7px] py-1 pr-1.5 transition-colors"
             style={{
               paddingLeft: `${8 + depth * 14}px`,
-              backgroundColor: isSelected ? 'var(--bg-active)' : 'transparent',
+              backgroundColor: isDragTargetDir
+                ? 'var(--accent-cobalt-soft)'
+                : isSelected
+                  ? 'var(--bg-active)'
+                  : 'transparent',
+              boxShadow: isDragTargetDir ? 'inset 0 0 0 1px var(--accent-cobalt-border)' : 'none',
             }}
             onMouseEnter={(e) => {
-              if (!isSelected) e.currentTarget.style.backgroundColor = 'var(--hover-wash)';
+              if (!isSelected && !isDragTargetDir) {
+                e.currentTarget.style.backgroundColor = 'var(--hover-wash)';
+              }
             }}
             onMouseLeave={(e) => {
-              if (!isSelected) e.currentTarget.style.backgroundColor = 'transparent';
+              if (!isSelected && !isDragTargetDir) {
+                e.currentTarget.style.backgroundColor = 'transparent';
+              }
             }}
           >
             <button
               type="button"
               onClick={() => {
                 if (node.is_dir) {
+                  setSelectedDirPath(node.path);
                   setExpandedDirs((prev) => ({ ...prev, [node.path]: !prev[node.path] }));
                 } else {
-                  openFileTab(node.path);
+                  const parentDir = node.path.includes('/')
+                    ? node.path.slice(0, node.path.lastIndexOf('/'))
+                    : '';
+                  setSelectedDirPath(parentDir);
+                  openFileTab(node.path, undefined, undefined, projectId);
                 }
               }}
               className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
@@ -745,18 +854,14 @@ export function WorkspaceFilePane({
                 <div className="flex items-center gap-0.5">
                   <input
                     ref={fileUploadInputRef}
+                    data-testid="workspace-file-upload-input"
                     type="file"
                     multiple
                     className="hidden"
                     onChange={async (e) => {
                       const files = Array.from(e.target.files ?? []);
                       e.target.value = '';
-                      if (!projectId || files.length === 0) return;
-                      for (const f of files) {
-                        const res = await uploadFile(projectId, f);
-                        openFileTab(res.path);
-                      }
-                      showToast(`已上传 ${files.length} 个文件`, 'success');
+                      await uploadFilesToDir(files, selectedDirPath);
                     }}
                   />
                   <button
@@ -765,7 +870,7 @@ export function WorkspaceFilePane({
                       setCreatingKind('file');
                       setCreateDraft('');
                     }}
-                    title="新建文件"
+                    title={selectedDirPath ? `在 ${selectedDirPath}/ 中新建文件` : '新建文件'}
                     className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
                     style={{ color: 'var(--fg-muted)' }}
                   >
@@ -777,7 +882,7 @@ export function WorkspaceFilePane({
                       setCreatingKind('dir');
                       setCreateDraft('');
                     }}
-                    title="新建文件夹"
+                    title={selectedDirPath ? `在 ${selectedDirPath}/ 中新建文件夹` : '新建文件夹'}
                     className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
                     style={{ color: 'var(--fg-muted)' }}
                   >
@@ -785,10 +890,11 @@ export function WorkspaceFilePane({
                   </button>
                   <button
                     type="button"
+                    data-testid="workspace-upload-btn"
                     onClick={() => fileUploadInputRef.current?.click()}
-                    title="上传文件"
+                    title={selectedDirPath ? `上传至 ${selectedDirPath}/` : '上传至根目录'}
                     className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
-                    style={{ color: 'var(--fg-muted)' }}
+                    style={{ color: selectedDirPath ? 'var(--accent-cobalt-solid)' : 'var(--fg-muted)' }}
                   >
                     <Upload size={13} />
                   </button>
@@ -827,12 +933,50 @@ export function WorkspaceFilePane({
                 </div>
               )}
 
+              {/* Target Folder Hint Pill when a Subdirectory is Selected (USR-10) */}
+              {selectedDirPath && (
+                <div
+                  data-testid="upload-target-dir-pill"
+                  className="mx-2.5 mb-1.5 flex items-center justify-between gap-1.5 rounded-[7px] px-2 py-1 text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--accent-cobalt-soft)',
+                    color: 'var(--accent-cobalt-solid)',
+                  }}
+                >
+                  <span className="truncate font-mono">上传至 {selectedDirPath}/</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDirPath('')}
+                    title="重置为项目根目录"
+                    className="shrink-0 rounded p-0.5 hover:bg-[var(--hover-wash-strong)]"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              )}
+
               {/* Real Nested File Tree */}
-              <div className="rev-scroll min-h-0 flex-1 overflow-y-auto px-1.5 pb-4">
-                <div className="mb-1 flex items-center gap-1.5 px-2 py-1 text-[13px] font-medium" style={{ color: 'var(--fg-primary)' }}>
+              <div
+                className="rev-scroll min-h-0 flex-1 overflow-y-auto px-1.5 pb-4"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) {
+                    setSelectedDirPath('');
+                  }
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setSelectedDirPath('')}
+                  className="mb-1 flex w-full items-center gap-1.5 rounded-[7px] px-2 py-1 text-left text-[13px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
+                  style={{
+                    color: 'var(--fg-primary)',
+                    backgroundColor: selectedDirPath === '' ? 'var(--bg-subtle)' : 'transparent',
+                  }}
+                  title="点击选择项目根目录作为上传位置"
+                >
                   <FileTypeIcon name={projectName} isDir isOpen size={15} />
                   <span className="truncate">{projectName}</span>
-                </div>
+                </button>
 
                 {fileTree.length === 0 ? (
                   <div className="px-3 py-6 text-center text-[12px]" style={{ color: 'var(--fg-muted)' }}>
