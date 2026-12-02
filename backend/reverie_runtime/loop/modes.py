@@ -340,7 +340,7 @@ class GoalModePolicy:
 def render_mode_instructions(
     mode: str, *, goal_contract: GoalContract | None = None
 ) -> str:
-    """Return mode-specific instruction block (used both for static prefix and tail injection)."""
+    """Render the active mode and its contract for a tail injection."""
     if mode == "plan":
         return _load_prompt_file("plan_mode.md")
     if mode == "goal":
@@ -360,20 +360,7 @@ def render_mode_instructions(
                 f"max_consecutive_errors={goal_contract.max_consecutive_errors}"
             )
         return extra
-    return ""
-
-
-def compose_mode_system_prompt(
-    base_prompt: str,
-    mode: str,
-    *,
-    goal_contract: GoalContract | None = None,
-) -> str:
-    """Append mode-specific static instructions once into the frozen system prompt."""
-    extra = render_mode_instructions(mode, goal_contract=goal_contract)
-    if extra:
-        return f"{base_prompt.rstrip()}\n\n{extra}"
-    return base_prompt
+    return "Standard mode is active. Follow the user's current request under the standard execution policy."
 
 
 def attach_mode_hooks(

@@ -27,6 +27,13 @@ class LLMError(RuntimeError):
         self.usage = usage
 
 
+class LLMQuotaExceeded(LLMError):
+    """The admission policy rejected a request before it reached the provider."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=402, kind="quota_exceeded")
+
+
 @dataclass(frozen=True, slots=True)
 class LLMToolCall:
     id: str

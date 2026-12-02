@@ -19,7 +19,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from ..context import RuntimeContext, RuntimeMode
+from ..context import OperationInterrupted, RuntimeContext, RuntimeMode
 from ..events import (
     AGENT_ERROR,
     AGENT_INTERRUPT,
@@ -51,12 +51,15 @@ from ..events import (
     make_user_message_data,
 )
 from ..llm._streaming import RETRYABLE_STATUS_CODES, transport_error
-from ..llm.types import LLMDelta, LLMError, LLMResult, LLMToolCall, validate_tool_call_ids
+from ..llm.types import LLMDelta, LLMError, LLMQuotaExceeded, LLMResult, LLMToolCall, validate_tool_call_ids
 from ..protocols import ToolContext, ToolOutput
 from ..session.compaction import (
     BUDGET_EVENT_TYPES, compact_session, context_budget, estimate_context_prompt_tokens, request_size,
 )
-from ..session.projection import _filter_rolled_back, derive_messages, latest_snapshot, read_context
+from ..session.projection import (
+    _filter_rolled_back, covered_sequence, derive_messages, latest_compaction, latest_snapshot,
+    mode_injection_identity, read_context,
+)
 from ..tools.registry import ToolArgumentError, parse_arguments
 from .hooks import HookBus, make_default_hook_bus
 from .modes import (
@@ -156,6 +159,26 @@ def _turn_events(log: list[SessionEvent], turn_id: str) -> list[SessionEvent]:
 
 def _epoch_fields(ctx: RuntimeContext) -> dict[str, Any]:
     return {key: ctx.metadata.get(key) for key in ("turn_id", "mode_epoch_id")}
+
+
+def _mode_injection(ctx: RuntimeContext) -> dict[str, Any]:
+    instructions = render_mode_instructions(ctx.execution_mode, goal_contract=ctx.metadata.get("goal_contract"))
+    return {**make_context_injected_data("mode", ctx.execution_mode, instructions), **_epoch_fields(ctx)}
+
+
+async def _ensure_mode_injection(ctx: RuntimeContext, log: list[SessionEvent]) -> SessionEvent | None:
+    if ctx.execution_mode == "standard" and not ctx.metadata.get("entered_standard_mode"):
+        return None
+    data = _mode_injection(ctx)
+    identity = mode_injection_identity(data)
+    active = _filter_rolled_back(log)
+    cutoff = covered_sequence(latest_compaction(active))
+    if identity is not None and any(
+        event.type == CONTEXT_INJECTED and mode_injection_identity(event.data) == identity
+        for event in reversed(active) if event.seq > cutoff
+    ):
+        return None
+    return await _append_yield(ctx, CONTEXT_INJECTED, data)
 
 
 def _tool_fingerprint(call: LLMToolCall) -> str | None:
@@ -391,6 +414,20 @@ async def _execute_tool_calls(
             yield ("status", "interrupted")
             return
 
+        if quota_error := tool_ctx.metadata.get("llm_quota_error"):
+            entries = [(AGENT_ERROR, {
+                **_epoch_fields(ctx), "stage": "subagent", "kind": "quota_exceeded",
+                "status_code": 402, "message": quota_error,
+            })]
+            entries.extend(
+                _not_executed(rest, ctx, "Not executed because platform quota was exhausted.")
+                for rest in calls[index + 1:]
+            )
+            for event in await ctx.store.append_many(ctx.session_id, entries):
+                yield ("event", event)
+            yield ("status", "quota_exceeded")
+            return
+
         contract = ctx.metadata.get("goal_contract")
         if call.name == "subagent" and isinstance(contract, GoalContract) and contract.max_cost_usd is not None:
             progress = await _goal_progress_payload(ctx)
@@ -421,19 +458,14 @@ async def _execute_tool_calls(
                     )
                     ctx.metadata["goal_contract"] = contract
                 attach_mode_hooks(hooks, new_mode, goal_contract=contract)
-                ev_mode = await _append_yield(ctx, MODE_CHANGED, {
-                    **pending_switch, **_epoch_fields(ctx), "prev_mode_epoch_id": previous_epoch, "trigger": "agent",
-                })
-                yield ("event", ev_mode)
-                # Append mode instructions at tail so the static system prefix remains cache-stable.
-                instructions = render_mode_instructions(new_mode, goal_contract=contract)
-                if instructions:
-                    ev_inj = await _append_yield(
-                        ctx,
-                        CONTEXT_INJECTED,
-                        {**make_context_injected_data("mode", new_mode, instructions), **_epoch_fields(ctx)},
-                    )
-                    yield ("event", ev_inj)
+                ctx.metadata["entered_standard_mode"] = new_mode == "standard"
+                for event in await ctx.store.append_many(ctx.session_id, [
+                    (MODE_CHANGED, {
+                        **pending_switch, **_epoch_fields(ctx), "prev_mode_epoch_id": previous_epoch, "trigger": "agent",
+                    }),
+                    (CONTEXT_INJECTED, _mode_injection(ctx)),
+                ]):
+                    yield ("event", event)
 
         if output.stops_turn:
             ev_step_end = await _append_step_end(ctx, step, stopped=True)
@@ -500,80 +532,101 @@ class _LLMRetryInterrupted(Exception):
         self.phase = phase
 
 
+async def _read_model_stream(
+    ctx: RuntimeContext, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
+) -> AsyncIterator[LLMDelta]:
+    stream = aiter(ctx.model.stream(messages, tools=tools, overrides=ctx.model_overrides or None))
+    try:
+        while True:
+            if ctx.interrupt is not None and ctx.interrupt.is_set():
+                raise OperationInterrupted
+            try:
+                delta = await (anext(stream) if ctx.interrupt is None else ctx.interrupt.race(anext(stream)))
+            except StopAsyncIteration:
+                return
+            yield delta
+    finally:
+        close = getattr(stream, "aclose", None)
+        if close is not None:
+            await close()
+
+
 async def _stream_with_retry(
     ctx: RuntimeContext, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
     *, turn_id: str, request_seq: int,
 ) -> AsyncIterator[LLMDelta | SessionEvent]:
     async def record_failure(error: LLMError) -> SessionEvent:
-        return await _append_yield(ctx, LLM_USAGE, make_failed_llm_usage_data(
+        events = await ctx.persist_llm_events([(LLM_USAGE, make_failed_llm_usage_data(
             error, model_id=ctx.model.model_id, turn_id=turn_id, purpose=ctx.usage_purpose,
             mode_epoch_id=ctx.metadata.get("mode_epoch_id"), request_seq=request_seq,
-        ))
+        ))])
+        return events[0]
 
     for attempt in range(_MAX_LLM_RETRIES + 1):
         semantic_started = False
         finished = False
-        try:
-            stream = ctx.model.stream(
-                messages, tools=tools or None, overrides=ctx.model_overrides or None
-            )
+        interrupted = False
+        async with ctx.admit_llm_call():
+            if ctx.interrupt is not None and ctx.interrupt.is_set():
+                raise _LLMRetryInterrupted("stream")
             try:
-                async for delta in stream:
-                    semantic_started |= bool(
-                        delta.content_delta or delta.reasoning_delta or delta.tool_delta
-                    )
-                    finished = delta.result is not None
-                    if delta.result is not None:
-                        validate_tool_call_ids(
-                            (call.id for call in delta.result.tool_calls), usage=delta.result.usage,
+                async with aclosing(_read_model_stream(ctx, messages, tools or None)) as stream:
+                    async for delta in stream:
+                        semantic_started |= bool(
+                            delta.content_delta or delta.reasoning_delta or delta.tool_delta
                         )
-                    if not finished and await _is_interrupted(ctx):
-                        finished = True
-                        yield await record_failure(LLMError("Model request interrupted", kind="interrupted"))
-                        raise _LLMRetryInterrupted("stream")
-                    yield delta
-                    if finished:
-                        return
+                        if delta.result is not None:
+                            validate_tool_call_ids(
+                                (call.id for call in delta.result.tool_calls), usage=delta.result.usage,
+                            )
+                            finished = True
+                        yield delta
+                        if finished:
+                            return
                 raise LLMError(
                     "Model stream ended without final LLMResult",
                     kind="incomplete_stream",
                     semantic_output_started=semantic_started,
                 )
-            finally:
-                close = getattr(stream, "aclose", None)
-                if close is not None:
-                    await close()
-        except (GeneratorExit, asyncio.CancelledError):
-            if not finished:
-                await record_failure(LLMError("Model request interrupted", kind="interrupted"))
-            raise
-        except (LLMError, httpx.TransportError, ConnectionError) as exc:
-            error = (
-                exc if isinstance(exc, LLMError) else transport_error(exc, started=semantic_started)
-            )
+            except OperationInterrupted:
+                interrupted = True
+                error = LLMError("Model request interrupted", kind="interrupted")
+            except (GeneratorExit, asyncio.CancelledError):
+                if not finished:
+                    await record_failure(LLMError("Model request interrupted", kind="interrupted"))
+                raise
+            except (LLMError, httpx.TransportError, ConnectionError) as exc:
+                error = exc if isinstance(exc, LLMError) else transport_error(exc, started=semantic_started)
             error.semantic_output_started |= semantic_started
-            yield await record_failure(error)
-            retryable = error.kind != "context_overflow" and (
-                error.status_code in RETRYABLE_STATUS_CODES
-                or error.kind in ("rate_limit", "transient")
-            )
-            if error.semantic_output_started or not retryable or attempt == _MAX_LLM_RETRIES:
-                if error is exc:
-                    raise
-                raise error from exc
+            failure = await record_failure(error)
 
-            jitter = random.uniform(0, min(4.0, 0.5 * 2**attempt))
-            retry_after = min(15000, max(0, error.retry_after_ms or 0)) / 1000
-            delay = max(jitter, retry_after)
-            if ctx.interrupt is None:
-                await asyncio.sleep(delay)
+        yield failure
+        if interrupted or (ctx.interrupt is not None and ctx.interrupt.is_set()):
+            raise _LLMRetryInterrupted("stream")
+        retryable = error.kind != "context_overflow" and (
+            error.status_code in RETRYABLE_STATUS_CODES or error.kind in ("rate_limit", "transient")
+        )
+        if error.semantic_output_started or not retryable or attempt == _MAX_LLM_RETRIES:
+            raise error
+
+        retry_after_ms = error.retry_after_ms or 0
+        if retry_after_ms > ctx.max_retry_after_s * 1000:
+            raise LLMError(
+                f"Upstream Retry-After of {retry_after_ms} ms exceeds the local "
+                f"{ctx.max_retry_after_s:g}s retry wait limit",
+                status_code=error.status_code, kind=error.kind, retry_after_ms=retry_after_ms,
+            ) from error
+        jitter = random.uniform(0, min(4.0, 0.5 * 2**attempt))
+        delay = max(jitter, retry_after_ms / 1000)
+        if ctx.interrupt is None:
+            await asyncio.sleep(delay)
+            continue
+        try:
+            await asyncio.wait_for(ctx.interrupt.wait(), timeout=delay)
+        except TimeoutError:
+            if not await _is_interrupted(ctx):
                 continue
-            try:
-                await asyncio.wait_for(ctx.interrupt.wait(), timeout=delay)
-            except TimeoutError:
-                if not await _is_interrupted(ctx):
-                    continue
-            raise _LLMRetryInterrupted from None
+        raise _LLMRetryInterrupted from None
 
 
 def _configure_mode(ctx: RuntimeContext, hooks: HookBus) -> GoalContract | None:
@@ -598,6 +651,7 @@ def _configure_mode(ctx: RuntimeContext, hooks: HookBus) -> GoalContract | None:
 async def _finish_goal_report(
     ctx: RuntimeContext, completion: dict[str, Any], *, step: int | None,
     report: LLMResult | None = None,
+    stop_reason: str | None = None,
 ) -> list[SessionEvent]:
     text = report.content if report is not None else ""
     if report is not None and not report.truncated:
@@ -630,7 +684,11 @@ async def _finish_goal_report(
         **_epoch_fields(ctx), "outcome": "completed", "stop_reason": "goal_completed",
         "goal_progress": progress,
     }
-    if finish_reason != "stop":
+    if stop_reason is not None:
+        end_data.update(
+            stop_reason=stop_reason, outcome="interrupted" if stop_reason == "interrupted" else "blocked",
+        )
+    elif finish_reason != "stop":
         end_data.update(
             outcome="incomplete", stop_reason=finish_reason, finish_reason=finish_reason,
             truncated=report.truncated,
@@ -656,6 +714,7 @@ async def _report_goal(
     )
     report = None
     report_step = None
+    stop_reason = None
     if within_budget and not await _is_interrupted(ctx):
         start = await _append_yield(ctx, STEP_START, {
             "step": step, "purpose": "goal_report", **_epoch_fields(ctx),
@@ -669,39 +728,67 @@ async def _report_goal(
             model_id=ctx.model.model_id, turn_id=turn_id, request_seq=start.seq,
             mode_epoch_id=ctx.metadata.get("mode_epoch_id"), purpose="goal_report",
         )
-        try:
-            result = None
+
+        async def request_report() -> tuple[LLMResult, bool]:
             attempted_tools = False
-            async with aclosing(ctx.model.stream(
-                messages, tools=None, overrides=ctx.model_overrides or None,
-            )) as stream:
+            async with aclosing(_read_model_stream(ctx, messages, None)) as stream:
                 async for delta in stream:
                     attempted_tools |= bool(delta.tool_delta)
                     if delta.result is not None:
-                        result = delta.result
-                        break
-                    if await _is_interrupted(ctx):
-                        raise LLMError("Goal report interrupted", kind="interrupted")
-            if result is None:
-                raise LLMError("Goal report ended without a final result", kind="incomplete_stream")
-            usage = make_llm_usage_data(result, **usage_params)
-            cost_limit = contract.max_cost_usd
-            within_cost = cost_limit is None or progress.cost_usd + result.usage.cost_usd < cost_limit
-            report_allowed = within_cost and not (
-                attempted_tools or result.tool_calls or result.finish_reason in ("tool_calls", "tool_use")
-            )
-            if (report_allowed or result.truncated) and not await _is_interrupted(ctx):
-                report = result
-        except asyncio.CancelledError:
-            error = LLMError("Goal report interrupted", kind="interrupted")
-            await _append_yield(ctx, LLM_USAGE, make_failed_llm_usage_data(error, **usage_params))
-            raise
-        except Exception as exc:
-            error = exc if isinstance(exc, LLMError) else LLMError(str(exc))
-            usage = make_failed_llm_usage_data(error, **usage_params)
-        yield await _append_yield(ctx, LLM_USAGE, usage)
+                        return delta.result, attempted_tools
+            raise LLMError("Goal report ended without a final result", kind="incomplete_stream")
 
-    for event in await _finish_goal_report(ctx, completion, step=report_step, report=report):
+        try:
+            async with ctx.admit_llm_call():
+                if ctx.interrupt is not None and ctx.interrupt.is_set():
+                    raise OperationInterrupted
+                try:
+                    result, attempted_tools = await request_report()
+                except (OperationInterrupted, asyncio.CancelledError) as exc:
+                    error = LLMError("Goal report interrupted", kind="interrupted")
+                    events = await ctx.persist_llm_events([(LLM_USAGE, make_failed_llm_usage_data(
+                        error, **usage_params,
+                    ))])
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    stop_reason = "interrupted"
+                except Exception as exc:
+                    error = exc if isinstance(exc, LLMError) else LLMError(str(exc))
+                    events = await ctx.persist_llm_events([(LLM_USAGE, make_failed_llm_usage_data(
+                        error, **usage_params,
+                    ))])
+                else:
+                    events = await ctx.persist_llm_events([(LLM_USAGE, make_llm_usage_data(
+                        result, **usage_params,
+                    ))])
+                    cost_limit = contract.max_cost_usd
+                    within_cost = cost_limit is None or progress.cost_usd + result.usage.cost_usd < cost_limit
+                    report_allowed = within_cost and not (
+                        attempted_tools or result.tool_calls or result.finish_reason in ("tool_calls", "tool_use")
+                    )
+                    if report_allowed or result.truncated:
+                        report = result
+            for event in events:
+                yield event
+        except OperationInterrupted:
+            stop_reason = "interrupted"
+        except LLMQuotaExceeded as exc:
+            stop_reason = exc.kind
+            yield await _append_yield(ctx, AGENT_ERROR, {
+                **_epoch_fields(ctx), "stage": "goal_report", "message": str(exc),
+                "kind": exc.kind, "status_code": exc.status_code,
+            })
+
+    if stop_reason == "interrupted" or await _is_interrupted(ctx):
+        stop_reason = "interrupted"
+        report = None
+        yield await _append_yield(ctx, AGENT_INTERRUPT, {
+            **_epoch_fields(ctx), "where": "goal_report",
+            "message": ctx.interrupt.reason if ctx.interrupt is not None else "interrupted",
+        })
+    for event in await _finish_goal_report(
+        ctx, completion, step=report_step, report=report, stop_reason=stop_reason,
+    ):
         yield event
 
 
@@ -717,7 +804,7 @@ async def _finish_batch(
     if status == "stops_turn":
         yield await _append_turn_end(ctx, turn_id, stop_reason="tool_stop")
         return
-    if status in ("doom_loop", "goal_completed", "goal_breaker"):
+    if status in ("doom_loop", "goal_completed", "goal_breaker", "quota_exceeded"):
         if status == "goal_breaker":
             yield await _append_yield(ctx, AGENT_ERROR, {
                 "stage": "goal_breaker", "breaker": "max_cost_usd", "message": "Goal cost limit reached",
@@ -813,8 +900,14 @@ async def _run_steps(
         replay_source = getattr(ctx.model, "reasoning_replay_source", None)
         profile = getattr(ctx.model, "profile", None)
         tools_schema = ctx.tools.schemas() if getattr(profile, "supports_tools", True) else []
+        log = await read_context(ctx.store, ctx.session_id, retain_types=BUDGET_EVENT_TYPES)
+        snapshot = latest_snapshot(_filter_rolled_back(log))
         snapshot_data = {
-            "system_prompt": ctx.effective_system_prompt(),
+            "system_prompt": (
+                snapshot.data["system_prompt"] if snapshot is not None and snapshot.data.get("system_prompt_frozen")
+                else ctx.effective_system_prompt()
+            ),
+            "system_prompt_frozen": True,
             "tools_hash": ctx.tools.tools_hash(),
             "effective_tools": tools_schema,
             "mode": ctx.execution_mode,
@@ -825,33 +918,33 @@ async def _run_steps(
             snapshot_data["reasoning_replay_source"] = replay_source
         if "skills_catalogue" in ctx.metadata:
             snapshot_data["skills_catalogue"] = ctx.metadata["skills_catalogue"]
-        log = await read_context(ctx.store, ctx.session_id, retain_types=BUDGET_EVENT_TYPES)
-        snapshot = latest_snapshot(_filter_rolled_back(log))
         if snapshot is None or snapshot.data != snapshot_data:
             log.append(await _append_yield(ctx, CONFIG_SNAPSHOT, snapshot_data))
             yield log[-1]
 
         budget = context_budget(ctx)
 
-        async def refresh_injections() -> list[SessionEvent]:
-            user = next((
-                ev for ev in reversed(_filter_rolled_back(log))
-                if ev.type == USER_MESSAGE and not ev.data.get("is_synthetic")
-            ), None)
-            if user is None:
-                return []
-            injections = await hooks.emit_context_refresh(ctx, str(user.data.get("content") or ""))
-            return await _append_injections(ctx, injections)
+        async def refresh_injections(*, refresh_context: bool) -> list[SessionEvent]:
+            mode = await _ensure_mode_injection(ctx, log)
+            events = [mode] if mode is not None else []
+            if refresh_context:
+                user = next((
+                    ev for ev in reversed(_filter_rolled_back(log))
+                    if ev.type == USER_MESSAGE and not ev.data.get("is_synthetic")
+                ), None)
+                if user is not None:
+                    injections = await hooks.emit_context_refresh(ctx, str(user.data.get("content") or ""))
+                    events.extend(await _append_injections(ctx, injections))
+            log.extend(events)
+            return events
 
         async def estimate(messages: list[dict[str, Any]]) -> int:
             return await estimate_context_prompt_tokens(ctx, log, messages, tools_schema, replay_source=replay_source)
 
         async def requests() -> AsyncIterator[LLMDelta | SessionEvent]:
             nonlocal log, request_seq
-            if step == start_step and start_step > 0:
-                for event in await refresh_injections():
-                    log.append(event)
-                    yield event
+            for event in await refresh_injections(refresh_context=step == start_step and start_step > 0):
+                yield event
             messages = derive_messages(log, reasoning_replay_source=replay_source)
             prompt_tokens = await estimate(messages)
             if ctx.runtime_mode == RuntimeMode.LIVE and (
@@ -863,8 +956,7 @@ async def _run_steps(
                     log.append(event)
                     yield event
                 if comp.tier == "l2":
-                    for event in await refresh_injections():
-                        log.append(event)
+                    for event in await refresh_injections(refresh_context=True):
                         yield event
                 messages = derive_messages(log, reasoning_replay_source=replay_source)
                 prompt_tokens = await estimate(messages)
@@ -904,8 +996,7 @@ async def _run_steps(
                         log.append(event)
                         yield event
                     if comp.tier == "l2":
-                        for event in await refresh_injections():
-                            log.append(event)
+                        for event in await refresh_injections(refresh_context=True):
                             yield event
                     messages = derive_messages(log, reasoning_replay_source=replay_source)
                     prompt_tokens = await estimate(messages)
@@ -920,7 +1011,7 @@ async def _run_steps(
         pending_c: list[str] = []
         pending_r: list[str] = []
         last_flush = time.monotonic()
-        final_result: LLMResult | None = None
+        committed: list[SessionEvent] = []
 
         async def _flush_chunks() -> list[SessionEvent]:
             nonlocal last_flush
@@ -936,6 +1027,30 @@ async def _run_steps(
                 [(ASSISTANT_CHUNK, {"delta": c_str, "reasoning_delta": r_str})],
             )
 
+        async def persist_result(result: LLMResult) -> list[SessionEvent]:
+            message_data = {
+                "content": result.content,
+                "reasoning": result.reasoning,
+                "tool_calls": [tc.to_openai_dict() for tc in result.tool_calls]
+                if result.finish_reason in ("stop", "tool_calls", "tool_use") else [],
+                "finish_reason": result.finish_reason,
+            }
+            if replay_source and result.reasoning:
+                message_data["reasoning_content"] = result.reasoning
+                message_data["reasoning_replay_source"] = replay_source
+            usage_data = make_llm_usage_data(
+                result, model_id=ctx.model.model_id, turn_id=turn_id,
+                mode_epoch_id=ctx.metadata.get("mode_epoch_id"), request_seq=request_seq,
+                purpose=ctx.usage_purpose,
+            )
+            entries = []
+            if pending_c or pending_r:
+                entries.append((ASSISTANT_CHUNK, {
+                    "delta": "".join(pending_c), "reasoning_delta": "".join(pending_r),
+                }))
+            entries.extend([(ASSISTANT_MESSAGE, message_data), (LLM_USAGE, usage_data)])
+            return await ctx.persist_llm_events(entries)
+
         try:
             async with aclosing(requests()) as stream:
                 async for delta in stream:
@@ -944,6 +1059,8 @@ async def _run_steps(
                         continue
                     if delta.result is not None:
                         final_result = delta.result
+                        # The stream still owns admission while the assistant/usage batch commits.
+                        committed = await persist_result(final_result)
                         break
 
                     if delta.content_delta:
@@ -958,15 +1075,16 @@ async def _run_steps(
                         for ev_chunk in await _flush_chunks():
                             yield ev_chunk
 
-            if final_result is None:
+            if not committed:
                 raise LLMError(
                     "Model stream ended without final LLMResult", kind="incomplete_stream"
                 )
-        except _LLMRetryInterrupted as exc:
+        except (_LLMRetryInterrupted, OperationInterrupted) as exc:
             for ev_chunk in await _flush_chunks():
                 yield ev_chunk
             yield await _append_step_end(ctx, step, stopped=True)
-            async for ev in _emit_interrupted(ctx, turn_id, f"step_{step}_{exc.phase}"):
+            phase = exc.phase if isinstance(exc, _LLMRetryInterrupted) else "admission_or_compaction"
+            async for ev in _emit_interrupted(ctx, turn_id, f"step_{step}_{phase}"):
                 yield ev
             return
         except LLMError as exc:
@@ -980,6 +1098,7 @@ async def _run_steps(
                     "message": str(exc),
                     "status_code": exc.status_code,
                     "kind": exc.kind,
+                    "retry_after_ms": exc.retry_after_ms,
                     "semantic_output_started": exc.semantic_output_started,
                 },
             )
@@ -996,35 +1115,22 @@ async def _run_steps(
                     return
                 continue
             yield await _append_step_end(ctx, step, stopped=True)
-            yield await _append_turn_end(ctx, turn_id, stop_reason="error", outcome="failed")
+            if isinstance(exc, LLMQuotaExceeded):
+                yield await _append_turn_end(ctx, turn_id, stop_reason="quota_exceeded", outcome="blocked")
+            else:
+                yield await _append_turn_end(ctx, turn_id, stop_reason="error", outcome="failed")
             return
 
-        abnormal_finish = final_result.finish_reason not in ("stop", "tool_calls", "tool_use")
-        message_data = {
-            "content": final_result.content,
-            "reasoning": final_result.reasoning,
-            "tool_calls": [] if abnormal_finish else [tc.to_openai_dict() for tc in final_result.tool_calls],
-            "finish_reason": final_result.finish_reason,
-        }
-        if replay_source and final_result.reasoning:
-            message_data["reasoning_content"] = final_result.reasoning
-            message_data["reasoning_replay_source"] = replay_source
-        usage_data = make_llm_usage_data(
-            final_result, model_id=ctx.model.model_id, turn_id=turn_id,
-            mode_epoch_id=ctx.metadata.get("mode_epoch_id"), request_seq=request_seq,
-            purpose=ctx.usage_purpose,
-        )
-        entries = []
-        if pending_c or pending_r:
-            entries.append((ASSISTANT_CHUNK, {
-                "delta": "".join(pending_c), "reasoning_delta": "".join(pending_r),
-            }))
-        entries.extend([(ASSISTANT_MESSAGE, message_data), (LLM_USAGE, usage_data)])
-        committed = await ctx.store.append_many(ctx.session_id, entries)
         for event in committed:
             yield event
 
-        if abnormal_finish:
+        if await _is_interrupted(ctx):
+            yield await _append_step_end(ctx, step, stopped=True)
+            async for event in _emit_interrupted(ctx, turn_id, f"step_{step}_stream"):
+                yield event
+            return
+
+        if final_result.finish_reason not in ("stop", "tool_calls", "tool_use"):
             yield await _append_step_end(ctx, step, stopped=True)
             yield await _append_turn_end(
                 ctx, turn_id, stop_reason=final_result.finish_reason, result=final_result,
@@ -1217,6 +1323,9 @@ async def _run_turn(
         start = started[-1].data
         ctx.metadata.update(turn_id=turn_id, mode_epoch_id=start["mode_epoch_id"])
         _configure_mode(ctx, hooks)
+    ctx.metadata["entered_standard_mode"] = ctx.execution_mode == "standard" and any(
+        event.type == MODE_CHANGED for event in started
+    )
     for event in started:
         yield event
 
@@ -1463,6 +1572,10 @@ async def _resume_turn(
     if mode_boundary is None or ctx.metadata.get("turn_id") != turn_id:
         raise ValueError(f"Suspension for tool call {call_id!r} has no enclosing turn")
     _configure_mode(ctx, hooks)
+    ctx.metadata["entered_standard_mode"] = ctx.execution_mode == "standard" and any(
+        event.type == MODE_CHANGED and event.data.get("mode_epoch_id") == ctx.metadata["mode_epoch_id"]
+        for event in active
+    )
 
     try:
         calls, binding = _restore_suspended_batch(

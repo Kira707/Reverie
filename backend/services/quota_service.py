@@ -2,24 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import ipaddress
 import secrets
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal
 from urllib.parse import urlparse
+from weakref import WeakValueDictionary
 
 import httpx
 from sqlalchemy import exists, literal, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from backend.core.config import Settings
 from backend.core.errors import (
@@ -63,6 +68,8 @@ PLATFORM_PROVIDER_ID = "platform"
 _ANTHROPIC_VERSION = "2023-06-01"
 _BOOTSTRAP_QUOTA = Decimal("1.000000")
 _WEB_SEARCH_KEYS = "web_search_encrypted_keys"
+_TRIAL_EXHAUSTED = "体验额度已用尽，请在模型设置中配置自定义模型服务后继续使用。"
+_quota_locks: WeakValueDictionary[uuid.UUID, asyncio.Lock] = WeakValueDictionary()
 
 
 def _utcnow() -> datetime:
@@ -140,6 +147,7 @@ class QuotaService:
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self._admission_engine: AsyncEngine | None = None
 
     async def create_invite_code(
         self,
@@ -378,9 +386,40 @@ class QuotaService:
     async def check_trial_quota(self, db: AsyncSession, user_id: uuid.UUID) -> None:
         quota = await self.get_quota(db, user_id)
         if quota.quota_usd_used >= quota.quota_usd_limit:
-            raise QuotaError(
-                "体验额度已用尽，请在模型设置中配置自定义模型服务后继续使用。"
-            )
+            raise QuotaError(_TRIAL_EXHAUSTED)
+
+    @asynccontextmanager
+    async def admit_platform_call(
+        self, session_factory: async_sessionmaker[AsyncSession], user_id: uuid.UUID,
+    ) -> AsyncIterator[None]:
+        """Serialize calls for an account until the usage transaction has committed."""
+        async def check_remaining(db: AsyncSession) -> None:
+            remaining = await db.scalar(select(
+                UserQuota.quota_usd_limit - UserQuota.quota_usd_used
+            ).where(UserQuota.user_id == user_id))
+            if remaining is None or remaining <= 0:
+                raise QuotaError(_TRIAL_EXHAUSTED)
+
+        async with _quota_locks.setdefault(user_id, asyncio.Lock()):
+            async with session_factory() as db:
+                bind = db.get_bind()
+                if bind.dialect.name == "sqlite":
+                    # SQLite is the single-process development/test backend.
+                    await check_remaining(db)
+                    await db.rollback()
+                    yield
+                    return
+
+            # Read a fresh snapshot after locking without holding a ledger-pool connection.
+            if self._admission_engine is None:
+                self._admission_engine = create_async_engine(
+                    bind.url, poolclass=NullPool, isolation_level="READ COMMITTED",
+                )
+            key = int.from_bytes(user_id.bytes[:8], "big", signed=True)
+            async with AsyncSession(self._admission_engine) as db:
+                await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+                await check_remaining(db)
+                yield
 
     async def record_usage(
         self, db: AsyncSession, session_id: uuid.UUID, data: dict[str, Any], *,
@@ -909,9 +948,7 @@ class QuotaService:
             await self.get_quota(db, user_id) if create_missing_quota else await db.get(UserQuota, user_id)
         )
         if quota is None or quota.quota_usd_used >= quota.quota_usd_limit:
-            raise QuotaError(
-                "体验额度已用尽，请在模型设置中配置自定义模型服务后继续使用。"
-            )
+            raise QuotaError(_TRIAL_EXHAUSTED)
         if not self._settings.default_llm_base_url or not self._settings.default_llm_api_key:
             raise ValidationError("当前未配置内置体验模型服务，请在设置中添加自定义模型服务。")
         return ResolvedLLMCredentials(

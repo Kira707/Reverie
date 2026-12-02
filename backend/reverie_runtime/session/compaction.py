@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..context import OperationInterrupted
 from ..events import (
     ASSISTANT_MESSAGE,
     COMPACTION_SUMMARY,
@@ -465,37 +466,37 @@ async def compact_session(
     usage_turn = turn_id or uuid.uuid4().hex
     mode_epoch_id = ctx.metadata.get("mode_epoch_id") if turn_id else None
 
-    async def record_failure(error: LLMError) -> None:
-        events.append(await ctx.store.append(
-            ctx.session_id, LLM_USAGE, make_failed_llm_usage_data(
-                error, model_id=ctx.model.model_id, turn_id=usage_turn,
-                purpose="compaction", mode_epoch_id=mode_epoch_id,
-            ),
-        ))
-
-    try:
-        response = await ctx.model.complete(summary_messages, max_tokens=summary_reserve)
-    except asyncio.CancelledError:
-        await record_failure(LLMError("Summary request interrupted", kind="interrupted"))
-        raise
-    except LLMError as error:
-        await record_failure(error)
-        if force:
+    usage_params = dict(
+        model_id=ctx.model.model_id, turn_id=usage_turn, purpose="compaction", mode_epoch_id=mode_epoch_id,
+    )
+    async with ctx.admit_llm_call():
+        if ctx.interrupt is not None and ctx.interrupt.is_set():
+            raise OperationInterrupted
+        try:
+            request = ctx.model.complete(summary_messages, max_tokens=summary_reserve)
+            response = await (request if ctx.interrupt is None else ctx.interrupt.race(request))
+        except (OperationInterrupted, asyncio.CancelledError):
+            error = LLMError("Summary request interrupted", kind="interrupted")
+            await ctx.persist_llm_events([(LLM_USAGE, make_failed_llm_usage_data(error, **usage_params))])
             raise
+        except LLMError as error:
+            events.extend(await ctx.persist_llm_events([
+                (LLM_USAGE, make_failed_llm_usage_data(error, **usage_params)),
+            ]))
+            if force:
+                raise
+            summary_error = error
+        else:
+            (usage,) = await ctx.persist_llm_events([(LLM_USAGE, make_llm_usage_data(response, **usage_params))])
+            summary_error = None
+
+    if summary_error is not None:
         if fallback_l1:
             return await publish(fallback_l1, "l1")
         return CompactionResult(
             result.compacted, result.tier, result.covers_to_seq, result.pruned_calls,
-            result.summary, result.estimated_saved_tokens, tuple(events), error,
+            result.summary, result.estimated_saved_tokens, tuple(events), summary_error,
         )
-
-    usage = await ctx.store.append(
-        ctx.session_id, LLM_USAGE,
-        make_llm_usage_data(
-            response, model_id=ctx.model.model_id, turn_id=usage_turn,
-            purpose="compaction", mode_epoch_id=mode_epoch_id,
-        ),
-    )
     events.append(usage)
     log.append(usage)
     l2_data["summary"] = response.content.strip()

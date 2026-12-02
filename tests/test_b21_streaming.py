@@ -258,7 +258,7 @@ async def test_exhausted_retries_respect_retry_after_and_backoff_cap(tmp_path, m
     async def sleep(delay: float) -> None:
         delays.append(delay)
 
-    headers = iter([{"Retry-After": "30"}, {}, {}])
+    headers = iter([{"Retry-After": "20"}, {}, {}])
 
     def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(429, headers=next(headers, {}))
@@ -270,9 +270,29 @@ async def test_exhausted_retries_respect_retry_after_and_backoff_cap(tmp_path, m
         events = [event async for event in runner.run_turn(_runtime(tmp_path, model), "hello")]
 
     assert windows == [(0, 0.5), (0, 1.0), (0, 2.0)]
-    assert delays == [15.0, 1.0, 2.0]
+    assert delays == [20.0, 1.0, 2.0]
     assert [event.type for event in events[-3:]] == [AGENT_ERROR, STEP_END, TURN_END]
     assert events[-3].data["kind"] == "rate_limit"
+
+
+async def test_retry_after_above_local_limit_does_not_reissue(tmp_path) -> None:
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(429, headers={"Retry-After": "120"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        model = OpenAICompatibleAdapter(base_url="https://test.invalid/v1", api_key="test", model_id="x", client=client)
+        async with asyncio.timeout(1):
+            events = [event async for event in runner.run_turn(_runtime(tmp_path, model), "hello")]
+
+    assert calls == 1
+    assert [event.type for event in events[-3:]] == [AGENT_ERROR, STEP_END, TURN_END]
+    error = events[-3].data
+    assert error["kind"] == "rate_limit" and error["retry_after_ms"] == 120_000
+    assert "120000 ms" in error["message"] and "60s" in error["message"]
 
 
 async def test_retry_after_http_date() -> None:
@@ -341,23 +361,23 @@ async def test_interrupt_during_retry_after_cancels_without_reissuing(tmp_path) 
     entered_backoff = asyncio.Event()
     calls = 0
 
-    class ObservedInterrupt(InterruptController):
-        async def wait(self) -> None:
-            entered_backoff.set()
-            await super().wait()
-
     def handler(_: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
         return httpx.Response(429, headers={"Retry-After": "15"})
 
-    interrupt = ObservedInterrupt()
+    interrupt = InterruptController()
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         model = OpenAICompatibleAdapter(base_url="https://test.invalid/v1", api_key="test", model_id="x", client=client)
         ctx = _runtime(tmp_path, model, interrupt=interrupt)
 
         async def collect():
-            return [event async for event in runner.run_turn(ctx, "hello")]
+            events = []
+            async for event in runner.run_turn(ctx, "hello"):
+                events.append(event)
+                if event.type == LLM_USAGE:
+                    entered_backoff.set()
+            return events
 
         task = asyncio.create_task(collect())
         try:

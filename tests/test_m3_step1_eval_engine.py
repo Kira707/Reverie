@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from backend.reverie_runtime.llm import AnthropicCompatibleAdapter, OpenAICompatibleAdapter
+from backend.reverie_runtime.events import CONFIG_SNAPSHOT, USER_MESSAGE
 from backend.reverie_runtime.llm.types import LLMDelta, LLMResult, LLMToolCall, LLMUsage
 from backend.reverie_runtime.tools import ToolRegistry
 from eval import runner, scoring
@@ -27,6 +28,33 @@ from eval.scoring import (
     exact_match,
     paired_bootstrap_ci,
 )
+
+
+async def test_judge_projects_unchanged_prompt_and_returns_verdict(monkeypatch):
+    real_projection = scoring.derive_messages
+    projected = []
+
+    def derive(events):
+        assert [event.type for event in events] == [CONFIG_SNAPSHOT, USER_MESSAGE]
+        projected.append(real_projection(events))
+        return projected[-1]
+
+    class Judge:
+        async def complete(self, messages, max_tokens, overrides):
+            assert messages is projected[0]
+            assert messages == [
+                {"role": "system", "content": scoring.JUDGE_SYSTEM_PROMPT},
+                {"role": "user", "content": "Question: Which planet?\nGold Answer: Mars\n"
+                                            "Model Final Answer: The fourth planet.\nReturn JSON only."},
+            ]
+            assert max_tokens == 256 and overrides == {"temperature": 0.0}
+            return LLMResult(content='{"correct": true, "reason": "Equivalent answer"}')
+
+    monkeypatch.setattr(scoring, "derive_messages", derive)
+    assert await scoring.judge_answer(
+        Judge(), query="Which planet?", gold_answer="Mars", prediction="The fourth planet.",
+    ) == (True, "Equivalent answer")
+    assert len(projected) == 1
 
 
 class _AblationMockModel:

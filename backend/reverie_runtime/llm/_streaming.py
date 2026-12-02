@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -25,7 +26,7 @@ def _retry_after_ms(value: str | None) -> int | None:
         retry_at = parsedate_to_datetime(value)
         if retry_at.tzinfo is None:
             retry_at = retry_at.replace(tzinfo=timezone.utc)
-        return max(0, int((retry_at - datetime.now(timezone.utc)).total_seconds() * 1000))
+        return max(0, math.ceil((retry_at - datetime.now(timezone.utc)).total_seconds() * 1000))
     except (TypeError, ValueError, OverflowError):
         return None
 

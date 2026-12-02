@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import TypeVar
 from weakref import WeakSet
 
+from ..context import OperationInterrupted
+
 _EXTERNAL_POLL_SECONDS = 0.1
+_T = TypeVar("_T")
 
 
 class InterruptController:
@@ -85,3 +90,43 @@ class InterruptController:
             local.cancel()
             poll.cancel()
             await asyncio.gather(local, poll, return_exceptions=True)
+
+    async def race(self, operation: Awaitable[_T]) -> _T:
+        """Cancel and join a blocked operation when a stop arrives."""
+        work = asyncio.ensure_future(operation)
+        stop = asyncio.create_task(self.wait())
+        try:
+            done, _ = await asyncio.wait((work, stop), return_when=asyncio.FIRST_COMPLETED)
+            if work in done:
+                return work.result()
+            stop.result()
+            raise OperationInterrupted
+        finally:
+            work.cancel()
+            stop.cancel()
+            await asyncio.gather(work, stop, return_exceptions=True)
+
+    @asynccontextmanager
+    async def cancel_on_request(self) -> AsyncIterator[None]:
+        """Interrupt setup in the owner task, including when SDK contexts outlive setup."""
+        if await self.is_requested():
+            raise OperationInterrupted
+        loop = asyncio.get_running_loop()
+        timer = asyncio.timeout(None)
+
+        async def stop_owner() -> None:
+            await self.wait()
+            timer.reschedule(loop.time())
+
+        try:
+            async with timer:
+                watcher = asyncio.create_task(stop_owner())
+                try:
+                    yield
+                finally:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+        except TimeoutError:
+            if timer.expired():
+                raise OperationInterrupted from None
+            raise

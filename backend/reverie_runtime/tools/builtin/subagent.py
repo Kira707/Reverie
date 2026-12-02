@@ -163,6 +163,8 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         max_workspace_bytes=parent_rt.max_workspace_bytes,
         step_timeout_s=parent_rt.step_timeout_s,
         turn_timeout_s=parent_rt.turn_timeout_s,
+        max_retry_after_s=parent_rt.max_retry_after_s,
+        llm_call_admission=parent_rt.llm_call_admission,
         hooks=child_hooks,
         metadata={
             **{
@@ -227,7 +229,7 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
                     stop_reason = finish_reason
             elif stop_reason in ("step_timeout", "turn_timeout"):
                 status = "timed_out"
-            elif stop_reason in ("max_steps", "goal_breaker", "max_cost_usd"):
+            elif stop_reason in ("max_steps", "goal_breaker", "max_cost_usd", "quota_exceeded"):
                 status = "budget_exhausted"
             elif status == "completed":
                 if stop_reason not in ("stop", "goal_completed", "tool_stop"):
@@ -277,6 +279,8 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
     if cancelled:
         raise asyncio.CancelledError
+    if stop_reason == "quota_exceeded":
+        ctx.metadata["llm_quota_error"] = errors[-1]
     if status != "completed":
         detail = f"\nChild error: {errors[-1]}" if errors else ""
         partial = "".join(chunks).strip() or partial_answer or "(none)"

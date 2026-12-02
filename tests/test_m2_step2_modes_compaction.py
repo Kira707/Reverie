@@ -37,7 +37,6 @@ from backend.reverie_runtime.loop import (
     GoalContract,
     HookBus,
     attach_mode_hooks,
-    compose_mode_system_prompt,
     resume_turn,
     run_turn,
 )
@@ -147,7 +146,7 @@ async def test_plan_mode_readonly_lock_and_approval_unlock(tmp_path: Path) -> No
         store=store,
         model=model,
         tools=reg,
-        system_prompt=compose_mode_system_prompt("BASE", "plan"),
+        system_prompt="BASE",
         execution_mode="plan",
         hooks=bus,
     )
@@ -213,7 +212,7 @@ async def test_goal_mode_stop_guard_continuation_complete_goal_and_breakers(tmp_
         store=store,
         model=model,
         tools=reg,
-        system_prompt=compose_mode_system_prompt("BASE", "goal", goal_contract=contract),
+        system_prompt="BASE",
         execution_mode="goal",
         max_steps=contract.max_steps,
         hooks=bus,

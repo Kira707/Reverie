@@ -8,6 +8,7 @@ import gzip
 import json
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -245,26 +246,37 @@ async def test_raw_mock_transport_still_uses_ssrf_boundary(tmp_path, monkeypatch
     assert visited == [(PUBLIC_IP, "cn.bing.com"), (PUBLIC_IP, "lite.duckduckgo.com")]
 
 
-@pytest.mark.parametrize("total_shorter_than_provider", [True, False])
-async def test_search_budget_and_provider_timeout(tmp_path, monkeypatch, total_shorter_than_provider):
-    monkeypatch.setattr(web, "_SEARCH_BUDGET_S", 0.03 if total_shorter_than_provider else 1.0)
-    monkeypatch.setattr(web, "_PROVIDER_TIMEOUT_S", 1.0 if total_shorter_than_provider else 0.03)
+@pytest.mark.parametrize("timeout_source", ["budget", "provider", "early_budget_wakeup"])
+async def test_search_budget_and_provider_timeout(tmp_path, monkeypatch, timeout_source):
+    total_shorter_than_provider = timeout_source != "provider"
+    monkeypatch.setattr(web, "_SEARCH_BUDGET_S", 0.08 if total_shorter_than_provider else 2.0)
+    monkeypatch.setattr(web, "_PROVIDER_TIMEOUT_S", 2.0 if total_shorter_than_provider else 0.08)
     requests = []
+    if timeout_source == "early_budget_wakeup":
+        now = asyncio.get_running_loop().time()
+        monkeypatch.setattr(web, "asyncio", SimpleNamespace(
+            get_running_loop=lambda: SimpleNamespace(time=lambda: now),
+            timeout_at=asyncio.timeout_at,
+        ))
 
     async def respond(request):
         requests.append(request.headers["host"])
         if request.headers["host"] == "api.bochaai.com":
+            if timeout_source == "early_budget_wakeup":
+                # Model a timeout delivered while the coarse clock still reports spare budget.
+                raise TimeoutError
             await asyncio.Event().wait()
         return httpx.Response(502)
 
     output = await asyncio.wait_for(
         web.tool_web_search({"query": QUERY}, _context(tmp_path, respond, bocha_api_key="test-key")),
-        timeout=0.8,
+        timeout=1.5,
     )
     assert "bocha: timeout" in output.content
     if total_shorter_than_provider:
         assert requests == ["api.bochaai.com"]
         assert "bing_cn: budget_exhausted" in output.content
+        assert "ddg_lite: budget_exhausted" in output.content
     else:
         assert requests == ["api.bochaai.com", "cn.bing.com", "lite.duckduckgo.com"]
 

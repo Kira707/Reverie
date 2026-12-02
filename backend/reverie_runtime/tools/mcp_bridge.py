@@ -9,13 +9,16 @@ import re
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import httpx
 
 from ..protocols import ToolContext, ToolOutput
 from .builtin.web import SSRFBlockedError, SSRFSafeAsyncHTTPTransport
 from .registry import ToolRegistry, ToolSpec
+
+if TYPE_CHECKING:
+    from ..loop.interrupt import InterruptController
 
 _logger = logging.getLogger(__name__)
 _MAX_TOOLS = 100
@@ -255,6 +258,13 @@ class MCPBridge:
             session=session,
             registry=registry,
         )
+
+    async def connect_interruptibly(
+        self, cfg: MCPServerConfig, registry: ToolRegistry, interrupt: InterruptController,
+    ) -> list[str]:
+        # SDK CancelScopes are entered here and later unwound by this same task.
+        async with interrupt.cancel_on_request():
+            return await self.connect_and_register(cfg, registry)
 
     async def aclose(self) -> None:
         await self._stack.aclose()

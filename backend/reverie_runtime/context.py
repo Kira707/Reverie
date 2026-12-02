@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .events import UsagePurpose
+from .events import SessionEvent, UsagePurpose
 from .protocols import (
     DEFAULT_MAX_WORKSPACE_BYTES, EventStore, KnowledgeRetriever, ModelAdapter, Sandbox, ToolExecutor,
 )
+
+DEFAULT_MAX_RETRY_AFTER_S = 60.0
+
+
+class OperationInterrupted(Exception):
+    """A cooperative stop won the race against an in-flight operation."""
 
 if TYPE_CHECKING:
     from .loop.hooks import HookBus
@@ -73,6 +82,8 @@ class RuntimeContext:
     max_workspace_bytes: int = DEFAULT_MAX_WORKSPACE_BYTES
     step_timeout_s: float | None = None
     turn_timeout_s: float | None = None
+    max_retry_after_s: float = DEFAULT_MAX_RETRY_AFTER_S
+    llm_call_admission: Callable[[], AbstractAsyncContextManager[None]] | None = None
 
     def __post_init__(self) -> None:
         if self.max_steps is not None and (type(self.max_steps) is not int or self.max_steps < 1):
@@ -89,6 +100,28 @@ class RuntimeContext:
             f"Project command environment: {environment}. Use that shell's syntax in "
             "run_command(command=...). Specify cwd as a project-relative path."
         )
+
+    @asynccontextmanager
+    async def admit_llm_call(self) -> AsyncIterator[None]:
+        """Hold admission from before the physical request through usage persistence."""
+        async with AsyncExitStack() as stack:
+            if self.llm_call_admission is not None:
+                admission = self.llm_call_admission()
+                if self.interrupt is None:
+                    await stack.enter_async_context(admission)
+                else:
+                    async with self.interrupt.cancel_on_request():
+                        await stack.enter_async_context(admission)
+            yield
+
+    async def persist_llm_events(self, entries: list[tuple[str, dict[str, Any]]]) -> list[SessionEvent]:
+        """Finish the ledger transaction before releasing admission, even if stopped."""
+        write = asyncio.create_task(self.store.append_many(self.session_id, entries))
+        try:
+            return await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await write
+            raise
 
     def compute_env_stamp(self) -> EnvStamp:
         prompt_hash = hashlib.sha256(self.effective_system_prompt().encode("utf-8")).hexdigest()

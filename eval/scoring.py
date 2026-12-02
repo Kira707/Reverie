@@ -12,12 +12,15 @@ import numpy as np
 
 from backend.reverie_runtime.events import (
     AGENT_ERROR,
+    CONFIG_SNAPSHOT,
     TOOL_CALL,
     TOOL_RESULT,
+    USER_MESSAGE,
     SessionEvent,
 )
 from backend.reverie_runtime.llm.types import LLMError
 from backend.reverie_runtime.protocols import ModelAdapter
+from backend.reverie_runtime.session.projection import derive_messages
 
 FailureCategory = Literal["none", "unretrieved_gold", "reasoning_error", "step_exhausted"]
 OutcomeTag = Literal["g2_win", "g2_loss", "both_correct", "both_wrong"]
@@ -72,15 +75,11 @@ async def judge_answer(
     if not prediction.strip():
         return False, "Empty prediction"
 
-    messages = [
-        {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": JUDGE_USER_PROMPT.format(
-                query=query, gold_answer=gold_answer, prediction=prediction
-            ),
-        },
-    ]
+    prompt = JUDGE_USER_PROMPT.format(query=query, gold_answer=gold_answer, prediction=prediction)
+    messages = derive_messages([
+        SessionEvent(0, CONFIG_SNAPSHOT, 0, {"system_prompt": JUDGE_SYSTEM_PROMPT}),
+        SessionEvent(1, USER_MESSAGE, 0, {"content": prompt}),
+    ])
     # Reasoning models may exhaust 256 tokens in internal thinking before emitting JSON; retry once with larger budget.
     res = None
     last_err: LLMError | None = None

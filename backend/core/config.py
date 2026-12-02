@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from backend.reverie_runtime.context import DEFAULT_MAX_RETRY_AFTER_S
 from backend.reverie_runtime.protocols import DEFAULT_MAX_WORKSPACE_BYTES
 
 _DEV_JWT_PLACEHOLDER = "dev-insecure-jwt-secret-change-in-production-32bytes"
@@ -51,6 +52,7 @@ class Settings(BaseSettings):
     turn_lock_ttl_seconds: int = Field(default=360, gt=0)
     step_timeout_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     turn_timeout_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    llm_max_retry_after_s: float = Field(default=DEFAULT_MAX_RETRY_AFTER_S, ge=0, allow_inf_nan=False)
 
     default_llm_protocol: Literal["openai", "anthropic"] = "openai"
     default_llm_base_url: str = ""

@@ -7,13 +7,14 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from collections import defaultdict
 from datetime import datetime, timezone
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast, get_args
 
 from pydantic import ValidationError as SchemaValidationError
 from sqlalchemy import BigInteger, Float, case, cast as sql_cast, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.core.errors import ConflictError, NotFoundError, ValidationError
+from backend.core.errors import ConflictError, NotFoundError, QuotaError, ValidationError
 from backend.core.redis import CoordinationBackend
 from backend.models import Project, Session, SessionEventRecord, User
 from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
@@ -43,6 +44,7 @@ from backend.reverie_runtime.llm.profiles import (
     ModelProfile,
     match_model_profile,
 )
+from backend.reverie_runtime.llm.types import LLMQuotaExceeded
 from backend.reverie_runtime.loop.modes import GoalContract, compute_goal_progress, mode_epoch_events
 from backend.reverie_runtime.loop.runner import load_default_system_prompt
 from backend.reverie_runtime.session.compaction import compact_session as run_compaction
@@ -953,8 +955,12 @@ class SessionService:
                 system_prompt=load_default_system_prompt(),
                 execution_mode=sess.mode,
                 runtime_mode=RuntimeMode.LIVE,
+                llm_call_admission=None if creds.is_byok else partial(turn_manager.admit_platform_call, user_id),
             )
-            res = await run_compaction(ctx, keep_hint=keep_hint, force=True)
+            try:
+                res = await run_compaction(ctx, keep_hint=keep_hint, force=True)
+            except LLMQuotaExceeded as exc:
+                raise QuotaError(str(exc)) from exc
             async with db as tx:
                 locked = await self._store.lock_session(tx, sess.id)
                 await guard(locked)

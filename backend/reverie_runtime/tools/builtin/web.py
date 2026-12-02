@@ -742,13 +742,16 @@ async def _dispatch_search(
     )
     admin_url = metadata.get("searxng_admin_url")
     diagnostics: dict[str, str] = {}
+    budget_exhausted = False
     async with httpx.AsyncClient(transport=transport, follow_redirects=False, trust_env=False) as client:
         for name, build in candidates:
             now = loop.time()
-            if now >= deadline:
+            remaining = deadline - now
+            if budget_exhausted or remaining <= 0:
                 diagnostics[name] = "budget_exhausted"
                 continue
-            attempt_deadline = min(now + _PROVIDER_TIMEOUT_S, deadline)
+            budget_limits_attempt = remaining <= _PROVIDER_TIMEOUT_S
+            attempt_deadline = deadline if budget_limits_attempt else now + _PROVIDER_TIMEOUT_S
             try:
                 async with asyncio.timeout_at(attempt_deadline):
                     provider = build()
@@ -768,6 +771,7 @@ async def _dispatch_search(
                         raise TimeoutError
             except (TimeoutError, httpx.TimeoutException):
                 diagnostics[name] = "timeout"
+                budget_exhausted = budget_limits_attempt
             except SSRFBlockedError:
                 diagnostics[name] = "ssrf_blocked"
             except _ProviderFailure as exc:

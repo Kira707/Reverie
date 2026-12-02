@@ -8,7 +8,7 @@ import logging
 import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
@@ -19,10 +19,10 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.core.config import Settings
-from backend.core.errors import ConflictError, NotFoundError, ValidationError
+from backend.core.errors import ConflictError, NotFoundError, QuotaError, ValidationError
 from backend.core.redis import CoordinationBackend
 from backend.models import Project, RuntimeConfig, Session, User
-from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
+from backend.reverie_runtime.context import OperationInterrupted, RuntimeContext, RuntimeMode
 from backend.reverie_runtime.context_engine import (
     DEFAULT_SKILLS_DIR,
     ContextInjectionEngine,
@@ -48,11 +48,11 @@ from backend.reverie_runtime.events import (
     SessionEvent,
 )
 from backend.reverie_runtime.llm import AnthropicCompatibleAdapter, OpenAICompatibleAdapter
+from backend.reverie_runtime.llm.types import LLMQuotaExceeded
 from backend.reverie_runtime.loop import (
     GoalContract,
     InterruptController,
     attach_mode_hooks,
-    compose_mode_system_prompt,
     load_default_system_prompt,
     make_default_hook_bus,
     resume_turn,
@@ -236,6 +236,14 @@ class TurnManager:
             expected_lease_epoch=expected_lease_epoch, before_append=before_append,
             on_append=on_append, after_append=after_append,
         )
+
+    @asynccontextmanager
+    async def admit_platform_call(self, user_id: uuid.UUID) -> AsyncIterator[None]:
+        try:
+            async with self._quota.admit_platform_call(self._session_factory, user_id):
+                yield
+        except QuotaError as exc:
+            raise LLMQuotaExceeded(str(exc)) from exc
 
     async def request_interrupt(self, session_id: str, *, user_id: uuid.UUID | None = None) -> bool:
         async with self._session_factory() as db:
@@ -679,11 +687,7 @@ class TurnManager:
                             sys_parts.append(preset.system_prefix)
                         lore_entries.extend(preset.lorebook_entries)
 
-            system_prompt = compose_mode_system_prompt(
-                "\n\n".join(sys_parts),
-                exec_mode,
-                goal_contract=active_goal_contract,
-            )
+            system_prompt = "\n\n".join(sys_parts)
 
             include_rag = bool(project_rag_enabled and self._rag is not None)
             registry = build_runtime_registry(
@@ -823,6 +827,8 @@ class TurnManager:
                 max_workspace_bytes=self._settings.max_workspace_bytes,
                 step_timeout_s=self._settings.step_timeout_s,
                 turn_timeout_s=self._settings.turn_timeout_s,
+                max_retry_after_s=self._settings.llm_max_retry_after_s,
+                llm_call_admission=None if creds.is_byok else partial(self.admit_platform_call, user_id),
                 hooks=hooks,
                 metadata=metadata,
             )
@@ -971,9 +977,11 @@ class TurnManager:
                     connected = False
                     error = None
                     try:
-                        await bridge.connect_and_register(config, ctx.tools)
+                        await bridge.connect_interruptibly(config, ctx.tools, ctx.interrupt)
                         mcp_stack.push_async_callback(bridge.close_safely)
                         connected = True
+                    except OperationInterrupted:
+                        break
                     except (Exception, asyncio.CancelledError) as exc:
                         error = exc
                     finally:

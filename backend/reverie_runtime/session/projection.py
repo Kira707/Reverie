@@ -21,6 +21,7 @@ from ..events import (
     TURN_ROLLED_BACK,
     USER_MESSAGE,
     SessionEvent,
+    context_content_hash,
 )
 
 if TYPE_CHECKING:
@@ -135,6 +136,13 @@ def covered_sequence(baseline: SessionEvent | None) -> int:
 
 def latest_snapshot(active: Sequence[SessionEvent]) -> SessionEvent | None:
     return next((ev for ev in reversed(active) if ev.type == CONFIG_SNAPSHOT), None)
+
+
+def mode_injection_identity(data: dict[str, Any]) -> tuple[str, str, str] | None:
+    turn_id, epoch = data.get("turn_id"), data.get("mode_epoch_id")
+    if data.get("source") != "mode" or not isinstance(turn_id, str) or not isinstance(epoch, str):
+        return None
+    return turn_id, epoch, str(data.get("content_hash") or context_content_hash(str(data.get("content") or "")))
 
 
 CONTEXT_BOUNDARY_TYPES = (TURN_ROLLED_BACK, CONFIG_SNAPSHOT, COMPACTION_SUMMARY)
@@ -278,6 +286,7 @@ def _project(
     tool_results = pair_tool_results(active)
 
     visible_injections: set[tuple[str, str]] = set()
+    visible_modes: set[tuple[str, str, str]] = set()
     # Sequential fold of remaining active events and the pinned user task.
     for ev in active:
         if ev.seq <= covers_to_seq and not (
@@ -308,11 +317,18 @@ def _project(
             source = str(ev.data.get("source") or "context")
             key = str(ev.data.get("key") or "")
             body = str(ev.data.get("content") or "")
+            mode_identity = mode_injection_identity(ev.data)
+            if mode_identity is not None and mode_identity in visible_modes:
+                continue
             injected_text = f"[动态注入:{source}:{key}]\n{body}"
             if ev.data.get("revoked"):
                 injected_text = f"[Context revoked {source}:{key}] Ignore previous versions."
             elif (source, key) in visible_injections and source in ("skill", "lorebook"):
                 injected_text += "\n[This version supersedes earlier versions of this entry.]"
+            if source == "mode":
+                injected_text += "\n[This mode and contract supersede earlier mode instructions and contracts.]"
+                if mode_identity is not None:
+                    visible_modes.add(mode_identity)
             visible_injections.add((source, key))
             messages.append({"role": "user", "content": injected_text})
             if include_blocks:
