@@ -6,22 +6,57 @@ import asyncio
 import json
 import uuid
 from contextlib import aclosing
+from datetime import datetime, timezone
 
 import httpx
 import pytest
+from sqlalchemy import event, select
 
 from backend.core.config import Settings
+from backend.core.database import DatabaseManager
 from backend.core.errors import ConflictError
 from backend.core.redis import InMemoryCoordinator
 from backend.main import create_app
-from backend.models import Project, Session
+from backend.models import Project, Session, SessionEventRecord
+from backend.reverie_runtime.context import RuntimeContext
+from backend.reverie_runtime.llm.types import LLMDelta, LLMResult, LLMToolCall
 from backend.reverie_runtime.loop.interrupt import InterruptController
+from backend.reverie_runtime.loop.modes import GoalContract, GoalModePolicy, PlanModePolicy, model_mode_switch_denial
 from backend.reverie_runtime.session.memory_store import MemoryEventStore
 from backend.reverie_runtime.session.projection import derive_messages
+from backend.services.event_bus import EventBus
 from backend.services.pg_event_store import PgEventStore
 from backend.services.turn_manager import TurnExecution
 
 pytestmark = pytest.mark.asyncio
+
+
+class ScriptedModel:
+    model_id = "deepseek-chat"
+    context_window = 8192
+
+    def __init__(self, *results):
+        self.results = iter(results)
+
+    async def stream(self, *_args, **_kwargs):
+        result = next(self.results)
+        if callable(result):
+            result = await result()
+        yield LLMDelta(finish_reason=result.finish_reason, result=result)
+
+
+def tool_batch(name, **arguments):
+    return LLMResult(
+        content="", tool_calls=[LLMToolCall("fixture-call", name, json.dumps(arguments))],
+        finish_reason="tool_calls",
+    )
+
+
+def sse_payloads(response):
+    assert response.status_code == 200, response.text
+    lines = [line.removeprefix("data: ") for line in response.text.splitlines() if line.startswith("data: ")]
+    assert lines[-1] == "[DONE]"
+    return [json.loads(line) for line in lines[:-1]]
 
 
 @pytest.fixture
@@ -166,6 +201,36 @@ async def test_startup_preserves_a_valid_suspension_and_recovers_an_open_turn(wo
     assert (await store.read(str(lost_id)))[-1].data["recovered"] is True
 
 
+async def test_startup_recovers_child_of_a_lost_attempt_even_if_parent_has_a_new_lease(workspace):
+    app, _, pid, parent_id = workspace
+    factory, store = app.state.db.session_factory, app.state.event_store
+    coordinator = app.state.coordinator
+    assert await coordinator.acquire_turn_lock(str(parent_id), "new-lease")
+    async with factory.begin() as db:
+        parent = await store.lock_session(db, parent_id)
+        parent.status, parent.active_turn_id, parent.lease_epoch = "running", "new-parent-turn", 2
+        await store.append_many_in_tx(db, str(parent_id), [("turn/start", {"turn_id": "new-parent-turn"})])
+        child = Session(
+            project_id=pid, user_id=parent.user_id, parent_id=parent_id, status="running",
+            active_turn_id="child-turn", parent_turn_id="old-parent-turn", parent_lease_epoch=1,
+            parent_lease_token="old-lease",
+        )
+        db.add(child)
+        await db.flush()
+        child_id = child.id
+        await store.append_many_in_tx(db, str(child_id), [("turn/start", {"turn_id": "child-turn"})])
+    restarted = create_app(
+        settings=app.state.settings, db=app.state.db, coordinator=coordinator, enable_process_pool=False,
+    )
+    async with restarted.router.lifespan_context(restarted), factory() as db:
+        assert (await db.get(Session, parent_id)).status == "running"
+        assert (await db.get(Session, child_id)).status == "error"
+    child_events = await store.read(str(child_id))
+    assert child_events[-2].data["reason"] == "worker_lost"
+    assert child_events[-1].data["outcome"] == "incomplete"
+    assert (await store.read(str(parent_id)))[-1].type == "turn/start"
+
+
 @pytest.mark.parametrize("commit_between_reads", [False, True])
 async def test_session_stream_replays_slow_consumer_through_own_pause(
     workspace, monkeypatch, commit_between_reads,
@@ -207,7 +272,212 @@ async def test_session_stream_replays_slow_consumer_through_own_pause(
             frames = [frame async for frame in stream]
         assert frames[-1] == "data: [DONE]\n\n"
         ids = [int(frame.partition("\n")[0].removeprefix("id: ")) for frame in frames[:-1]]
-        assert ids == list(range(started.seq + 1, appended[-4].seq + 1))
+        assert ids == list(range(started.seq + 1, appended[-3].seq + 1))
+
+
+@pytest.mark.parametrize("kind", ["approval", "question"])
+async def test_initial_and_resumed_post_streams_have_consecutive_sequences(workspace, monkeypatch, kind):
+    app, client, _, sid = workspace
+    request = (
+        tool_batch("write", path="review.md", content="requires approval")
+        if kind == "approval"
+        else tool_batch("ask_user", questions=[{"id": "scope", "question": "Which scope?"}])
+    )
+    model = ScriptedModel(request, LLMResult("Finished"))
+    monkeypatch.setattr(app.state.turn_manager, "_model_factory", lambda *_args: model)
+    url = f"/api/sessions/{sid}"
+    paused = sse_payloads(await client.post(f"{url}/messages", json={
+        "content": "Review the proposal", "approval_mode": "confirm_mutations",
+    }))
+    interaction, boundary = paused[-2:]
+    assert interaction["type"] == ("tool/approval" if kind == "approval" else "interaction/question")
+    assert boundary["type"] == "step/end" and boundary["data"]["suspended"] is True
+    resumed = sse_payloads(await client.post(
+        f"{url}/interactions/{interaction['data']['suspension_id']}/resolve",
+        json={"kind": kind, "resolution": "denied" if kind == "approval" else "skipped"},
+    ))
+    assert resumed[0]["type"] == "interaction/resolved"
+    assert resumed[-1]["type"] == "turn/end"
+    ids = [payload["seq"] for payload in paused + resumed]
+    assert ids == list(range(ids[0], ids[-1] + 1))
+    persisted = await app.state.event_store.read(str(sid), after_seq=ids[0] - 1)
+    assert ids == [event.seq for event in persisted]
+
+
+async def test_legacy_suspension_without_step_end_still_finishes_stream(workspace):
+    app, _, _, sid = workspace
+    events = await app.state.event_store.append_many(str(sid), [
+        ("turn/start", {"turn_id": "legacy"}),
+        ("tool/approval", {"turn_id": "legacy"}),
+    ])
+    frames = [
+        frame async for frame in app.state.turn_manager.stream_sse(
+            sid, after_seq=events[0].seq - 1, stop_at_pause=True,
+        )
+    ]
+    assert frames[-2].startswith(f"id: {events[-1].seq}\n")
+    assert frames[-1] == "data: [DONE]\n\n"
+
+
+async def test_live_child_reads_and_admission_preserve_history_and_old_child_delete_is_scoped(
+    workspace, monkeypatch,
+):
+    app, client, _, parent_id = workspace
+    manager, store = app.state.turn_manager, app.state.event_store
+    factory = app.state.db.session_factory
+    child_started, release_child = asyncio.Event(), asyncio.Event()
+    new_started, release_new = asyncio.Event(), asyncio.Event()
+
+    async def child_answer():
+        child_started.set()
+        await release_child.wait()
+        return LLMResult("Child finished")
+
+    async def next_parent_answer():
+        new_started.set()
+        await release_new.wait()
+        return LLMResult("New parent turn finished")
+
+    model = ScriptedModel(
+        tool_batch("subagent", agent_role="reviewer", task="Review the fixture"),
+        child_answer, LLMResult("Parent finished"), next_parent_answer,
+    )
+    monkeypatch.setattr(manager, "_model_factory", lambda *_args: model)
+    async with factory() as db:
+        user_id = (await db.get(Session, parent_id)).user_id
+    await manager.start_turn(user_id=user_id, session_id=parent_id, content="Delegate the review")
+    first = manager._executions[str(parent_id)]
+    await asyncio.wait_for(child_started.wait(), timeout=3)
+    async with factory() as db:
+        parent = await db.get(Session, parent_id)
+        child = await db.scalar(select(Session).where(Session.parent_id == parent_id))
+        assert child.status == "running"
+        assert (child.parent_turn_id, child.parent_lease_epoch) == (parent.active_turn_id, parent.lease_epoch)
+        child_id, child_turn_id = child.id, child.active_turn_id
+
+    child_url = f"/api/sessions/{child_id}"
+    detail, status, independent = await asyncio.gather(
+        client.get(child_url), client.get(f"{child_url}/status"),
+        client.post(f"{child_url}/messages", json={"content": "Do not overlap"}),
+    )
+    assert detail.status_code == status.status_code == 200
+    assert detail.json()["status"] == status.json()["status"] == "running"
+    assert independent.status_code == 409
+    running_log = await store.read(str(child_id))
+    assert "turn/start" in {event.type for event in running_log}
+    assert "turn/end" not in {event.type for event in running_log}
+    release_child.set()
+    await asyncio.wait_for(first.task, timeout=3)
+    child_log = await store.read(str(child_id))
+    endings = [event for event in child_log if event.type == "turn/end"]
+    assert [(event.data["turn_id"], event.data["outcome"]) for event in endings] == [(child_turn_id, "completed")]
+    assert all(event.data.get("reason") != "worker_lost" for event in child_log)
+    assert (await client.get(child_url)).json()["status"] == "idle"
+
+    await manager.start_turn(user_id=user_id, session_id=parent_id, content="Run a new turn")
+    second = manager._executions[str(parent_id)]
+    await asyncio.wait_for(new_started.wait(), timeout=3)
+    assert (await client.delete(child_url)).status_code == 204
+    assert not second.interrupt.is_set()
+    release_new.set()
+    await asyncio.wait_for(second.task, timeout=3)
+    parent_terminal = (await store.read(str(parent_id)))[-1]
+    assert parent_terminal.type == "turn/end" and parent_terminal.data["outcome"] == "completed"
+
+
+async def test_user_event_queue_coalesces_and_resyncs_only_the_slow_user_stream():
+    bus = EventBus(InMemoryCoordinator(), user_queue_size=2)
+    owner, first, second, third = (uuid.uuid4() for _ in range(4))
+    session = Session(
+        id=uuid.uuid4(), user_id=owner, project_id=first, status="running", has_unread=False,
+        updated_at=datetime.now(timezone.utc),
+    )
+    async with bus.user_subscription(owner) as slow, bus.user_subscription(owner) as fast:
+        for revision in range(1, 1001):
+            await bus.files_changed(owner, first, revision)
+            assert fast.get_nowait()[1]["files_revision"] == revision
+        await bus.files_changed(owner, first, 999)
+        fast.get_nowait()
+        await bus.session_changed(session, "started")
+        fast.get_nowait()
+        session.status = "idle"
+        await bus.session_changed(session, "finished")
+        fast.get_nowait()
+        assert slow.qsize() == slow.maxsize == 2
+        assert slow.get_nowait()[1]["files_revision"] == 1000
+        assert slow.get_nowait()[1]["status"] == "idle"
+        for project_id in (first, second, third, first):
+            await bus.files_changed(owner, project_id, 1001)
+            assert fast.get_nowait()[1]["project_id"] == str(project_id)
+        assert slow.qsize() == 1
+        assert await slow.get() == ("stream/resync_required", {"v": 1})
+        with pytest.raises(asyncio.QueueEmpty):
+            slow.get_nowait()
+
+
+async def test_plan_goal_turn_list_and_trace_do_not_load_chunk_rows(workspace):
+    app, client, pid, sid = workspace
+    store = app.state.event_store
+    entries = [
+        ("user/message", {"content": "Review"}),
+        ("turn/start", {"turn_id": "turn", "mode": "plan", "mode_epoch_id": "epoch"}),
+        ("step/start", {"turn_id": "turn", "step": 0}),
+        *(("assistant/chunk", {"delta": str(i)}) for i in range(500)),
+        ("assistant/message", {"content": "Reviewed"}),
+    ]
+    await store.append_many(str(sid), entries)
+    loaded = []
+
+    def record_load(row, _context):
+        loaded.append(row.type)
+
+    event.listen(SessionEventRecord, "load", record_load)
+    try:
+        ctx = RuntimeContext(
+            session_id=str(sid), project_id=str(pid), store=store,
+            workspace_root=app.state.project_service.workspace_path(pid),
+            model=ScriptedModel(), tools=None, system_prompt="Test", execution_mode="plan",
+            metadata={"mode_epoch_id": "epoch"},
+        )
+        assert (await PlanModePolicy()(ctx, LLMToolCall("write", "write", "{}"), "write")).action == "deny"
+        assert await model_mode_switch_denial(ctx, "plan", "goal", "epoch")
+        assert set(loaded) == {"turn/start"}
+        loaded.clear()
+        policy = GoalModePolicy(GoalContract(objective="Review"))
+        await policy.check_pre_step(ctx, 0)
+        assert ctx.metadata["goal_progress"]["steps_used"] == 1
+        assert not (await policy.evaluate_stop(ctx, 0, LLMResult("continue"))).allow_stop
+        assert set(loaded) == {"user/message", "turn/start", "step/start"}
+        loaded.clear()
+        turns = await client.get(f"/api/sessions/{sid}/turns")
+        assert turns.status_code == 200 and len(turns.json()) == 1
+        trace = await client.get(f"/api/sessions/{sid}/turns/0/trace")
+        assert trace.status_code == 200, trace.text
+        assert "assistant/message" in loaded and "assistant/chunk" not in loaded
+    finally:
+        event.remove(SessionEventRecord, "load", record_load)
+
+    memory = MemoryEventStore()
+    await memory.append_many(str(sid), entries)
+    for candidate, message_seq in ((store, 504), (memory, 503)):
+        result = await candidate.read(
+            str(sid), after_seq=2, include_types=("assistant/chunk", "assistant/message"),
+            exclude_types=("assistant/chunk",),
+        )
+        assert [(event.seq, event.type) for event in result] == [(message_seq, "assistant/message")]
+        assert await candidate.read(str(sid), after_seq=message_seq, include_types=("assistant/message",)) == []
+
+
+async def test_readiness_timeout_returns_unavailable_json(workspace, monkeypatch):
+    _, client, _, _ = workspace
+
+    async def slow_schema_check(_db):
+        await asyncio.Future()
+
+    monkeypatch.setattr(DatabaseManager, "schema_is_ready", slow_schema_check)
+    response = await client.get("/api/health/ready")
+    assert response.status_code == 503
+    assert response.json() == {"status": "unavailable", "reason": "readiness_timeout"}
 
 
 async def test_project_delete_waits_for_cancelled_handle_and_blocks_writes(workspace):
@@ -275,8 +545,11 @@ async def test_delete_waits_for_remote_cleanup_even_after_turn_lease_loss(worksp
     assert app.state.project_service.workspace_path(pid).is_dir()
 
 
-async def test_user_event_stream_auth_and_workspace_notifications(workspace):
+async def test_user_event_stream_auth_and_workspace_notifications(workspace, monkeypatch):
     app, client, pid, sid = workspace
+    monkeypatch.setattr(app.state.event_bus, "_user_queue_size", 2)
+    async with app.state.db.session_factory() as db:
+        user_id = (await db.get(Session, sid)).user_id
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as anonymous:
         assert (await anonymous.get("/api/events")).status_code == 401
 
@@ -323,6 +596,11 @@ async def test_user_event_stream_auth_and_workspace_notifications(workspace):
         assert kind == "session.status_changed"
         assert status["session_id"] == str(sid) and status["reason"] == "read"
         assert status["has_unread"] is False
+
+        for _ in range(3):
+            await app.state.event_bus.files_changed(user_id, uuid.uuid4(), 1)
+        assert await next_frame() == ("stream/resync_required", {"v": 1})
+        await asyncio.wait_for(streaming, timeout=2)
     finally:
         disconnect.set()
         await asyncio.wait_for(streaming, timeout=2)

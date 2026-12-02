@@ -53,6 +53,9 @@ local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
 redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
 if op == 'count' then
+    if token ~= '' then
+        return redis.call('ZSCORE', key, token) and 1 or 0
+    end
     return redis.call('ZCARD', key)
 end
 if op == 'renew' and not redis.call('ZSCORE', key, token) then
@@ -76,7 +79,7 @@ class CoordinationBackend(Protocol):
     async def register_work(self, scope: str, token: str, ttl_s: int) -> None: ...
     async def renew_work(self, scope: str, token: str, ttl_s: int) -> bool: ...
     async def release_work(self, scope: str, token: str) -> None: ...
-    async def has_work(self, scope: str) -> bool: ...
+    async def has_work(self, scope: str, *, token: str | None = None) -> bool: ...
     async def publish_interrupt(self, session_id: str, ttl_s: int = 60) -> None: ...
     async def has_interrupt(self, session_id: str) -> bool: ...
     async def clear_interrupt(self, session_id: str) -> None: ...
@@ -172,9 +175,9 @@ class RedisCoordinator:
     async def release_work(self, scope: str, token: str) -> None:
         await self._client.zrem(self._work_key(scope), token)
 
-    async def has_work(self, scope: str) -> bool:
+    async def has_work(self, scope: str, *, token: str | None = None) -> bool:
         return bool(await self._client.eval(
-            _WORK_LEASE_LUA, 1, self._work_key(scope), "", "count",
+            _WORK_LEASE_LUA, 1, self._work_key(scope), token or "", "count",
         ))
 
     async def publish_interrupt(self, session_id: str, ttl_s: int = 60) -> None:
@@ -281,7 +284,7 @@ class InMemoryCoordinator:
                 if not jobs:
                     self._work_leases.pop(scope, None)
 
-    async def has_work(self, scope: str) -> bool:
+    async def has_work(self, scope: str, *, token: str | None = None) -> bool:
         async with self._lock:
             now = time.monotonic()
             jobs = {token: deadline for token, deadline in self._work_leases.get(scope, {}).items()
@@ -290,7 +293,7 @@ class InMemoryCoordinator:
                 self._work_leases[scope] = jobs
             else:
                 self._work_leases.pop(scope, None)
-            return bool(jobs)
+            return token in jobs if token is not None else bool(jobs)
 
     async def publish_interrupt(self, session_id: str, ttl_s: int = 60) -> None:
         async with self._lock:

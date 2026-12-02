@@ -76,6 +76,9 @@ class Session(Base):
     parent_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(), ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True
     )
+    parent_turn_id: Mapped[str | None] = mapped_column(String(64))
+    parent_lease_epoch: Mapped[int | None] = mapped_column(BigInteger)
+    parent_lease_token: Mapped[str | None] = mapped_column(String(64))
     forked_from_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID(), ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True
     )
@@ -83,9 +86,7 @@ class Session(Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False, default="New Session")
     mode: Mapped[str] = mapped_column(String(16), nullable=False, default="standard")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="idle")
-    approval_mode: Mapped[str] = mapped_column(
-        String(24), default="auto_edit", server_default="auto_edit"
-    )
+    approval_mode: Mapped[str | None] = mapped_column(String(24))
     lease_epoch: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
     active_turn_id: Mapped[str | None] = mapped_column(String(64))
     lifecycle: Mapped[str] = mapped_column(String(16), default="active", server_default="active")

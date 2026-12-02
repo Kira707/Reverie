@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, true, update
+from sqlalchemy import and_, case, func, or_, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
@@ -14,7 +14,7 @@ from backend.core.errors import ConflictError, NotFoundError
 from backend.models import Session, SessionEventRecord
 from backend.reverie_runtime.events import (
     ASSISTANT_CHUNK, CONVERSATION_EVENT_TYPES, INTERACTION_QUESTION, INTERACTION_RESOLVED,
-    LLM_USAGE, SESSION_FORKED, TOOL_APPROVAL, TURN_END, TURN_START, SessionEvent, now_ms,
+    LLM_USAGE, SESSION_FORKED, STEP_END, TOOL_APPROVAL, TURN_END, TURN_START, SessionEvent, now_ms,
 )
 from backend.reverie_runtime.session.projection import CONTEXT_BOUNDARY_TYPES, context_read_bounds
 
@@ -123,25 +123,30 @@ class PgEventStore:
         await db.flush()
         return events
 
-    async def read(self, session_id: str, after_seq: int = -1) -> list[SessionEvent]:
+    async def read(
+        self, session_id: str, after_seq: int = -1, *,
+        include_types: tuple[str, ...] | None = None, exclude_types: tuple[str, ...] = (),
+    ) -> list[SessionEvent]:
         async with self._session_factory() as db:
-            return await self.read_in_tx(db, session_id, after_seq=after_seq)
+            return await self.read_in_tx(
+                db, session_id, after_seq=after_seq, include_types=include_types, exclude_types=exclude_types,
+            )
 
     async def read_context(
         self, session_id: str, *, truncate: bool = True, retain_types: tuple[str, ...] = (),
     ) -> list[SessionEvent]:
         async with self._session_factory() as db:
             if not truncate:
-                return await self.read_in_tx(db, session_id, exclude_chunks=True)
+                return await self.read_in_tx(db, session_id, exclude_types=(ASSISTANT_CHUNK,))
             # Both reads are bounded by the same append-only watermark under READ COMMITTED.
             last = await self.last_seq(db, session_id)
             boundaries = await self.read_in_tx(
-                db, session_id, types=CONTEXT_BOUNDARY_TYPES, through_seq=last,
+                db, session_id, include_types=CONTEXT_BOUNDARY_TYPES, through_seq=last,
             )
             cutoff, keep = context_read_bounds(boundaries)
             return await self.read_in_tx(
                 db, session_id, after_seq=cutoff, include_seqs=keep,
-                through_seq=last, exclude_chunks=True, include_types=retain_types,
+                through_seq=last, exclude_types=(ASSISTANT_CHUNK,), retain_types=retain_types,
             )
 
     async def last_seq(self, db: AsyncSession, session_id: str | uuid.UUID) -> int:
@@ -181,11 +186,22 @@ class PgEventStore:
             ("running", "awaiting_approval", "waiting_approval", "awaiting_input")
         )
         event_turn_id = event.data["turn_id"].as_string()
-        final = select(func.min(event.seq)).where(
+        requests = (TOOL_APPROVAL, INTERACTION_QUESTION)
+        tail = aliased(SessionEventRecord)
+        tail_turn_id = tail.data["turn_id"].as_string()
+        has_suspension_tail = select(tail.seq).where(
+            tail.session_id == event.session_id, tail.seq == event.seq + 1,
+            tail.type == STEP_END, tail.data["suspended"].as_boolean().is_(True),
+            or_(tail_turn_id == anchor.c.turn_id, tail_turn_id.is_(None)),
+        ).correlate(event, anchor).exists()
+        final = select(case(
+            (and_(event.type.in_(requests), has_suspension_tail), event.seq + 1),
+            else_=event.seq,
+        )).where(
             event.session_id == sid, event.seq > anchor.c.seq,
-            event.type.in_((TURN_END, TOOL_APPROVAL, INTERACTION_QUESTION)),
+            event.type.in_((TURN_END, *requests)),
             or_(event_turn_id == anchor.c.turn_id, event_turn_id.is_(None)),
-        ).correlate(anchor).scalar_subquery()
+        ).order_by(event.seq).limit(1).correlate(anchor).scalar_subquery()
         query = (
             select(anchor.c.seq, final, Session.status)
             .select_from(Session).outerjoin(anchor, attach).where(Session.id == sid)
@@ -196,15 +212,16 @@ class PgEventStore:
 
     async def read_in_tx(
         self, db: AsyncSession, session_id: str, *, after_seq: int = -1,
-        limit: int | None = None, exclude_chunks: bool = False, types: tuple[str, ...] | None = None,
+        limit: int | None = None,
+        include_types: tuple[str, ...] | None = None, exclude_types: tuple[str, ...] = (),
         through_seq: int | None = None, include_seqs: set[int] | None = None,
-        include_types: tuple[str, ...] = (),
+        retain_types: tuple[str, ...] = (),
     ) -> list[SessionEvent]:
         cursor = SessionEventRecord.seq > after_seq
         if include_seqs:
             cursor = or_(cursor, SessionEventRecord.seq.in_(include_seqs))
-        if include_types:
-            cursor = or_(cursor, SessionEventRecord.type.in_(include_types))
+        if retain_types:
+            cursor = or_(cursor, SessionEventRecord.type.in_(retain_types))
         stmt = (
             select(SessionEventRecord)
             .where(
@@ -215,10 +232,10 @@ class PgEventStore:
         )
         if through_seq is not None:
             stmt = stmt.where(SessionEventRecord.seq <= through_seq)
-        if exclude_chunks:
-            stmt = stmt.where(SessionEventRecord.type != ASSISTANT_CHUNK)
-        if types is not None:
-            stmt = stmt.where(SessionEventRecord.type.in_(types))
+        if exclude_types:
+            stmt = stmt.where(SessionEventRecord.type.not_in(exclude_types))
+        if include_types is not None:
+            stmt = stmt.where(SessionEventRecord.type.in_(include_types))
         if limit is not None:
             stmt = stmt.limit(limit)
         rows = (await db.execute(stmt)).scalars().all()

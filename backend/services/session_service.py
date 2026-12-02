@@ -21,6 +21,7 @@ from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
 from backend.reverie_runtime.events import (
     AGENT_ERROR,
     AGENT_INTERRUPT,
+    ASSISTANT_CHUNK,
     INTERACTION_QUESTION,
     INTERACTION_RESOLVED,
     MODE_CHANGED,
@@ -59,7 +60,6 @@ from backend.reverie_runtime.session.projection import (
 from backend.reverie_runtime.tools import build_default_registry
 from backend.reverie_runtime.tools.approval import (
     ApprovalMode,
-    DEFAULT_APPROVAL_MODE,
     legacy_approval_mode,
 )
 from backend.schemas.auth import QuotaOut
@@ -114,14 +114,43 @@ def sanitize_model_overrides(raw: dict[str, Any] | None) -> dict[str, Any]:
 def resolve_approval_mode(
     override: str | None, session_mode: str | None,
     project_settings: dict[str, Any], user_prefs: dict[str, Any],
+    *, creating: bool = False,
 ) -> ApprovalMode:
     defaults = {**user_prefs, **project_settings}
-    for mode in (override, session_mode, defaults.get("approval_mode")):
+    for mode in (override, session_mode, defaults.get("approval_mode") if creating else None):
         if mode in _APPROVAL_MODES:
             return cast(ApprovalMode, mode)
-    return legacy_approval_mode(
-        bool(defaults.get("auto_approve_writes", True)), bool(defaults.get("auto_approve_exec", False))
-    )
+    auto_writes = defaults.get("auto_approve_writes", creating)
+    auto_exec = defaults.get("auto_approve_exec", False)
+    if not isinstance(auto_writes, bool) or not isinstance(auto_exec, bool):
+        return "confirm_mutations"
+    return legacy_approval_mode(auto_writes, auto_exec)
+
+
+async def child_execution_owner(
+    db: AsyncSession, child: Session, coordinator: CoordinationBackend,
+) -> str | None:
+    """Return the lease token of the exact parent attempt supervising this child."""
+    if (
+        child.parent_id is None or child.parent_turn_id is None
+        or child.parent_lease_epoch is None or child.parent_lease_token is None
+    ):
+        return None
+    parent = (await db.execute(select(Session.active_turn_id, Session.lease_epoch).where(
+        Session.id == child.parent_id, Session.status == "running",
+    ))).one_or_none()
+    if parent is None or parent != (child.parent_turn_id, child.parent_lease_epoch):
+        return None
+    owner = await coordinator.get_turn_owner(str(child.parent_id))
+    return owner if owner == child.parent_lease_token else None
+
+
+async def execution_is_live(
+    db: AsyncSession, sess: Session, coordinator: CoordinationBackend,
+) -> bool:
+    if sess.parent_lease_token is not None:
+        return await child_execution_owner(db, sess, coordinator) is not None
+    return await coordinator.get_turn_owner(str(sess.id)) is not None
 
 
 def _total_tokens(data: dict[str, Any]) -> int:
@@ -225,6 +254,7 @@ class SessionService:
             approval_mode=resolve_approval_mode(
                 payload.approval_mode, None, project.settings_json or {},
                 (user.preferences_json or {}) if user else {},
+                creating=True,
             ),
             status="idle",
             is_pinned=False,
@@ -264,7 +294,7 @@ class SessionService:
 
     @staticmethod
     def _to_session_out(
-        sess: Session, *, step_count: int, total_tokens: int
+        sess: Session, *, step_count: int, total_tokens: int, approval_mode: ApprovalMode | None = None,
     ) -> SessionOut:
         ov = dict(sess.model_overrides_json or {})
         provider_id = ov.get("provider_id")
@@ -281,7 +311,7 @@ class SessionService:
             forked_at_seq=sess.forked_at_seq,
             title=sess.title,
             mode=sess.mode,
-            approval_mode=resolve_approval_mode(None, sess.approval_mode, {}, {}),
+            approval_mode=approval_mode or resolve_approval_mode(None, sess.approval_mode, {}, {}),
             status=sess.status,
             task_state=cast(SessionTaskState, task_state(sess)),
             is_pinned=bool(sess.is_pinned),
@@ -296,6 +326,19 @@ class SessionService:
             model_overrides_json=ov,
             created_at=sess.created_at,
             updated_at=sess.updated_at,
+        )
+
+    @staticmethod
+    async def _session_approval_mode(
+        db: AsyncSession, sess: Session, override: str | None = None,
+    ) -> ApprovalMode:
+        if override in _APPROVAL_MODES or sess.approval_mode in _APPROVAL_MODES:
+            return resolve_approval_mode(override, sess.approval_mode, {}, {})
+        project = await db.get(Project, sess.project_id)
+        user = await db.get(User, sess.user_id)
+        return resolve_approval_mode(
+            override, sess.approval_mode, (project.settings_json or {}) if project else {},
+            (user.preferences_json or {}) if user else {},
         )
 
     async def list_sessions(
@@ -316,6 +359,15 @@ class SessionService:
             return []
 
         session_ids = [s.id for s in sessions]
+        inherited_projects = {s.project_id for s in sessions if s.approval_mode is None}
+        project_settings = {}
+        user_prefs = {}
+        if inherited_projects:
+            project_settings = dict((await db.execute(select(Project.id, Project.settings_json).where(
+                Project.id.in_(inherited_projects),
+            ))).all())
+            user = await db.get(User, user_id)
+            user_prefs = (user.preferences_json or {}) if user else {}
         grouped = self._usage_metrics(db, session_ids, grouped=True)
         metrics = {row.session_id: row for row in await db.execute(grouped)}
         user_texts: dict[uuid.UUID, list[str]] = defaultdict(list)
@@ -341,6 +393,9 @@ class SessionService:
                     sess,
                     step_count=metrics[sess.id].steps if sess.id in metrics else 0,
                     total_tokens=metrics[sess.id].total if sess.id in metrics else 0,
+                    approval_mode=resolve_approval_mode(
+                        None, sess.approval_mode, project_settings.get(sess.project_id) or {}, user_prefs,
+                    ),
                 )
             )
         return results
@@ -422,7 +477,10 @@ class SessionService:
         if payload.has_unread is not None and self._bus is not None:
             await self._bus.session_changed(sess, "read" if not payload.has_unread else "unread")
         steps, tokens = await self._own_metrics(db, sess.id)
-        return self._to_session_out(sess, step_count=steps, total_tokens=tokens)
+        return self._to_session_out(
+            sess, step_count=steps, total_tokens=tokens,
+            approval_mode=await self._session_approval_mode(db, sess),
+        )
 
     async def mark_read(
         self, db: AsyncSession, user_id: uuid.UUID, session_id: uuid.UUID
@@ -462,7 +520,7 @@ class SessionService:
         sid = str(sess.id)
         if sess.lifecycle != "active":
             return sess
-        if await coordinator.get_turn_owner(sid) is not None:
+        if await execution_is_live(db, sess, coordinator):
             return sess
 
         # The common terminal path is read-only. Recheck after taking the write lock.
@@ -470,7 +528,7 @@ class SessionService:
         if sess.status not in WAITING_STATUSES and sess.status != "running" and not _open_turns(log, sess.active_turn_id):
             return sess
         sess = await self._store.lock_session(db, sess.id)
-        if sess.lifecycle != "active" or await coordinator.get_turn_owner(sid) is not None:
+        if sess.lifecycle != "active" or await execution_is_live(db, sess, coordinator):
             await db.commit()
             return sess
         log = await self._recovery_log(db, sess.id)
@@ -523,6 +581,7 @@ class SessionService:
         else:
             await db.commit()
             return sess
+        sess.parent_lease_token = None
         sess.updated_at = _utcnow()
         await db.commit()
         if self._bus is not None:
@@ -636,8 +695,12 @@ class SessionService:
                 gp = compute_goal_progress([], contract)
             goal_progress = GoalProgressOut(**gp.to_dict())
 
+        details = self._to_session_out(
+            sess, step_count=own_steps, total_tokens=own_tokens,
+            approval_mode=await self._session_approval_mode(db, sess),
+        )
         return SessionDetailOut(
-            **self._to_session_out(sess, step_count=own_steps, total_tokens=own_tokens).model_dump(),
+            **details.model_dump(),
             usage=usage,
             latest_seq=latest_seq,
             goal_progress=goal_progress,
@@ -716,7 +779,7 @@ class SessionService:
         return SessionStatusOut(
             session_id=sess.id,
             mode=sess.mode,
-            approval_mode=resolve_approval_mode(active_mode, sess.approval_mode, {}, {}),
+            approval_mode=await self._session_approval_mode(db, sess, active_mode),
             status=sess.status,
             pending_interaction=pending.info if pending and sess.status in WAITING_STATUSES else None,
             task_state=cast(SessionTaskState, task_state(sess)),
@@ -758,10 +821,16 @@ class SessionService:
                 sess = await self._store.lock_session(db, session_id)
                 if sess.user_id != user_id:
                     raise NotFoundError("Session not found")
+                targets = [session_id]
+                owners = {}
+                if sess.status == "running" and sess.parent_id is not None:
+                    parent_owner = await child_execution_owner(db, sess, turn_manager.coordinator)
+                    if parent_owner is not None:
+                        targets.append(sess.parent_id)
+                        owners[sess.parent_id] = parent_owner
                 sess.lifecycle = "deleting"
                 await db.commit()
-                # A subagent is supervised by its root turn handle.
-                await turn_manager.drain([session_id, *([sess.parent_id] if sess.parent_id else [])], timeout=None)
+                await turn_manager.drain(targets, timeout=None, owner_tokens=owners)
         except TimeoutError as exc:
             await db.rollback()
             raise ConflictError("Session is still draining; retry deletion", code="resource_draining") from exc
@@ -779,7 +848,7 @@ class SessionService:
         sess = await self._lock_owned_session(db, user_id, session_id)
         if sess.status == "running" or sess.status in WAITING_STATUSES or await coordinator.get_turn_owner(str(session_id)):
             raise ConflictError("Cannot roll back an active turn", code="turn_active")
-        log = await self._store.read_in_tx(db, str(session_id), types=(USER_MESSAGE, TURN_ROLLED_BACK))
+        log = await self._store.read_in_tx(db, str(session_id), include_types=(USER_MESSAGE, TURN_ROLLED_BACK))
         target = next((
             event for event in reversed(_filter_rolled_back(log))
             if event.type == USER_MESSAGE and not event.data.get("is_synthetic")
@@ -874,7 +943,7 @@ class SessionService:
             forked_at_seq=at_seq,
             title=title,
             mode=source.mode,
-            approval_mode=source.approval_mode or DEFAULT_APPROVAL_MODE,
+            approval_mode=source.approval_mode,
             status="idle",
             is_pinned=False,
             has_unread=False,
@@ -910,7 +979,10 @@ class SessionService:
 
         step_count = sum(1 for ev in copied_events if ev.type == STEP_START)
         total_tokens = _sum_usage_tokens(copied_events)
-        return self._to_session_out(cloned, step_count=step_count, total_tokens=total_tokens)
+        return self._to_session_out(
+            cloned, step_count=step_count, total_tokens=total_tokens,
+            approval_mode=await self._session_approval_mode(db, cloned),
+        )
 
     async def compact_session(
         self,
@@ -1015,7 +1087,7 @@ class SessionService:
         self, db: AsyncSession, user_id: uuid.UUID, session_id: uuid.UUID
     ) -> list[TurnSummaryOut]:
         sess = await self.get_owned_session(db, user_id, session_id)
-        log = await self._store.read(str(sess.id))
+        log = await self._store.read_in_tx(db, str(sess.id), exclude_types=(ASSISTANT_CHUNK,))
         return [TurnSummaryOut(**t) for t in list_session_turns(log)]
 
     async def get_turn_trace(
@@ -1026,7 +1098,7 @@ class SessionService:
         turn_index: int,
     ) -> TurnTraceOut:
         sess = await self.get_owned_session(db, user_id, session_id)
-        log = await self._store.read(str(sess.id))
+        log = await self._store.read_in_tx(db, str(sess.id), exclude_types=(ASSISTANT_CHUNK,))
         trace = build_turn_trace(log, turn_index)
         if trace is None:
             raise NotFoundError(f"Turn {turn_index} not found in session")

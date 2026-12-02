@@ -67,7 +67,7 @@ def create_app(
         http_client = httpx.AsyncClient(timeout=120.0)
         parse_pool = ProcessPoolExecutor(max_workers=1) if enable_process_pool else None
 
-        event_bus = EventBus(coord)
+        event_bus = EventBus(coord, user_queue_size=cfg.user_event_queue_size)
         event_store = PgEventStore(db_mgr.session_factory)
         quota_service = QuotaService(cfg)
         project_service = ProjectService(
@@ -225,6 +225,8 @@ def create_app(
             async with asyncio.timeout(3):
                 if not await manager.schema_is_ready():
                     return "schema_incomplete"
+        except TimeoutError:
+            return "readiness_timeout"
         except (SQLAlchemyError, PostgresError, AsyncpgInterfaceError, OSError):
             return "database_unavailable"
         return None

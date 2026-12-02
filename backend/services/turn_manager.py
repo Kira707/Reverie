@@ -34,6 +34,7 @@ from backend.reverie_runtime.context_engine import (
 from backend.reverie_runtime.events import (
     AGENT_ERROR,
     AGENT_INTERRUPT,
+    ASSISTANT_CHUNK,
     CONFIG_SNAPSHOT,
     MODE_CHANGED,
     INTERACTION_QUESTION,
@@ -82,7 +83,9 @@ from backend.services.event_bus import EventBus
 from backend.services.pg_event_store import PgEventStore
 from backend.services.project_service import ProjectService
 from backend.services.quota_service import QuotaService, ResolvedLLMCredentials
-from backend.services.session_service import resolve_approval_mode, sanitize_model_overrides
+from backend.services.session_service import (
+    execution_is_live, resolve_approval_mode, sanitize_model_overrides,
+)
 
 if TYPE_CHECKING:
     from backend.services.rag_service import RAGService
@@ -188,7 +191,7 @@ class TurnManager:
         self._http_client = http_client
         self._model_factory = model_factory or _default_model_factory
         self._heartbeat_s = heartbeat_interval_s
-        self._bus = event_bus or EventBus(coordinator)
+        self._bus = event_bus or EventBus(coordinator, user_queue_size=settings.user_event_queue_size)
 
         self._executions: dict[str, TurnExecution] = {}
         self.reconcile: Callable[[uuid.UUID], Awaitable[None]] | None = None
@@ -196,6 +199,10 @@ class TurnManager:
     def is_running_locally(self, session_id: str) -> bool:
         handle = self._executions.get(session_id)
         return handle is not None and handle.task is not None and not handle.task.done()
+
+    @property
+    def coordinator(self) -> CoordinationBackend:
+        return self._coordinator
 
     def workspace_dir(self, project_id: uuid.UUID):
         return self._projects.workspace_path(project_id)
@@ -273,25 +280,37 @@ class TurnManager:
                 handle.interrupt.request("user_requested")
             return True
 
-    async def drain(self, session_ids: list[uuid.UUID], *, timeout: float | None = 5) -> None:
+    async def drain(
+        self, session_ids: list[uuid.UUID], *, timeout: float | None = 5,
+        owner_tokens: dict[uuid.UUID, str] | None = None,
+    ) -> None:
         """Cancel local handles and wait for remote leases to be released."""
-        ids = [str(sid) for sid in session_ids]
+        targets = {str(sid): (owner_tokens or {}).get(sid) for sid in session_ids}
 
         async def active(sid: str) -> bool:
+            token = targets[sid]
+            handle = self._executions.get(sid)
+            if (
+                handle is not None and handle.task is not None and not handle.task.done()
+                and (token is None or handle.owner_token == token)
+            ):
+                return True
+            owner = await self._coordinator.get_turn_owner(sid)
             return (
-                self.is_running_locally(sid)
-                or await self._coordinator.get_turn_owner(sid) is not None
-                or await self._coordinator.has_work(f"turn:{sid}")
+                (owner is not None and (token is None or owner == token))
+                or await self._coordinator.has_work(f"turn:{sid}", token=token)
             )
 
         try:
             async with asyncio.timeout(timeout):
-                for sid in ids:
+                for sid, token in targets.items():
                     handle = self._executions.get(sid)
-                    if handle is not None:
+                    if handle is not None and (token is None or handle.owner_token == token):
                         handle.cancel("resource_deleting")
-                await asyncio.gather(*(self._coordinator.publish_interrupt(sid) for sid in ids))
-                pending = ids
+                await asyncio.gather(*(self._coordinator.publish_interrupt(
+                    sid if token is None else f"{sid}:{token}",
+                ) for sid, token in targets.items()))
+                pending = list(targets)
                 while pending:
                     running = await asyncio.gather(*(active(sid) for sid in pending))
                     pending = [sid for sid, remains in zip(pending, running) if remains]
@@ -413,7 +432,11 @@ class TurnManager:
                     sess = await self._store.lock_session(db, session_id)
                     if sess.lifecycle != "active":
                         raise ConflictError("Session is being deleted", code="resource_draining")
-                    if sess.status == "running" or not await self._acquire_execution(sid, handle):
+                    if (
+                        sess.status == "running"
+                        or (sess.parent_lease_token is not None and await execution_is_live(db, sess, self._coordinator))
+                        or not await self._acquire_execution(sid, handle)
+                    ):
                         raise ConflictError("Session already has an active running turn")
                     sess.lease_epoch += 1
                     epoch = sess.lease_epoch
@@ -453,6 +476,7 @@ class TurnManager:
 
     def _make_child_session_creator(
         self, *, user_id: uuid.UUID, project_id: uuid.UUID, parent_session_id: uuid.UUID,
+        parent_turn_id: str, parent_lease_epoch: int, parent_lease_token: str,
         guard_parent: Callable[[AsyncSession], Awaitable[None]],
     ):
         async def _create_child(agent_role: str, title_hint: str) -> str:
@@ -463,6 +487,9 @@ class TurnManager:
                     project_id=project_id,
                     user_id=user_id,
                     parent_id=parent_session_id,
+                    parent_turn_id=parent_turn_id,
+                    parent_lease_epoch=parent_lease_epoch,
+                    parent_lease_token=parent_lease_token,
                     title=f"[{agent_role}] {title_hint[:80]}",
                     mode="standard",
                     status="idle",
@@ -511,8 +538,13 @@ class TurnManager:
 
             if sess.lifecycle != "active":
                 raise ConflictError("Session is unavailable", code="resource_draining")
-            if sess.status == "running" and self.reconcile is not None:
-                if await self._coordinator.get_turn_owner(sid_str) is None:
+            if (
+                sess.status == "running" or sess.parent_lease_token is not None
+                or (sess.parent_id is not None and sess.parent_turn_id is None)
+            ):
+                if await execution_is_live(db, sess, self._coordinator):
+                    raise ConflictError("Session already has an active running turn")
+                if self.reconcile is not None:
                     await db.rollback()
                     await self.reconcile(session_id)
                     sess = await db.get(Session, session_id)
@@ -523,7 +555,7 @@ class TurnManager:
                 CONFIG_SNAPSHOT, MODE_CHANGED, TURN_START, TURN_ROLLED_BACK,
             )
             log = await self._store.read_in_tx(
-                db, sid_str, exclude_chunks=True, types=history_types, through_seq=cursor,
+                db, sid_str, exclude_types=(ASSISTANT_CHUNK,), include_types=history_types, through_seq=cursor,
             )
             original_epoch = sess.lease_epoch
             original_status = sess.status
@@ -547,9 +579,6 @@ class TurnManager:
                     raise ConflictError("Interaction is no longer active", code="stale_interaction")
                 if isinstance(decision, QuestionResolution):
                     validate_question_answers(pending, decision)
-            elif sess.status == "running" and await self._coordinator.get_turn_owner(sid_str) is not None:
-                raise ConflictError("Session already has an active running turn")
-
             await self._coordinator.check_rate_limit(
                 str(user_id), limit=self._settings.rate_limit_per_min, window_s=60
             )
@@ -718,6 +747,7 @@ class TurnManager:
             async def check_lease(locked: Session) -> None:
                 if (
                     locked.lease_epoch != lease_epoch or locked.status != "running"
+                    or locked.active_turn_id != turn_id
                     or locked.lifecycle != "active"
                     or await self._coordinator.get_turn_owner(sid_str) != owner_token
                 ):
@@ -725,6 +755,34 @@ class TurnManager:
 
             async def guard_parent(tx: AsyncSession) -> None:
                 await check_lease(await self._store.lock_session(tx, session_id))
+
+            async def update_child_boundary(
+                _tx: AsyncSession, child: Session, events: list[SessionEvent],
+            ) -> None:
+                if (
+                    child.parent_id != session_id or child.parent_turn_id != turn_id
+                    or child.parent_lease_epoch != lease_epoch or child.parent_lease_token != owner_token
+                    or await self._coordinator.get_turn_owner(sid_str) != owner_token
+                ):
+                    raise ConflictError("Subagent execution lease changed", code="stale_lease")
+                boundary = events[-1]
+                if boundary.type == TURN_START:
+                    if child.status != "idle" or child.active_turn_id is not None:
+                        raise ConflictError("Subagent already has a running turn", code="stale_lease")
+                    child.status = "running"
+                    child.active_turn_id = boundary.data["turn_id"]
+                    child.updated_at = _utcnow()
+                elif child.status != "running" or child.active_turn_id is None:
+                    raise ConflictError("Subagent execution is no longer running", code="stale_lease")
+                elif boundary.type == TURN_END:
+                    if boundary.data.get("turn_id") != child.active_turn_id:
+                        raise ConflictError("Subagent turn changed", code="stale_lease")
+                    child.status = (
+                        "error" if boundary.data.get("outcome") in {"failed", "incomplete"} else "idle"
+                    )
+                    child.active_turn_id = None
+                    child.parent_lease_token = None
+                    child.updated_at = _utcnow()
 
             async def publish_tool_files(events: list[SessionEvent]) -> None:
                 if any(
@@ -744,6 +802,8 @@ class TurnManager:
 
             async def after_child_append(child: Session, events: list[SessionEvent]) -> None:
                 await self._bus.wake_session(child.id)
+                if events[-1].type in (TURN_START, TURN_END):
+                    await self._bus.session_changed(child, "started" if child.status == "running" else "finished")
                 await publish_tool_files(events)
 
             metadata: dict[str, Any] = {
@@ -754,10 +814,8 @@ class TurnManager:
                 "auto_compact": bool(user_prefs.get("auto_compact", True)),
                 **self._quota.web_search_metadata(user_id, user_prefs),
                 "child_event_store": self.metered_store(
-                    user_id, creds, before_append=guard_parent, after_append=after_child_append,
-                ),
-                "child_session_creator": self._make_child_session_creator(
-                    user_id=user_id, project_id=project_id, parent_session_id=session_id, guard_parent=guard_parent,
+                    user_id, creds, before_append=guard_parent, on_append=update_child_boundary,
+                    after_append=after_child_append,
                 ),
             }
             if active_goal_contract is not None:
@@ -849,6 +907,11 @@ class TurnManager:
                 )
                 entries.extend(start_entries)
 
+            metadata["child_session_creator"] = self._make_child_session_creator(
+                user_id=user_id, project_id=project_id, parent_session_id=session_id,
+                parent_turn_id=turn_id, parent_lease_epoch=lease_epoch, parent_lease_token=owner_token,
+                guard_parent=guard_parent,
+            )
             await db.rollback()
             project = await self._projects.lock_project(db, project_id)
             self._projects.require_active(project)
@@ -861,7 +924,11 @@ class TurnManager:
                 or await self._store.last_seq(db, session_id) != cursor
             ):
                 raise ConflictError("Session changed during turn preparation", code="stale_interaction")
-            if not await self._acquire_execution(sid_str, handle):
+            if (
+                sess.status == "running"
+                or (sess.parent_lease_token is not None and await execution_is_live(db, sess, self._coordinator))
+                or not await self._acquire_execution(sid_str, handle)
+            ):
                 raise ConflictError("Session already has an active running turn")
             merged_overrides.update(provider_id=creds.provider_id, model_id=creds.model_id, model=creds.model_id)
             if eff_effort is not None:
@@ -871,6 +938,7 @@ class TurnManager:
             sess.mode = exec_mode
             sess.active_turn_id = turn_id
             sess.lease_epoch = lease_epoch
+            sess.parent_lease_token = None
             sess.has_unread = False
             sess.updated_at = _utcnow()
             written = await self._store.append_many_in_tx(db, sid_str, entries)
@@ -924,7 +992,12 @@ class TurnManager:
                                 handle.cancel("lease_lost")
                                 return
                             renew_at = loop.time() + presence_ttl / 6
-                        if handle.hard_cancelled or not await self._coordinator.has_interrupt(sid):
+                        if handle.hard_cancelled:
+                            continue
+                        if await self._coordinator.has_interrupt(f"{sid}:{owner_token}"):
+                            handle.cancel("resource_deleting")
+                            return
+                        if not await self._coordinator.has_interrupt(sid):
                             continue
                     async with self._session_factory() as db:
                         deleting = await db.scalar(select(Session.id).join(Project).where(

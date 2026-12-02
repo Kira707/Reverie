@@ -13,6 +13,7 @@ from typing import Any
 from ...context import RuntimeContext
 from ...events import (
     AGENT_ERROR,
+    AGENT_INTERRUPT,
     ASSISTANT_CHUNK,
     ASSISTANT_MESSAGE,
     LLM_USAGE,
@@ -22,12 +23,14 @@ from ...events import (
     SUBAGENT_END,
     SUBAGENT_START,
     TURN_END,
+    TURN_ROLLED_BACK,
+    TURN_START,
 )
 from ...loop.hooks import HookBus, make_l3_artifact_offload_hook
 from ...loop.interrupt import InterruptController
 from ...loop.runner import run_turn
 from ...protocols import ToolContext, ToolOutput
-from ...session.projection import _filter_rolled_back, read_context
+from ...session.projection import _filter_rolled_back
 from ..approval import StrictApprovalPolicy
 from ..registry import ToolRegistry
 
@@ -74,7 +77,9 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             is_error=True,
         )
 
-    history = await parent_rt.store.read(parent_rt.session_id)
+    history = await parent_rt.store.read(
+        parent_rt.session_id, include_types=(SESSION_FORKED, SUBAGENT_START, TURN_ROLLED_BACK),
+    )
     inherited_until = max((ev.seq for ev in history if ev.type == SESSION_FORKED), default=-1)
     spawns_used = sum(
         ev.type == SUBAGENT_START
@@ -247,10 +252,30 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         status, stop_reason = "failed", "error"
         errors.append(str(exc))
 
-    # Read the persisted ledger so cancellation cannot hide a billed request that was not yielded.
+    # A deadline can stop the iterator before it yields a committed boundary.
+    child_log = await child_ctx.store.read(child_session_id, include_types=(TURN_START, TURN_END, LLM_USAGE))
+    child_turn_id = child_ctx.metadata.get("turn_id")
+    if (
+        terminal is None and child_turn_id
+        and any(ev.type == TURN_START and ev.data.get("turn_id") == child_turn_id for ev in child_log)
+        and not any(ev.type == TURN_END and ev.data.get("turn_id") == child_turn_id for ev in child_log)
+    ):
+        interrupted = status == "interrupted"
+        scope = {"turn_id": child_turn_id, "mode_epoch_id": child_ctx.metadata.get("mode_epoch_id")}
+        await child_ctx.store.append_many(child_session_id, [
+            (AGENT_INTERRUPT if interrupted else AGENT_ERROR, {
+                **scope, "stage": "subagent", "kind": stop_reason, "reason": stop_reason,
+                "message": errors[-1] if errors else "Subagent stopped before completing its turn",
+            }),
+            (TURN_END, {
+                **scope, "outcome": "interrupted" if interrupted else "failed", "stop_reason": stop_reason,
+            }),
+        ])
+
+    # The persisted ledger includes billed requests whose usage events were never yielded.
     child_usage = {
         ev.data.get("usage_id") or ev.seq: ev.data
-        for ev in await read_context(child_ctx.store, child_session_id, truncate=False)
+        for ev in child_log
         if ev.type == LLM_USAGE
     }
     usage_summary = {

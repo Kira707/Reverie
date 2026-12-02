@@ -14,7 +14,7 @@ depends_on = None
 
 _ADDITIONS = {
     "sessions": (
-        Column("approval_mode", String(24), nullable=False, server_default="auto_edit"),
+        Column("approval_mode", String(24)),
         Column("lease_epoch", BigInteger, nullable=False, server_default="0"),
         Column("active_turn_id", String(64)),
         Column("lifecycle", String(16), nullable=False, server_default="active"),

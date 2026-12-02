@@ -96,7 +96,10 @@ class EventStore(Protocol):
         self, session_id: str, entries: list[tuple[str, dict[str, Any]]]
     ) -> list[SessionEvent]: ...
 
-    async def read(self, session_id: str, after_seq: int = -1) -> list[SessionEvent]: ...
+    async def read(
+        self, session_id: str, after_seq: int = -1, *,
+        include_types: tuple[str, ...] | None = None, exclude_types: tuple[str, ...] = (),
+    ) -> list[SessionEvent]: ...
 
 
 class ContextEventStore(Protocol):

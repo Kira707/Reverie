@@ -21,6 +21,7 @@ from ..events import (
     SUBAGENT_START,
     TOOL_RESULT,
     TURN_END,
+    TURN_ROLLED_BACK,
     TURN_START,
     USER_MESSAGE,
     SessionEvent,
@@ -33,6 +34,13 @@ if TYPE_CHECKING:
     from ..context import RuntimeContext
 
 _PROMPTS_DIR = Path(__file__).resolve().parent.parent / "data" / "prompts"
+
+_MODE_BOUNDARY_TYPES = (TURN_START, MODE_CHANGED, TURN_END, TURN_ROLLED_BACK)
+_PLAN_EVENT_TYPES = (*_MODE_BOUNDARY_TYPES, PLAN_APPROVED)
+_GOAL_EVENT_TYPES = (
+    *_MODE_BOUNDARY_TYPES, STEP_START, STEP_END, LLM_USAGE, SUBAGENT_START, SUBAGENT_END,
+    GOAL_COMPLETION, TOOL_RESULT, AGENT_ERROR, USER_MESSAGE,
+)
 
 
 @lru_cache(maxsize=4)
@@ -159,7 +167,8 @@ async def model_mode_switch_denial(
     if not epoch_id or source != ctx.execution_mode or epoch_id != ctx.metadata.get("mode_epoch_id"):
         return "The requested mode transition belongs to a stale mode epoch."
     if source == "plan" and target in ("standard", "goal"):
-        if not is_plan_approved(await ctx.store.read(ctx.session_id), epoch_id):
+        log = await ctx.store.read(ctx.session_id, include_types=_PLAN_EVENT_TYPES)
+        if not is_plan_approved(log, epoch_id):
             return "Plan mode is read-only. Ask the user to approve the Plan before switching modes."
     if target not in ("plan", "goal"):
         return "The requested target mode is unavailable to switch_mode."
@@ -247,8 +256,10 @@ class PlanModePolicy:
         self, ctx: RuntimeContext, call: LLMToolCall, permission: str
     ) -> ExecutionDecision:
         epoch_id = ctx.metadata.get("mode_epoch_id")
-        if epoch_id and is_plan_approved(await ctx.store.read(ctx.session_id), epoch_id):
-            return ExecutionDecision(action="allow")
+        if epoch_id:
+            log = await ctx.store.read(ctx.session_id, include_types=_PLAN_EVENT_TYPES)
+            if is_plan_approved(log, epoch_id):
+                return ExecutionDecision(action="allow")
 
         if call.name == "submit_plan":
             return ExecutionDecision(
@@ -274,7 +285,7 @@ class GoalModePolicy:
         self.contract = contract
 
     async def check_pre_step(self, ctx: RuntimeContext, _step: int) -> None:
-        log = await ctx.store.read(ctx.session_id)
+        log = await ctx.store.read(ctx.session_id, include_types=_GOAL_EVENT_TYPES)
         progress = compute_goal_progress(log, self.contract, ctx.metadata.get("mode_epoch_id"))
         ctx.metadata["goal_progress"] = progress.to_dict()
         # Note: steps_used is incremented when step/start is written right before PRE_STEP,
@@ -296,7 +307,7 @@ class GoalModePolicy:
     async def evaluate_stop(
         self, ctx: RuntimeContext, _step: int, _result: LLMResult
     ) -> StopDecision:
-        log = await ctx.store.read(ctx.session_id)
+        log = await ctx.store.read(ctx.session_id, include_types=_GOAL_EVENT_TYPES)
         epoch_id = ctx.metadata.get("mode_epoch_id")
         progress = compute_goal_progress(log, self.contract, epoch_id)
         ctx.metadata["goal_progress"] = progress.to_dict()

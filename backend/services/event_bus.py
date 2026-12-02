@@ -17,6 +17,58 @@ from backend.models import Session
 
 logger = logging.getLogger(__name__)
 
+RESYNC_REQUIRED = "stream/resync_required"
+_COALESCED_FIELDS = {
+    "session.status_changed": ("session_id", "updated_at"),
+    "project.files_changed": ("project_id", "files_revision"),
+}
+
+
+class UserEventQueue:
+    """Bounded notification buffer with one terminal resync signal on overflow."""
+
+    def __init__(self, maxsize: int) -> None:
+        self.maxsize = maxsize
+        self._pending: dict[object, tuple[str, dict[str, Any]]] = {}
+        self._ready = asyncio.Event()
+        self._overflowed = False
+
+    def put_nowait(self, kind: str, data: dict[str, Any]) -> None:
+        if self._overflowed:
+            return
+        key: object = object()
+        if kind in _COALESCED_FIELDS:
+            id_field, version_field = _COALESCED_FIELDS[kind]
+            key = (kind, data[id_field])
+            previous = self._pending.get(key)
+            if previous is not None:
+                if data[version_field] < previous[1][version_field]:
+                    return
+                del self._pending[key]
+        if self.qsize() >= self.maxsize:
+            self._pending.clear()
+            self._overflowed = True
+            self._pending[RESYNC_REQUIRED] = (RESYNC_REQUIRED, {"v": 1})
+        else:
+            self._pending[key] = (kind, data)
+        self._ready.set()
+
+    def qsize(self) -> int:
+        return len(self._pending)
+
+    def get_nowait(self) -> tuple[str, dict[str, Any]]:
+        if not self._pending:
+            raise asyncio.QueueEmpty
+        notification = self._pending.pop(next(iter(self._pending)))
+        if not self._pending:
+            self._ready.clear()
+        return notification
+
+    async def get(self) -> tuple[str, dict[str, Any]]:
+        while not self._pending:
+            await self._ready.wait()
+        return self.get_nowait()
+
 
 def task_state(session: Session) -> str:
     if session.status in {"running", "awaiting_approval", "awaiting_input"}:
@@ -25,10 +77,13 @@ def task_state(session: Session) -> str:
 
 
 class EventBus:
-    def __init__(self, coordinator: CoordinationBackend) -> None:
+    def __init__(self, coordinator: CoordinationBackend, *, user_queue_size: int = 128) -> None:
+        if user_queue_size < 1:
+            raise ValueError("User event queue size must be positive")
         self._redis = coordinator.client if isinstance(coordinator, RedisCoordinator) else None
         self._sender = uuid.uuid4().hex
-        self._users: dict[str, set[asyncio.Queue[tuple[str, dict[str, Any]]]]] = defaultdict(set)
+        self._user_queue_size = user_queue_size
+        self._users: dict[str, set[UserEventQueue]] = defaultdict(set)
         self._sessions: dict[str, set[asyncio.Event]] = defaultdict(set)
         self._listener: asyncio.Task | None = None
         self._listening = asyncio.Event()
@@ -45,9 +100,9 @@ class EventBus:
     @asynccontextmanager
     async def user_subscription(
         self, user_id: uuid.UUID,
-    ) -> AsyncIterator[asyncio.Queue[tuple[str, dict[str, Any]]]]:
+    ) -> AsyncIterator[UserEventQueue]:
         key = f"user:events:{user_id}"
-        queue = asyncio.Queue()
+        queue = UserEventQueue(self._user_queue_size)
         self._users[key].add(queue)
         try:
             if self._redis is not None:
@@ -77,7 +132,7 @@ class EventBus:
         for wake in self._sessions.get(key, ()):
             wake.set()
         for queue in self._users.get(key, ()):
-            queue.put_nowait((message["event"], message["data"]))
+            queue.put_nowait(message["event"], message["data"])
 
     async def _publish(self, key: str, **message) -> None:
         self._dispatch(key, message)
@@ -122,6 +177,7 @@ class EventBus:
         updated_at = session.updated_at
         if updated_at.tzinfo is None:
             updated_at = updated_at.replace(tzinfo=timezone.utc)
+        updated_at = updated_at.astimezone(timezone.utc)
         await self._publish(
             f"user:events:{session.user_id}", event="session.status_changed",
             data={

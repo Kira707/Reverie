@@ -194,8 +194,9 @@ async def test_ten_tables_schema_and_constraints() -> None:
         await s.commit()
         await s.refresh(usage)
         assert (sess.approval_mode, sess.lease_epoch, sess.active_turn_id, sess.lifecycle) == (
-            "auto_edit", 0, None, "active",
+            None, 0, None, "active",
         )
+        assert (sess.parent_turn_id, sess.parent_lease_epoch, sess.parent_lease_token) == (None, None, None)
         assert (proj.files_revision, proj.kb_generation, proj.lifecycle) == (0, 1, "active")
         assert (chunk.source_path, chunk.source_sha256, chunk.generation) == ("", "", 1)
         assert invite.grant_role == "user"

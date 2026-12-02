@@ -31,9 +31,11 @@ DEFAULT_APPROVAL_MODE: ApprovalMode = "auto_edit"
 
 
 def legacy_approval_mode(auto_writes: bool = True, auto_exec: bool = False) -> ApprovalMode:
+    if not auto_writes:
+        return "confirm_mutations"
     if auto_exec:
         return "auto_all"
-    return "auto_edit" if auto_writes else "confirm_mutations"
+    return "auto_edit"
 
 _WORD_CHARS = r"\w./+,\-"
 _SHELL_WORD = re.compile(rf"""(?:[{_WORD_CHARS}]+|'[{_WORD_CHARS} ]+'|"[{_WORD_CHARS} ]+")(?= |$)""")

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.models import User
 from backend.routers.deps import get_current_user, get_db
+from backend.services.event_bus import RESYNC_REQUIRED
 
 router = APIRouter(prefix="/api", tags=["events"])
 
@@ -35,6 +36,8 @@ async def stream_events(
                     yield ": ping\n\n"
                     continue
                 yield f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                if kind == RESYNC_REQUIRED:
+                    return
 
     return StreamingResponse(
         frames(), media_type="text/event-stream",

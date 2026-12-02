@@ -43,13 +43,17 @@ class MemoryEventStore:
                 created.append(SessionEvent.from_dict(ev.to_dict()))
             return created
 
-    async def read(self, session_id: str, after_seq: int = -1) -> list[SessionEvent]:
+    async def read(
+        self, session_id: str, after_seq: int = -1, *,
+        include_types: tuple[str, ...] | None = None, exclude_types: tuple[str, ...] = (),
+    ) -> list[SessionEvent]:
         async with self._locks[session_id]:
             log = self._logs.get(session_id, [])
             return [
                 SessionEvent.from_dict(ev.to_dict())
                 for ev in log
-                if ev.seq > after_seq
+                if ev.seq > after_seq and ev.type not in exclude_types
+                and (include_types is None or ev.type in include_types)
             ]
 
     async def read_context(
