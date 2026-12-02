@@ -371,7 +371,7 @@ async def test_full_m1_backend_gateway_flow(tmp_path: Path) -> None:
             )
             assert r_up.status_code == 201, r_up.text
             up_body = r_up.json()
-            assert up_body["parse_status"] == "completed"
+            assert up_body["parse_status"] == "ready"
             path_hash = hashlib.sha256(b"sample_study.pdf").hexdigest()[:32]
             assert up_body["parsed_path"] == f".parsed/v2/{path_hash}.md"
 
@@ -628,7 +628,7 @@ async def test_live_interrupt_and_process_pool_pdf_parsing(tmp_path: Path) -> No
                 files={"file": ("isolated.pdf", pdf_bytes, "application/pdf")},
             )
             assert r_up.status_code == 201, r_up.text
-            assert r_up.json()["parse_status"] == "completed"
+            assert r_up.json()["parse_status"] == "ready"
             prev = await client.get(
                 f"/api/projects/{project_id}/files/preview",
                 params={"path": "isolated.pdf"},

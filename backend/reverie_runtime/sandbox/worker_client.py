@@ -14,10 +14,13 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 from uuid import uuid4
 
-from ..protocols import ExecResult
+from ..protocols import DEFAULT_MAX_WORKSPACE_BYTES, ExecResult
 from .ipc import FrameError, read_frame, write_frame
 from .process import CancelSignal, run_process, windows_system_directory
-from .workspace import contained_path, execution_directory
+from .workspace import (
+    WorkspaceQuotaError, WorkspaceQuotaManager, contained_path, execution_directory,
+    run_with_workspace_quota,
+)
 
 MAX_SANDBOX_TIMEOUT_S = 30
 
@@ -114,11 +117,13 @@ class SandboxWorkerClient:
         workspace_root: Path | str,
         project_id: str,
         stream_opener: StreamOpener | None = None,
+        max_workspace_bytes: int = DEFAULT_MAX_WORKSPACE_BYTES,
     ) -> None:
         self._socket_path = socket_path
         self._workspace_root = Path(workspace_root).resolve()
         self._project_id = project_id
         self._stream_opener = stream_opener
+        self._max_workspace_bytes = max_workspace_bytes
 
     async def _open_stream(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         if self._stream_opener is not None:
@@ -131,37 +136,41 @@ class SandboxWorkerClient:
 
     supports_execution_options = True
     isolates_artifacts = True
+    enforces_workspace_quota = True
 
     async def exec(
         self, argv: list[str], cwd: str, timeout_s: int, *,
         cancel_event: CancelSignal | None = None, execution_id: str | None = None,
+        max_workspace_bytes: int | None = None,
     ) -> ExecResult:
         return await self._request(
-            {"argv": validate_sandbox_argv(argv)}, cwd, timeout_s, cancel_event, execution_id
+            {"argv": validate_sandbox_argv(argv)}, cwd, timeout_s, cancel_event, execution_id, max_workspace_bytes,
         )
 
     async def exec_command(
         self, command: str, cwd: str, timeout_s: int, *,
         cancel_event: CancelSignal | None = None, execution_id: str | None = None,
+        max_workspace_bytes: int | None = None,
     ) -> ExecResult:
         return await self._request(
-            {"command": validate_sandbox_command(command)}, cwd, timeout_s, cancel_event, execution_id
+            {"command": validate_sandbox_command(command)}, cwd, timeout_s, cancel_event, execution_id, max_workspace_bytes,
         )
 
     async def exec_python(
         self, script: str, cwd: str, timeout_s: int, *,
         cancel_event: CancelSignal | None = None, execution_id: str | None = None,
+        max_workspace_bytes: int | None = None,
     ) -> ExecResult:
         target_cwd = contained_path(self._workspace_root, cwd or ".")
         script_path = contained_path(target_cwd, script)
         script_rel = script_path.relative_to(target_cwd).as_posix()
         return await self._request(
-            {"python_script": script_rel}, cwd, timeout_s, cancel_event, execution_id
+            {"python_script": script_rel}, cwd, timeout_s, cancel_event, execution_id, max_workspace_bytes,
         )
 
     async def _request(
         self, invocation: dict[str, Any], cwd: str, timeout_s: int,
-        cancel_event: CancelSignal | None, execution_id: str | None,
+        cancel_event: CancelSignal | None, execution_id: str | None, max_workspace_bytes: int | None,
     ) -> ExecResult:
         clamped_timeout = max(1, min(MAX_SANDBOX_TIMEOUT_S, int(timeout_s)))
         target_cwd = contained_path(self._workspace_root, cwd or ".")
@@ -173,6 +182,8 @@ class SandboxWorkerClient:
             "stage_artifacts": execution_id is not None,
             "cwd": target_cwd.relative_to(self._workspace_root).as_posix(),
             "timeout_s": clamped_timeout,
+            "max_workspace_bytes": self._max_workspace_bytes if max_workspace_bytes is None else
+            min(self._max_workspace_bytes, max_workspace_bytes),
         }
 
         async def exchange() -> ExecResult:
@@ -229,9 +240,13 @@ class LocalRestrictedSandbox:
 
     command_environment = "Windows / PowerShell" if os.name == "nt" else "Linux / POSIX sh"
 
-    def __init__(self, workspace_root: Path | str, *, max_concurrency: int = 2) -> None:
+    def __init__(
+        self, workspace_root: Path | str, *, max_concurrency: int = 2,
+        max_workspace_bytes: int = DEFAULT_MAX_WORKSPACE_BYTES,
+    ) -> None:
         self._workspace_root = Path(workspace_root).resolve()
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
+        self._max_workspace_bytes = max_workspace_bytes
 
     @staticmethod
     def _build_sanitized_env(tmp_dir: str) -> dict[str, str]:
@@ -263,18 +278,21 @@ class LocalRestrictedSandbox:
         return env
 
     supports_execution_options = True
+    enforces_workspace_quota = True
 
     async def exec(
         self, argv: list[str], cwd: str, timeout_s: int, *,
         cancel_event: CancelSignal | None = None, execution_id: str | None = None,
+        max_workspace_bytes: int | None = None,
     ) -> ExecResult:
         return await self._execute(
-            validate_sandbox_argv(argv), cwd, timeout_s, cancel_event, execution_id
+            validate_sandbox_argv(argv), cwd, timeout_s, cancel_event, execution_id, max_workspace_bytes,
         )
 
     async def exec_command(
         self, command: str, cwd: str, timeout_s: int, *,
         cancel_event: CancelSignal | None = None, execution_id: str | None = None,
+        max_workspace_bytes: int | None = None,
     ) -> ExecResult:
         command = validate_sandbox_command(command)
         if os.name == "nt":
@@ -284,21 +302,22 @@ class LocalRestrictedSandbox:
             ]
         else:
             argv = ["/bin/sh", "-c", command]
-        return await self._execute(argv, cwd, timeout_s, cancel_event, execution_id, shell=True)
+        return await self._execute(argv, cwd, timeout_s, cancel_event, execution_id, max_workspace_bytes, shell=True)
 
     async def exec_python(
         self, script: str, cwd: str, timeout_s: int, *,
         cancel_event: CancelSignal | None = None, execution_id: str | None = None,
+        max_workspace_bytes: int | None = None,
     ) -> ExecResult:
         target_cwd = contained_path(self._workspace_root, cwd or ".")
         return await self._execute(
             [sys.executable, str(contained_path(target_cwd, script))],
-            cwd, timeout_s, cancel_event, execution_id,
+            cwd, timeout_s, cancel_event, execution_id, max_workspace_bytes,
         )
 
     async def _execute(
         self, argv: list[str], cwd: str, timeout_s: int, cancel_event: CancelSignal | None,
-        execution_id: str | None, *, shell: bool = False,
+        execution_id: str | None, max_workspace_bytes: int | None, *, shell: bool = False,
     ) -> ExecResult:
         clamped_timeout = max(1, min(MAX_SANDBOX_TIMEOUT_S, int(timeout_s)))
         target_cwd = contained_path(self._workspace_root, cwd or ".")
@@ -328,4 +347,15 @@ class LocalRestrictedSandbox:
                     error_kind="executable_not_found" if shell and exit_code == 127 else None,
                 )
 
-        return await _cancelable_execution(execute, cancel_event)
+        limit = self._max_workspace_bytes if max_workspace_bytes is None else min(
+            self._max_workspace_bytes, max_workspace_bytes,
+        )
+        quota = WorkspaceQuotaManager(self._workspace_root, limit)
+
+        async def protected() -> ExecResult:
+            try:
+                return await run_with_workspace_quota(quota, execute)
+            except WorkspaceQuotaError as exc:
+                return ExecResult(-9, "", str(exc), error_kind="workspace_quota")
+
+        return await _cancelable_execution(protected, cancel_event)

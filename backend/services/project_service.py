@@ -8,7 +8,9 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
+import tempfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
@@ -25,17 +27,22 @@ from sqlalchemy.orm import load_only
 
 from backend.core.config import Settings
 from backend.core.errors import ConflictError, NotFoundError, ValidationError
-from backend.core.paths import WorkspaceQuotaError, WorkspaceQuotaManager, contained_path
+from backend.core.paths import (
+    PathContainmentError, WorkspaceQuotaError, WorkspaceQuotaManager, contained_path, open_contained_file,
+)
 from backend.core.redis import CoordinationBackend
 from backend.models import KnowledgeChunk, Project, Session
 from backend.services.event_bus import EventBus
-from backend.reverie_runtime.sandbox.workspace import ARTIFACT_RUNS, finish_workspace_operation
+from backend.reverie_runtime.sandbox.workspace import (
+    ARTIFACT_RUNS, finish_workspace_operation, run_workspace_operation, workspace_relative_path,
+)
 from backend.schemas.projects import (
     FileEntry,
     FilePreviewResponse,
     FileTreeNode,
     FileUpdateRequest,
     FileUpdateResponse,
+    ParseStatus,
     ProjectCreate,
     ProjectUpdate,
     UploadResponse,
@@ -48,6 +55,8 @@ from backend.services.workspace_files import (
 )
 
 _logger = logging.getLogger(__name__)
+_TRASH_NAME = re.compile(r"\.trash_([a-f0-9]{32})_[a-f0-9]{32}")
+_PENDING_PARSE = frozenset({"queued", "parsing"})
 
 _DEMO_PAPER_MD = """# Reverie: Event-Sourced Agent Runtime with Cache-Aware Projection
 
@@ -134,7 +143,8 @@ class ProjectService:
         self, project_id: uuid.UUID
     ) -> AsyncIterator[tuple[AsyncSession | None, Project | None, WorkspaceChanges]]:
         async with self.project_lock(project_id), AsyncExitStack() as stack:
-            root = contained_path(self._settings.data_dir, str(project_id))
+            root = self.workspace_path(project_id)
+            await stack.enter_async_context(WorkspaceQuotaManager(root).async_transaction())
             changes = WorkspaceChanges(root)
             db = project = None
             if self._session_factory is not None:
@@ -270,7 +280,11 @@ class ProjectService:
             raise ConflictError("Project is being deleted", code="resource_draining")
 
     def workspace_path(self, project_id: uuid.UUID) -> Path:
-        return contained_path(self._settings.data_dir, str(project_id))
+        root = self._settings.data_dir.resolve()
+        workspace = contained_path(root, str(project_id))
+        if workspace != root / str(project_id):
+            raise PathContainmentError("Project workspace cannot be redirected")
+        return workspace
 
     def workspace_dir(self, project_id: uuid.UUID) -> Path:
         root = self.workspace_path(project_id)
@@ -469,11 +483,11 @@ class ProjectService:
                 _logger.warning("Could not confirm project drain for %s", project_id, exc_info=True)
             raise ConflictError("Project is still draining; retry deletion", code="resource_draining") from exc
 
-        async with self.project_lock(project_id):
+        workspace = self.workspace_path(project_id)
+        async with self.project_lock(project_id), WorkspaceQuotaManager(workspace).async_transaction():
             project = await self.lock_project(db, project_id)
             sessions = list(await db.scalars(select(Session).where(Session.project_id == project_id)))
-            workspace = self.workspace_path(project_id)
-            trash = contained_path(self._settings.data_dir, f".trash_{uuid.uuid4().hex}")
+            trash = contained_path(self._settings.data_dir, f".trash_{project_id.hex}_{uuid.uuid4().hex}")
             moved = workspace.exists()
             if moved:
                 try:
@@ -516,16 +530,51 @@ class ProjectService:
     async def _remove_trash(trash: Path) -> None:
         try:
             await asyncio.to_thread(shutil.rmtree, trash)
+        except FileNotFoundError:
+            pass
         except OSError:
             _logger.exception("Could not remove workspace trash %s", trash.name)
+
+    async def recover_project_workspaces(self) -> None:
+        """Reconcile interrupted deletions before re-enqueuing durable parse work."""
+        if self._session_factory is None:
+            return
+        base = self._settings.data_dir.resolve()
+        if base.is_dir():
+            for trash in base.iterdir():
+                match = _TRASH_NAME.fullmatch(trash.name)
+                if match is None:
+                    continue
+                project_id = uuid.UUID(hex=match[1])
+                workspace = self.workspace_path(project_id)
+                async with WorkspaceQuotaManager(workspace).async_transaction(), self._session_factory() as db:
+                    if (trash.is_symlink() or trash.is_junction()
+                            or contained_path(base, trash.name) != trash or not trash.is_dir()):
+                        continue
+                    project = await db.get(Project, project_id)
+                    if project is None or project.lifecycle == "deleting":
+                        await self._remove_trash(trash)
+                    elif project.lifecycle == "active" and not workspace.exists():
+                        await run_workspace_operation(trash.rename, workspace)
+
+        async with self._session_factory() as db:
+            active = list(await db.scalars(select(Project.id).where(Project.lifecycle == "active")))
+        for project_id in active:
+            try:
+                await self.recover_pending_parses(project_id)
+            except (OSError, PathContainmentError, WorkspaceQuotaError):
+                _logger.exception("Could not recover workspace parses for %s", project_id)
 
     async def list_file_tree(
         self, project_id: uuid.UUID
     ) -> tuple[list[FileTreeNode], list[FileEntry]]:
         """Return both a hierarchical tree and flat entries of the full workspace (no hidden filter)."""
         root = self.workspace_path(project_id)
+        await self.recover_pending_parses(project_id)
 
-        def _build_node(directory: Path) -> tuple[list[FileTreeNode], list[FileEntry]]:
+        def _build_node(
+            directory: Path, catalog: dict[str, dict[str, Any]],
+        ) -> tuple[list[FileTreeNode], list[FileEntry]]:
             nodes: list[FileTreeNode] = []
             flat: list[FileEntry] = []
             try:
@@ -534,7 +583,7 @@ class ProjectService:
                 return nodes, flat
 
             dirs = sorted(
-                (p for p in children if p.is_dir() and not p.is_symlink()),
+                (p for p in children if not p.is_symlink() and not p.is_junction() and p.is_dir()),
                 key=lambda p: p.name.lower(),
             )
             files = sorted(
@@ -546,7 +595,7 @@ class ProjectService:
                 rel = dp.relative_to(root).as_posix()
                 st = dp.stat()
                 mod_ms = int(st.st_mtime * 1000)
-                sub_nodes, sub_flat = _build_node(dp)
+                sub_nodes, sub_flat = _build_node(dp, catalog)
                 nodes.append(
                     FileTreeNode(
                         path=rel,
@@ -572,6 +621,13 @@ class ProjectService:
                 rel = fp.relative_to(root).as_posix()
                 st = fp.stat()
                 mod_ms = int(st.st_mtime * 1000)
+                status: ParseStatus = "none"
+                if rel in catalog or fp.suffix.lower() in PARSABLE_EXTENSIONS:
+                    try:
+                        version = inspect_file(root, rel)
+                        status, _, _ = companion_state(root, rel, version, catalog)
+                    except (OSError, ValueError):
+                        continue
                 nodes.append(
                     FileTreeNode(
                         path=rel,
@@ -579,6 +635,7 @@ class ProjectService:
                         is_dir=False,
                         size_bytes=st.st_size,
                         modified_ms=mod_ms,
+                        parse_status=status,
                         children=[],
                     )
                 )
@@ -589,12 +646,16 @@ class ProjectService:
                         is_dir=False,
                         size_bytes=st.st_size,
                         modified_ms=mod_ms,
+                        parse_status=status,
                     )
                 )
             return nodes, flat
 
-        async with self.project_lock(project_id):
-            return await asyncio.to_thread(_build_node, root)
+        async with self.project_lock(project_id), WorkspaceQuotaManager(root).async_transaction():
+            def build() -> tuple[list[FileTreeNode], list[FileEntry]]:
+                return _build_node(root, read_catalog(root))
+
+            return await asyncio.to_thread(build)
 
     async def list_files(self, project_id: uuid.UUID) -> list[FileEntry]:
         _, entries = await self.list_file_tree(project_id)
@@ -633,8 +694,32 @@ class ProjectService:
             await self._commit_files(db, project, changes)
             return self._entry(ws.root, target)
 
-    def validate_upload_path(self, project_id: uuid.UUID, rel_path: str) -> None:
-        self._writable_path(self.workspace_path(project_id), rel_path)
+    @property
+    def max_upload_bytes(self) -> int:
+        return self._settings.max_upload_bytes
+
+    def upload_capacity(self, project_id: uuid.UUID, rel_path: str | None) -> int:
+        root = self.workspace_path(project_id)
+        ws = WorkspaceQuotaManager(root, self._settings.max_workspace_bytes)
+        # This is an admission estimate. Publication rechecks the quota under the write lock.
+        # Until a late path part arrives, allow for the largest possible replacement.
+        if rel_path is None:
+            free, largest = ws.upload_budget()
+            return max(0, free + largest)
+        free = ws.max_bytes - ws.usage_bytes()
+        target = self._writable_path(root, rel_path)
+        try:
+            with open_contained_file(root, workspace_relative_path(rel_path).as_posix()) as stream:
+                info = os.fstat(stream.fileno())
+                if info.st_nlink == 1:
+                    free += info.st_size
+        except FileNotFoundError:
+            pass
+        except PathContainmentError:
+            raise
+        except ValueError as exc:
+            raise ConflictError(f"Target is not a regular file: {target.name}") from exc
+        return max(0, free)
 
     def check_upload_size(self, size: int) -> None:
         if size > self._settings.max_upload_bytes:
@@ -669,7 +754,8 @@ class ProjectService:
                 with ws.transaction():
                     entries = read_catalog(ws.root)
                     legacy = self._legacy_companion(ws.root, target, entries)
-                    old_size = target.stat().st_size if target.is_file() else 0
+                    old = target.stat() if target.is_file() else None
+                    old_size = old.st_size if old is not None and old.st_nlink == 1 else 0
                     catalog = metadata_path(ws.root, CATALOG_PATH)
                     metadata_path(ws.root, parsed_path(norm))
                     old_catalog_size = catalog.stat().st_size if catalog.is_file() else 0
@@ -699,7 +785,7 @@ class ProjectService:
             try:
                 entry, legacy = await changes.run(publish)
             except WorkspaceQuotaError as exc:
-                raise ValidationError(str(exc)) from exc
+                raise ValidationError(str(exc), status_code=413, code="payload_too_large") from exc
             await self._sync_chunks(db, project_id, norm, {norm: legacy}, {})
             await self._commit_files(db, project, changes)
             if entry is not None:
@@ -717,7 +803,7 @@ class ProjectService:
                 raise ConflictError("Workspace parse was cancelled", code="resource_draining") from exc
             return UploadResponse(
                 path=norm, size_bytes=size, parse_status=status, parse_error=error,
-                parsed_path=parsed_path(norm) if status == "completed" else None,
+                parsed_path=parsed_path(norm) if status == "ready" else None,
             )
         return UploadResponse(
             path=norm, size_bytes=size, parse_status="queued", parsed_path=parsed_path(norm),
@@ -746,37 +832,126 @@ class ProjectService:
         task.add_done_callback(done)
         return task
 
+    def _refresh_parse_entry(
+        self, ws: WorkspaceQuotaManager, norm: str, entry: dict[str, Any], changes: WorkspaceChanges,
+    ) -> dict[str, Any] | None:
+        try:
+            if Path(norm).suffix.lower() not in PARSABLE_EXTENSIONS:
+                raise ValueError("Source is not a parsable document")
+            version = inspect_file(ws.root, norm)
+        except (FileNotFoundError, ValueError):
+            changes.remove(metadata_path(ws.root, parsed_path(norm)))
+            return None
+        if version.sha256 == entry.get("source_sha256") and entry.get("parse_status") == "queued":
+            return entry
+        changes.remove(metadata_path(ws.root, parsed_path(norm)))
+        return self._parse_entry(norm, version.sha256, version.modified_ms)
+
+    async def recover_pending_parses(self, project_id: uuid.UUID) -> None:
+        root = self.workspace_path(project_id)
+        if not any(
+            entry.get("parse_status") in _PENDING_PARSE and (
+                (task := self._parsing.get((project_id, norm))) is None or task.done()
+            )
+            for norm, entry in (await run_workspace_operation(read_catalog, root)).items()
+        ):
+            return
+
+        def reconcile(ws: WorkspaceQuotaManager, changes: WorkspaceChanges) -> dict[str, dict[str, Any]]:
+            entries = read_catalog(root)
+            original = dict(entries)
+            pending = {}
+            for norm, entry in original.items():
+                if entry.get("parse_status") not in _PENDING_PARSE:
+                    continue
+                task = self._parsing.get((project_id, norm))
+                if task is not None and not task.done():
+                    continue
+                updated = self._refresh_parse_entry(ws, norm, entry, changes)
+                if updated is None:
+                    entries.pop(norm)
+                else:
+                    entries[norm] = pending[norm] = updated
+            if entries != original:
+                write_catalog(ws, entries, changes)
+            return pending
+
+        try:
+            async with self._mutating_project(project_id) as (db, project, changes):
+                ws = self._workspace_manager(project_id)
+                pending = await changes.run(reconcile, ws, changes)
+                if changes.modified:
+                    await self._commit_files(db, project, changes)
+                for norm, entry in pending.items():
+                    self._start_parse(project_id, norm, entry)
+        except (NotFoundError, ConflictError):
+            return
+
     async def _parse_and_publish(
         self, project_id: uuid.UUID, norm: str, entry: dict[str, Any],
-    ) -> tuple[str, str | None]:
-        root = contained_path(self._settings.data_dir, str(project_id))
-        target = contained_path(root, norm)
+    ) -> tuple[ParseStatus, str | None]:
+        root = self.workspace_path(project_id)
+        ws = WorkspaceQuotaManager(root, self._settings.max_workspace_bytes)
+        key = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        async with ws.parse_claim(key):
+            result, retry = await self._parse_claimed(project_id, ws, norm, entry)
+        if retry is not None:
+            self._start_parse(project_id, norm, retry)
+        return result
+
+    async def _parse_claimed(
+        self, project_id: uuid.UUID, ws: WorkspaceQuotaManager, norm: str, entry: dict[str, Any],
+    ) -> tuple[tuple[ParseStatus, str | None], dict[str, Any] | None]:
+        root = ws.root
         markdown = None
         parse_error = None
+
+        def copy_source(target: Path) -> bool:
+            digest = hashlib.sha256()
+            with open_contained_file(root, norm) as source, target.open("xb") as snapshot:
+                for block in iter(lambda: source.read(FILE_BLOCK_BYTES), b""):
+                    digest.update(block)
+                    snapshot.write(block)
+            return digest.hexdigest() == entry["source_sha256"]
+
         try:
-            work = asyncio.get_running_loop().run_in_executor(
-                self._parse_pool, parse_document_worker, str(target),
-            )
-            markdown = await finish_workspace_operation(work)
+            with tempfile.TemporaryDirectory(prefix="reverie-parse-") as temporary:
+                target = contained_path(temporary, f"source{Path(norm).suffix.lower()}")
+                async with ws.async_transaction():
+                    current = (await run_workspace_operation(read_catalog, root)).get(norm, {})
+                    if current != entry:
+                        if current.get("source_sha256") == entry["source_sha256"]:
+                            status = current.get("parse_status")
+                            if status in ("ready", "failed"):
+                                return (status, current.get("parse_error")), None
+                        return ("failed", "Source file changed before parsing started"), None
+                    copied = await run_workspace_operation(copy_source, target)
+                if copied:
+                    work = asyncio.get_running_loop().run_in_executor(
+                        self._parse_pool, parse_document_worker, str(target),
+                    )
+                    markdown = await finish_workspace_operation(work)
         except Exception as exc:
             parse_error = self._parse_error(exc)
 
         try:
             async with self._mutating_project(project_id) as (db, project, changes):
                 if self._parsing.get((project_id, norm)) is not asyncio.current_task():
-                    return "failed", "Source file changed before parsing completed"
-                ws = self._workspace_manager(project_id)
+                    return ("failed", "Source file changed before parsing completed"), None
 
-                def publish() -> tuple[str, str | None] | None:
+                def publish() -> tuple[ParseStatus, str | None, dict[str, Any] | None] | None:
                     with ws.transaction():
                         entries = read_catalog(root)
                         if entries.get(norm) != entry:
                             return None
-                        source = contained_path(root, norm)
-                        if not source.is_file() or inspect_file(source).sha256 != entry["source_sha256"]:
-                            entries.pop(norm)
+                        updated = self._refresh_parse_entry(ws, norm, entry, changes)
+                        if updated != entry:
+                            if updated is not None:
+                                entries[norm] = updated
+                            else:
+                                entries.pop(norm)
                             write_catalog(ws, entries, changes)
-                            return "failed", "Source file changed before parsing completed"
+                            return "failed", "Source file changed before parsing completed", updated
                         rel = parsed_path(norm)
                         error = parse_error
                         if markdown is not None:
@@ -792,21 +967,22 @@ class ProjectService:
                                 changes.mkdir(companion.parent)
                                 changes.preserve_file(companion)
                                 ws.write_bytes(rel, raw)
-                                return "completed", None
+                                return "ready", None, None
                             except (OSError, WorkspaceQuotaError) as exc:
                                 error = self._parse_error(exc)
                         changes.remove(metadata_path(ws.root, rel))
                         entries[norm] = {**entry, "parse_status": "failed", "parse_error": error, "parsed_path": None}
                         write_catalog(ws, entries, changes)
-                        return "failed", error
+                        return "failed", error, None
 
                 result = await changes.run(publish)
                 if result is None:
-                    return "failed", "Source file changed before parsing completed"
+                    return ("failed", "Source file changed before parsing completed"), None
                 await self._commit_files(db, project, changes)
-                return result
+                status, error, retry = result
+                return (status, error), retry
         except (NotFoundError, ConflictError):
-            return "failed", "Project was deleted before parsing completed"
+            return ("failed", "Project was deleted before parsing completed"), None
 
     @staticmethod
     def _parse_error(exc: Exception) -> str:
@@ -906,7 +1082,7 @@ class ProjectService:
                         metadata_path(ws.root, parsed_path(rel))
                         if not source.is_file():
                             continue
-                        version = inspect_file(source)
+                        version = inspect_file(ws.root, rel)
                         # Replace the directory prefix while retaining the original child path.
                         new_rel = new_norm + rel[len(old_norm):]
                         new_suffix = Path(new_rel).suffix.lower()
@@ -947,7 +1123,7 @@ class ProjectService:
                         write_catalog(ws, entries, changes)
                     for old_rel, (new_rel, content_rel, _) in list(moved.items()):
                         if (content_rel == new_rel and Path(old_rel).suffix.lower() != Path(new_rel).suffix.lower()
-                                and not inspect_file(ws.resolve(new_rel)).is_text):
+                                and not inspect_file(ws.root, new_rel).is_text):
                             del moved[old_rel]
                     return legacy, moved, queued
 
@@ -985,20 +1161,22 @@ class ProjectService:
     async def preview_file(
         self, project_id: uuid.UUID, rel_path: str, *, full: bool = False,
     ) -> FilePreviewResponse:
-        async with self.project_lock(project_id):
-            root = self.workspace_path(project_id)
-            target = self._existing_file(root, rel_path)
-            norm = target.relative_to(root).as_posix()
+        await self.recover_pending_parses(project_id)
+        root = self.workspace_path(project_id)
+        async with self.project_lock(project_id), WorkspaceQuotaManager(root).async_transaction():
+            norm = workspace_relative_path(rel_path).as_posix()
 
             def preview() -> FilePreviewResponse:
-                limit = EDIT_BYTES if full and target.stat().st_size <= EDIT_BYTES else PREVIEW_BYTES
-                version = inspect_file(target, preview_limit=limit)
+                with self._open_existing_file(root, norm) as stream:
+                    size = os.fstat(stream.fileno()).st_size
+                    limit = EDIT_BYTES if full and size <= EDIT_BYTES else PREVIEW_BYTES
+                    version = inspect_stream(stream, Path(norm).suffix, preview_limit=limit)
                 size = version.stat.st_size
                 truncated = version.is_text and size > limit
                 status, companion, error = companion_state(root, norm, version, read_catalog(root))
                 parsed_content = None
                 if companion is not None:
-                    with metadata_path(root, companion).open(encoding="utf-8") as stream:
+                    with io.TextIOWrapper(open_contained_file(root, companion), encoding="utf-8") as stream:
                         parsed_content = stream.read(PREVIEW_BYTES)
                 inline_url = None
                 if version.inline_type:
@@ -1014,24 +1192,25 @@ class ProjectService:
             return await asyncio.to_thread(preview)
 
     @staticmethod
-    def _existing_file(root: Path, rel_path: str) -> Path:
-        target = contained_path(root, rel_path)
-        if not target.is_file():
-            raise NotFoundError(f"File not found: {rel_path}")
-        return target
+    def _open_existing_file(root: Path, rel_path: str) -> BinaryIO:
+        try:
+            return open_contained_file(root, rel_path)
+        except PathContainmentError:
+            raise
+        except (FileNotFoundError, IsADirectoryError, ValueError) as exc:
+            raise NotFoundError(f"File not found: {rel_path}") from exc
 
-    async def resolve_download_path(self, project_id: uuid.UUID, rel_path: str) -> Path:
-        return self._existing_file(self.workspace_path(project_id), rel_path)
-
-    async def raw_file(
-        self, project_id: uuid.UUID, rel_path: str,
+    async def open_file_for_response(
+        self, project_id: uuid.UUID, rel_path: str, *, inline: bool,
     ) -> tuple[BinaryIO, str, FileVersion]:
-        async with self.project_lock(project_id):
-            target = await self.resolve_download_path(project_id, rel_path)
-            stream = target.open("rb")
+        root = self.workspace_path(project_id)
+        async with self.project_lock(project_id), WorkspaceQuotaManager(root).async_transaction():
+            norm = workspace_relative_path(rel_path).as_posix()
+            target = Path(norm)
+            stream = self._open_existing_file(root, norm)
             try:
-                version = await asyncio.to_thread(inspect_stream, stream, target.suffix)
-                if version.inline_type is None:
+                version = await run_workspace_operation(inspect_stream, stream, target.suffix)
+                if inline and version.inline_type is None:
                     raise ValidationError("File type cannot be served inline", status_code=415, code="unsupported_media_type")
             except BaseException:
                 stream.close()
@@ -1042,24 +1221,32 @@ class ProjectService:
         async with self._mutating_project(project_id) as (db, project, changes):
             ws = self._workspace_manager(project_id)
             target = self._writable_path(ws.root, payload.path)
-            norm = target.relative_to(ws.root).as_posix()
+            norm = workspace_relative_path(payload.path).as_posix()
             raw = payload.content.encode("utf-8")
 
             def update():
                 # Agent filesystem tools share this quota lock. Keep the version check and
                 # replacement in the same critical section as competing managed writes.
                 with ws.transaction():
-                    self._existing_file(ws.root, norm)
-                    previous = inspect_file(target)
-                    if not previous.is_text:
-                        raise ValidationError("Only text files can be edited", status_code=415, code="unsupported_media_type")
-                    if max(len(raw), previous.stat.st_size) > EDIT_BYTES:
-                        raise ValidationError("File exceeds the 2 MiB online editing limit", status_code=413, code="payload_too_large")
+                    try:
+                        with self._open_existing_file(ws.root, norm) as stream:
+                            previous = inspect_stream(stream, target.suffix)
+                    except NotFoundError as exc:
+                        if payload.expected_etag is None:
+                            raise
+                        raise ValidationError(
+                            "File changed since it was opened", status_code=412, code="precondition_failed",
+                            details={"current_etag": None},
+                        ) from exc
                     if payload.expected_etag is not None and payload.expected_etag != previous.etag:
                         raise ValidationError(
                             "File changed since it was opened", status_code=412, code="precondition_failed",
                             details={"current_etag": previous.etag},
                         )
+                    if not previous.is_text:
+                        raise ValidationError("Only text files can be edited", status_code=415, code="unsupported_media_type")
+                    if max(len(raw), previous.stat.st_size) > EDIT_BYTES:
+                        raise ValidationError("File exceeds the 2 MiB online editing limit", status_code=413, code="payload_too_large")
                     entries = read_catalog(ws.root)
                     legacy = self._legacy_companion(ws.root, target, entries)
                     metadata_path(ws.root, parsed_path(norm))
@@ -1068,7 +1255,7 @@ class ProjectService:
                     self._remove_companion(ws, norm, legacy, changes)
                     if entries.pop(norm, None) is not None:
                         write_catalog(ws, entries, changes)
-                    return inspect_file(target), legacy
+                    return inspect_file(ws.root, norm), legacy
 
             try:
                 version, legacy = await changes.run(update)

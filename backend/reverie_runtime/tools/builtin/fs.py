@@ -15,13 +15,15 @@ import io
 import os
 import re
 import shutil
-import stat
 from pathlib import Path
 from typing import Any
 
 from ...protocols import ToolContext, ToolOutput
 from ...sandbox.process import run_process
-from ...sandbox.workspace import WorkspaceQuotaManager, contained_path, run_workspace_operation
+from ...sandbox.workspace import (
+    PathContainmentError, WorkspaceQuotaManager, contained_path, open_contained_file,
+    run_workspace_operation, workspace_relative_path,
+)
 
 _DEFAULT_READ_WINDOW = 250
 _READ_CHUNK_BYTES = 64 * 1024
@@ -42,12 +44,7 @@ def _unified_diff(rel_path: str, before: str, after: str) -> str:
     return "".join(lines)
 
 
-def _scan_read_lines(target: Path, start: int, end: int) -> tuple[int, list[str]]:
-    if not target.is_file():
-        if not target.exists():
-            raise FileNotFoundError("File not found")
-        raise ValueError("Path must be a regular file")
-
+def _scan_read_lines(root: Path, rel: str, start: int, end: int) -> tuple[int, list[str]]:
     decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(), True)
     rows: list[str] = []
     fragments: list[str] = []
@@ -86,11 +83,8 @@ def _scan_read_lines(target: Path, start: int, end: int) -> tuple[int, list[str]
         elif segment:
             line_open = True
 
-    with target.open("rb") as source:
-        info = os.fstat(source.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("Path must be a regular file")
-        if info.st_size == 0:
+    with open_contained_file(root, rel) as source:
+        if os.fstat(source.fileno()).st_size == 0:
             return 0, []
         while True:
             raw = source.read(_READ_CHUNK_BYTES)
@@ -108,15 +102,14 @@ def _scan_read_lines(target: Path, start: int, end: int) -> tuple[int, list[str]
 
 
 async def tool_read(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
-    target = contained_path(ctx.workspace_root, args["path"])
+    rel = workspace_relative_path(args["path"]).as_posix()
     start = max(1, int(args.get("start_line") or 1))
     explicit_end = args.get("end_line")
     end = start + _DEFAULT_READ_WINDOW - 1 if explicit_end is None else int(explicit_end)
     if end < start:
         raise ValueError(f"end_line ({end}) must be >= start_line ({start})")
 
-    total, numbered = await asyncio.to_thread(_scan_read_lines, target, start, end)
-    rel = target.relative_to(ctx.workspace_root.resolve()).as_posix()
+    total, numbered = await asyncio.to_thread(_scan_read_lines, ctx.workspace_root, rel, start, end)
     if total == 0:
         return ToolOutput(content=f"[{rel}] (empty file, 0 lines)")
 
@@ -135,7 +128,7 @@ async def tool_read(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
 
 async def tool_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
-    target = contained_path(ctx.workspace_root, args["path"])
+    rel = workspace_relative_path(args["path"]).as_posix()
     content = str(args["content"])
     encoded = content.encode("utf-8")
 
@@ -143,13 +136,17 @@ async def tool_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
     def write() -> tuple[bool, str]:
         with ws.transaction():
-            existed = target.exists()
-            previous = target.read_text(encoding="utf-8") if existed else ""
-            ws.write_bytes(args["path"], encoded)
-            return existed, previous
+            try:
+                with io.TextIOWrapper(open_contained_file(ws.root, rel), encoding="utf-8") as stream:
+                    previous = stream.read()
+            except FileNotFoundError:
+                ws.write_bytes(rel, encoded)
+                return False, ""
+            ws.write_bytes(rel, encoded)
+            return True, previous
 
-    existed, previous = await run_workspace_operation(write)
-    rel = target.relative_to(ctx.workspace_root.resolve()).as_posix()
+    async with ws.async_transaction():
+        existed, previous = await run_workspace_operation(write)
     diff_str = _unified_diff(rel, previous, content)
     line_count = len(content.splitlines())
     verb = "Updated" if existed else "Created"
@@ -160,11 +157,7 @@ async def tool_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
 
 async def tool_edit(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
-    target = contained_path(ctx.workspace_root, args["path"])
-    if not target.exists():
-        raise FileNotFoundError(f"File not found: {args['path']}")
-    if target.is_dir():
-        raise IsADirectoryError(f"Cannot edit directory: {args['path']}")
+    rel = workspace_relative_path(args["path"]).as_posix()
 
     old_text = str(args["old_text"])
     new_text = str(args["new_text"])
@@ -176,7 +169,8 @@ async def tool_edit(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
     def edit() -> ToolOutput:
         with ws.transaction():
-            before = target.read_text(encoding="utf-8")
+            with io.TextIOWrapper(open_contained_file(ws.root, rel), encoding="utf-8") as stream:
+                before = stream.read()
             occurrences = before.count(old_text)
             if occurrences == 0:
                 return ToolOutput(
@@ -193,14 +187,14 @@ async def tool_edit(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
                 )
             count = occurrences if replace_all else 1
             after = before.replace(old_text, new_text, count)
-            ws.write_bytes(args["path"], after.encode("utf-8"))
-        rel = target.relative_to(ws.root).as_posix()
+            ws.write_bytes(rel, after.encode("utf-8"))
         return ToolOutput(
             content=f"Edited {rel}: replaced {count} occurrence(s).",
             ui_diff=_unified_diff(rel, before, after),
         )
 
-    return await run_workspace_operation(edit)
+    async with ws.async_transaction():
+        return await run_workspace_operation(edit)
 
 
 def _glob_sync(root: Path, base: Path, pattern: str) -> tuple[list[str], bool]:
@@ -262,18 +256,13 @@ def _python_grep_sync(
         nonlocal match_count, truncated
         if truncated:
             return
-        try:
-            resolved = fp.resolve()
-            if not resolved.is_relative_to(root):
-                return
-            rel = resolved.relative_to(root).as_posix()
-        except OSError:
-            return
+        rel = fp.relative_to(root).as_posix()
         if file_glob and not (fnmatch.fnmatch(fp.name, file_glob) or fnmatch.fnmatch(rel, file_glob)):
             return
         try:
-            text = resolved.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            with io.TextIOWrapper(open_contained_file(root, rel), encoding="utf-8") as stream:
+                text = stream.read()
+        except (OSError, ValueError):
             return
 
         lines = text.splitlines()
@@ -311,7 +300,9 @@ def _python_grep_sync(
 async def tool_grep(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     root = ctx.workspace_root.resolve()
     search_rel = str(args.get("path") or ".")
-    target = contained_path(root, search_rel)
+    target = root / workspace_relative_path(search_rel).as_posix()
+    if contained_path(root, search_rel) != target:
+        raise PathContainmentError("Search path contains a symlink")
     if not target.exists():
         raise FileNotFoundError(f"Path not found: {search_rel}")
 
@@ -347,9 +338,12 @@ async def tool_grep(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             argv.extend(["--glob", str(file_glob)])
         argv.extend(["--", pattern, rel_target])
 
-        exit_code, stdout, stderr, _ = await run_process(
-            argv, cwd=root, stdin=asyncio.subprocess.DEVNULL,
-        )
+        async with WorkspaceQuotaManager(root).async_transaction():
+            if contained_path(root, search_rel) != target:
+                raise PathContainmentError("Search path contains a symlink")
+            exit_code, stdout, stderr, _ = await run_process(
+                argv, cwd=root, stdin=asyncio.subprocess.DEVNULL,
+            )
         if exit_code in (0, 1):
             if stdout.omitted:
                 # Preserve the original first-match ordering and avoid parsing a cut line.

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import mimetypes
+import tempfile
 import uuid
 from collections.abc import Iterator
 from email.utils import formatdate
+from functools import partial
 from typing import BinaryIO
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.types import Receive, Scope, Send
 
@@ -38,12 +41,12 @@ from backend.schemas.sessions import ProjectTreeResponse
 from backend.services.project_service import ProjectService
 from backend.services.turn_manager import TurnManager
 from backend.services.session_service import SessionService
-from backend.services.workspace_files import FILE_BLOCK_BYTES
+from backend.services.workspace_files import FILE_BLOCK_BYTES, FileVersion, receive_upload
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
 
-class InlineFileResponse(StreamingResponse):
+class WorkspaceFileResponse(StreamingResponse):
     """Stream an already validated and open file, including a single byte range."""
 
     def __init__(
@@ -163,30 +166,32 @@ async def list_files(
     return FileTreeResponse(project_id=project_id, files_revision=project.files_revision, tree=tree, entries=entries)
 
 
-@router.post("/{project_id}/files", response_model=UploadResponse, status_code=201)
+@router.post(
+    "/{project_id}/files", response_model=UploadResponse, status_code=201,
+    openapi_extra={"requestBody": {"required": True, "content": {"multipart/form-data": {
+        "schema": {"type": "object", "required": ["file"], "properties": {
+            "file": {"type": "string", "format": "binary"}, "path": {"type": "string"},
+        }},
+    }}}},
+)
 async def upload_file(
     project_id: uuid.UUID,
-    file: UploadFile = File(...),
-    path: str | None = Form(default=None),
+    request: Request,
     await_parse: bool = Query(default=False),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     project_service: ProjectService = Depends(get_project_service),
 ) -> UploadResponse:
-    try:
-        await project_service.get_owned_project(db, user.id, project_id)
-        rel_path = (path or file.filename or "uploaded_file").strip()
-        project_service.validate_upload_path(project_id, rel_path)
-        size = 0
-        while chunk := await file.read(FILE_BLOCK_BYTES):
-            size += len(chunk)
-            project_service.check_upload_size(size)
-        await file.seek(0)
-        return await project_service.upload_stream(
-            project_id, rel_path=rel_path, stream=file.file, size=size, await_parse=await_parse
+    project = await project_service.get_owned_project(db, user.id, project_id)
+    project_service.require_active(project)
+    with tempfile.TemporaryFile() as stream:
+        rel_path, size = await receive_upload(
+            request.stream(), request.headers.get("content-type", ""), request.headers.get("content-length"),
+            stream, project_service.max_upload_bytes, partial(project_service.upload_capacity, project_id),
         )
-    finally:
-        await file.close()
+        return await project_service.upload_stream(
+            project_id, rel_path=rel_path, stream=stream, size=size, await_parse=await_parse
+        )
 
 
 @router.put("/{project_id}/files", response_model=FileUpdateResponse)
@@ -252,14 +257,21 @@ async def raw_file(
     project_service: ProjectService = Depends(get_project_service),
 ) -> Response:
     await project_service.get_owned_project(db, user.id, project_id)
-    stream, name, version = await project_service.raw_file(project_id, path)
+    stream, name, version = await project_service.open_file_for_response(project_id, path, inline=True)
+    return _file_response(request, stream, name, version, inline=True)
+
+
+def _file_response(
+    request: Request, stream: BinaryIO, name: str, version: FileVersion, *, inline: bool,
+) -> Response:
     etag = version.etag
     modified = formatdate(version.stat.st_mtime, usegmt=True)
     size = version.stat.st_size
+    disposition = "inline" if inline else "attachment"
     headers = {
         "ETag": etag, "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-cache",
         "Accept-Ranges": "bytes", "Last-Modified": modified,
-        "Content-Disposition": f"inline; filename*=UTF-8''{quote(name, safe='')}",
+        "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(name, safe='')}",
     }
     if any(
         token.strip().removeprefix("W/") in ("*", etag)
@@ -278,8 +290,9 @@ async def raw_file(
             status, length = 206, end - start + 1
             headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     headers["Content-Length"] = str(length)
-    return InlineFileResponse(
-        stream, media_type=version.inline_type, headers=headers,
+    media_type = version.inline_type if inline else mimetypes.guess_type(name)[0]
+    return WorkspaceFileResponse(
+        stream, media_type=media_type or "application/octet-stream", headers=headers,
         start=start, length=length, status_code=status,
     )
 
@@ -287,14 +300,15 @@ async def raw_file(
 @router.get("/{project_id}/files/download")
 async def download_file(
     project_id: uuid.UUID,
+    request: Request,
     path: str = Query(..., min_length=1),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     project_service: ProjectService = Depends(get_project_service),
-) -> FileResponse:
+) -> Response:
     await project_service.get_owned_project(db, user.id, project_id)
-    target = await project_service.resolve_download_path(project_id, path)
-    return FileResponse(path=str(target), filename=target.name)
+    stream, name, version = await project_service.open_file_for_response(project_id, path, inline=False)
+    return _file_response(request, stream, name, version, inline=False)
 
 
 @router.delete("/{project_id}/files", status_code=204)

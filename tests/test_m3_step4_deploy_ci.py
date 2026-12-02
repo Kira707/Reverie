@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
@@ -59,6 +60,24 @@ def test_dockerfile_nginx_and_ci_contracts() -> None:
     assert "npm run test" in ci_raw
     assert "npm run build" in ci_raw
 
+def test_example_environment_contract() -> None:
     env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
     assert "REVERIE_SANDBOX_MODE=worker" in env_example
     assert "deepseek-v4.1-flash" in env_example
+
+
+def test_nginx_raw_pdf_frames_are_same_origin_only() -> None:
+    config = (REPO_ROOT / "deploy" / "nginx.conf").read_text(encoding="utf-8")
+    raw = re.search(r"location ~ ([^\n]+) \{([^}]+)\}", config)
+    assert raw and re.fullmatch(raw[1], "/api/projects/123e4567-e89b-12d3-a456-426614174000/files/raw")
+    assert not re.fullmatch(raw[1], "/api/projects/123e4567-e89b-12d3-a456-426614174000/files/preview")
+    assert 'X-Frame-Options "SAMEORIGIN" always;' in raw[2]
+    assert """Content-Security-Policy "frame-ancestors 'self'" always;""" in raw[2]
+    for setting in ("Strict-Transport-Security", "X-Content-Type-Options", "Referrer-Policy",
+                    "proxy_pass http://reverie_backend", "proxy_buffering off"):
+        assert setting in raw[2]
+    api = re.search(r"location /api/ \{([^}]+)\}", config)
+    assert api and "add_header" not in api[1]  # The API inherits the server's security headers.
+    assert 'X-Frame-Options "DENY" always;' in config[:raw.start()]
+    assert "proxy_request_buffering off;" in api[1]
+    assert "client_max_body_size 52m;" in config

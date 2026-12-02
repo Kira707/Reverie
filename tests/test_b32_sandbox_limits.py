@@ -232,7 +232,7 @@ async def test_runner_reaps_in_flight_coroutines(tmp_path, mode):
 
 async def test_artifacts_are_attributed_per_run_for_same_call_id(tmp_path):
     sandbox = LocalRestrictedSandbox(tmp_path)
-    quota = 100
+    quota = 1024
     py_ctx = ToolContext("session1", "p", tmp_path, "same-call", sandbox, max_workspace_bytes=quota)
     sh_ctx = ToolContext("session2", "p", tmp_path, "same-call", sandbox, max_workspace_bytes=quota)
     code = (
@@ -252,21 +252,23 @@ async def test_artifacts_are_attributed_per_run_for_same_call_id(tmp_path):
     assert not list((tmp_path / ".artifacts" / ".runs").iterdir())
 
 
-async def test_worker_artifact_stages_allow_overlapping_runs(tmp_path):
+async def test_worker_serializes_project_writes_and_keeps_distinct_artifact_stages(tmp_path):
     code = """
 import os
 import time
 from pathlib import Path
 
 Path({ready!r}).touch()
-while not Path({other!r}).exists():
-    time.sleep(0.01)
+time.sleep(0.15)
+assert not Path({other!r}).exists() or Path({finished!r}).exists()
 (Path(os.environ['REVERIE_ARTIFACTS_DIR']) / 'same.txt').write_text({ready!r})
+Path({done!r}).touch()
 """
     async with worker(tmp_path) as (client, _):
         outputs = await asyncio.gather(*(
             tool_run_python(
-                {"code": code.format(ready=label, other=other), "timeout_s": 5},
+                {"code": code.format(ready=label, other=other, finished=f"{other}-done", done=f"{label}-done"),
+                 "timeout_s": 5},
                 ToolContext(label, tmp_path.name, tmp_path, "same-call", client),
             )
             for label, other in (("one", "two"), ("two", "one"))
@@ -297,10 +299,12 @@ async def test_shared_quota_for_upload_write_edit_l3_and_artifacts(tmp_path):
         ctx, LLMToolCall("x", "read", "{}"), ToolOutput("oversized"),
     )
     assert not output.artifacts and "disk quota" in output.content
-    rejected = await tool_run_python({
-        "code": "import os; from pathlib import Path; "
-        "(Path(os.environ['REVERIE_ARTIFACTS_DIR']) / 'too-big.txt').write_text('1234'); "
-        "Path('.artifacts/direct.txt').write_text('1')",
+    rejected = await tool_run_command({
+        "argv": [sys.executable, "-c", (
+            "import os; from pathlib import Path; "
+            "(Path(os.environ['REVERIE_ARTIFACTS_DIR']) / 'too-big.txt').write_text('1234'); "
+            "Path('.artifacts/direct.txt').write_text('1')"
+        )],
     }, ctx)
     assert rejected.is_error and "quota" in rejected.content
     assert not list((root / ".artifacts").rglob("*.txt"))

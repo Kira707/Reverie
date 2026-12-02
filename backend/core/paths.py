@@ -8,9 +8,10 @@ from backend.reverie_runtime.sandbox.workspace import (
     WorkspaceQuotaError,
     WorkspaceQuotaManager,
     contained_path,
+    open_contained_file,
 )
 
 __all__ = [
     "PathContainmentError", "WorkspaceManager", "WorkspaceQuotaError",
-    "WorkspaceQuotaManager", "contained_path",
+    "WorkspaceQuotaManager", "contained_path", "open_contained_file",
 ]

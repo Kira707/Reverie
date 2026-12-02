@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from backend.reverie_runtime.protocols import DEFAULT_MAX_WORKSPACE_BYTES
 from backend.reverie_runtime.sandbox.command_policy import (
     CommandDenied, ensure_argv_allowed, ensure_shell_allowed,
 )
@@ -23,7 +24,10 @@ from backend.reverie_runtime.sandbox.worker_client import (
     validate_sandbox_argv as validate_argv,
     validate_sandbox_command,
 )
-from backend.reverie_runtime.sandbox.workspace import contained_path, execution_directory
+from backend.reverie_runtime.sandbox.workspace import (
+    WorkspaceQuotaError, WorkspaceQuotaManager, contained_path, execution_directory,
+    run_with_workspace_quota,
+)
 
 try:
     import resource
@@ -43,13 +47,15 @@ exec "$@"
 """
 
 
-def _apply_posix_rlimits(timeout_s: int) -> None:
+def _apply_posix_rlimits(timeout_s: int, max_workspace_bytes: int) -> None:
     if resource is None:
         return
     cpu_limit = max(2, timeout_s + 2)
     resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
     resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_FILE_BYTES, MAX_FILE_BYTES))
+    # Allow the quota watcher to distinguish a project overflow from the per-file limit.
+    max_file = min(MAX_FILE_BYTES, max_workspace_bytes + 1)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (max_file, max_file))
     if hasattr(resource, "RLIMIT_NPROC"):
         resource.setrlimit(resource.RLIMIT_NPROC, (MAX_PROCS, MAX_PROCS))
 
@@ -175,7 +181,13 @@ async def execute_request(
     argv = _request_argv(payload, cwd)
     timeout_s = max(1, min(MAX_SANDBOX_TIMEOUT_S, int(payload.get("timeout_s") or MAX_SANDBOX_TIMEOUT_S)))
 
-    async with semaphore:
+    limit = payload.get("max_workspace_bytes", DEFAULT_MAX_WORKSPACE_BYTES)
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("Invalid sandbox project quota")
+    quota = WorkspaceQuotaManager(project, limit)
+
+    async def execute() -> dict[str, Any]:
+        nonlocal argv
         start = time.monotonic()
         with (nullcontext("/tmp") if bwrap else tempfile.TemporaryDirectory(prefix="rev_sbx_")) as tmp:
             env = {
@@ -207,7 +219,7 @@ async def execute_request(
             if os.name == "posix":
                 kwargs = {
                     "start_new_session": True,
-                    "preexec_fn": lambda: _apply_posix_rlimits(timeout_s),
+                    "preexec_fn": lambda: _apply_posix_rlimits(timeout_s, limit),
                 }
             exit_code, stdout, stderr, timed_out = await run_process(
                 argv, cwd=project if bwrap else cwd, env=env, stdin=asyncio.subprocess.DEVNULL,
@@ -218,6 +230,12 @@ async def execute_request(
             timed_out=timed_out, duration_ms=int((time.monotonic() - start) * 1000),
             error_kind="executable_not_found" if "command" in payload and exit_code == 127 else None,
         )
+
+    async with semaphore:
+        try:
+            return await run_with_workspace_quota(quota, execute)
+        except WorkspaceQuotaError as exc:
+            return _result(execution_id, exit_code=-9, error_kind="workspace_quota", stderr=str(exc))
 
 
 async def handle_client(

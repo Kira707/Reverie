@@ -471,8 +471,9 @@ class TurnManager:
                 socket_path=self._settings.sandbox_socket_path,
                 workspace_root=ws,
                 project_id=str(project_id),
+                max_workspace_bytes=self._settings.max_workspace_bytes,
             )
-        return LocalRestrictedSandbox(ws)
+        return LocalRestrictedSandbox(ws, max_workspace_bytes=self._settings.max_workspace_bytes)
 
     def _make_child_session_creator(
         self, *, user_id: uuid.UUID, project_id: uuid.UUID, parent_session_id: uuid.UUID,

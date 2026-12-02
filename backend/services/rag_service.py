@@ -61,11 +61,11 @@ def _index_sources(root: Path) -> dict[str, IndexSource]:
         if source.suffix.lower() in PARSABLE_EXTENSIONS:
             legacy_sources.setdefault(legacy_path(source), []).append(rel)
     sources = {}
-    for rel, path in files:
-        version = inspect_file(path)
+    for rel, _ in files:
+        version = inspect_file(root, rel)
         _, companion, _ = companion_state(root, rel, version, catalog, legacy_sources=legacy_sources)
         if companion is not None:
-            content = inspect_file(contained_path(root, companion))
+            content = inspect_file(root, companion)
             if content.is_text:
                 sources[rel] = IndexSource(rel, version.sha256, companion, content.sha256)
         elif version.is_text:

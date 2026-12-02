@@ -51,6 +51,7 @@ class FileEntry(BaseModel):
     is_dir: bool
     size_bytes: int
     modified_ms: int
+    parse_status: ParseStatus = "none"
 
 
 class FileTreeNode(BaseModel):
@@ -59,6 +60,7 @@ class FileTreeNode(BaseModel):
     is_dir: bool
     size_bytes: int = 0
     modified_ms: int = 0
+    parse_status: ParseStatus = "none"
     children: list[FileTreeNode] = Field(default_factory=list)
 
 
@@ -112,6 +114,6 @@ class FileUpdateResponse(BaseModel):
 class UploadResponse(BaseModel):
     path: str
     size_bytes: int
-    parse_status: Literal["none", "queued", "completed", "failed"] = "none"
+    parse_status: ParseStatus = "none"
     parsed_path: str | None = None
     parse_error: str | None = None

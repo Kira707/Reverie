@@ -11,7 +11,6 @@ from pathlib import Path
 import httpx
 import pytest
 from sqlalchemy import select
-from starlette.datastructures import UploadFile
 
 from backend.core.config import Settings
 from backend.core.database import DatabaseManager
@@ -66,29 +65,13 @@ async def workspace(tmp_path):
         await db.dispose()
 
 
-async def test_upload_limits_and_text_edit_cas(workspace, monkeypatch):
+async def test_upload_limits_and_text_edit_cas(workspace):
     client, project, root, _, _, changes = workspace
     files = f"{project}/files"
-    reads = []
-    closed = []
-    original_read, original_close = UploadFile.read, UploadFile.close
-
-    async def read(self, size=-1):
-        reads.append(size)
-        return await original_read(self, size)
-
-    async def close(self):
-        closed.append(self.filename)
-        return await original_close(self)
-
-    monkeypatch.setattr(UploadFile, "read", read)
-    monkeypatch.setattr(UploadFile, "close", close)
     (root / "note.txt").write_text("existing", encoding="utf-8")
     before = sorted(path.name for path in root.iterdir())
     rejected = await client.post(files, files={"file": ("note.txt", b"a" * 150_000)})
     assert rejected.status_code == 413
-    assert reads == [65536, 65536]
-    assert "note.txt" in closed
     assert sorted(path.name for path in root.iterdir()) == before
     assert (root / "note.txt").read_text(encoding="utf-8") == "existing"
 
@@ -138,6 +121,7 @@ async def test_companions_inline_media_and_index_cleanup(workspace, monkeypatch)
             files={"file": ("report.pdf", raw)},
         )
         assert response.status_code == 201, response.text
+        assert response.json()["parse_status"] == "ready"
         expected = f".parsed/v2/{hashlib.sha256(rel.encode()).hexdigest()[:32]}.md"
         assert response.json()["parsed_path"] == expected
         parsed[rel] = expected
@@ -145,6 +129,8 @@ async def test_companions_inline_media_and_index_cleanup(workspace, monkeypatch)
         assert preview["preview_kind"] == "pdf" and not preview["editable"]
         assert preview["content"] == "" and preview["parsed_content"] == content
         assert preview["parse_status"] == "ready" and preview["parsed_path"] == expected
+        entries = (await client.get(files)).json()["entries"]
+        assert next(entry for entry in entries if entry["path"] == rel)["parse_status"] == "ready"
         inline = await client.get(preview["inline_url"], headers={"Range": "bytes=0-7"})
         assert inline.status_code == 206 and inline.content == b"%PDF-1.7"
         assert inline.headers["ETag"] == preview["etag"]

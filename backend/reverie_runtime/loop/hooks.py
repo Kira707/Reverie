@@ -151,7 +151,8 @@ def make_l3_artifact_offload_hook(
         rel_path = f".artifacts/tool_{safe_id}.txt"
         quota = WorkspaceQuotaManager(ctx.workspace_root, ctx.max_workspace_bytes)
         try:
-            await run_workspace_operation(quota.write_bytes, rel_path, encoded)
+            async with quota.async_transaction():
+                await run_workspace_operation(quota.write_bytes, rel_path, encoded)
         except WorkspaceQuotaError:
             return ToolOutput(
                 content=(

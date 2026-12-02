@@ -134,10 +134,13 @@ def create_app(
             async with db_mgr.session_factory() as session:
                 connection = await session.connection()
                 ids = []
+                has_projects = await connection.run_sync(lambda conn: inspect(conn).has_table("projects"))
                 if await connection.run_sync(lambda conn: inspect(conn).has_table("sessions")):
                     ids = list(await session.scalars(select(Session.id).where(
                         Session.lifecycle == "active", Session.status.in_(("running", *WAITING_STATUSES)),
                     )))
+            if has_projects:
+                await project_service.recover_project_workspaces()
             for session_id in ids:
                 await recover_session(session_id)
             yield

@@ -21,6 +21,7 @@ from ...sandbox.command_policy import (
 from ...sandbox.worker_client import validate_sandbox_argv, validate_sandbox_command
 from ...sandbox.workspace import (
     run_workspace_operation,
+    run_with_workspace_quota,
     WorkspaceQuotaError, WorkspaceQuotaManager, contained_path, execution_directory,
 )
 
@@ -77,7 +78,9 @@ def _finish_execution(
                         candidates.append((legacy, rel, created[source]))
                     else:
                         source.unlink(missing_ok=True)
-            quota.check_quota(sum(size for _, _, size in candidates))
+            if publish:
+                # Publication renames files already charged to this same project.
+                quota.require_within_quota()
             published = []
             moved: list[Path] = []
             try:
@@ -112,7 +115,6 @@ async def _execute(
     assert sandbox is not None
     quota = WorkspaceQuotaManager(ctx.workspace_root, ctx.max_workspace_bytes)
     execution_id = uuid4().hex
-    stage = execution_directory(quota.root, execution_id)
     legacy = not getattr(sandbox, "isolates_artifacts", False)
     lock = nullcontext()
     if legacy:
@@ -120,31 +122,59 @@ async def _execute(
         lock = _legacy_locks.setdefault(key, asyncio.Lock())
     watch = quota.observe_writes() if legacy else nullcontext(set())
 
+    def prepare() -> tuple[str | None, dict[Path, int] | None]:
+        with quota.transaction():
+            stage = execution_directory(quota.root, execution_id)
+            stage.mkdir(parents=True, exist_ok=False)
+            try:
+                prior = _artifact_files(quota.root / ".artifacts") if legacy else None
+                if method != "exec_python":
+                    quota.require_within_quota()
+                    return None, prior
+                source = value.encode("utf-8")
+                quota.check_quota(len(source))
+                script = contained_path(stage, _SCRIPT_NAME)
+                script.write_bytes(source)
+                return script.relative_to(quota.root).as_posix(), prior
+            except BaseException:
+                shutil.rmtree(stage)
+                raise
+
     async with lock:
         with watch as managed_writes:
-            prior = _artifact_files(quota.root / ".artifacts") if legacy else None
-            stage.mkdir(parents=True, exist_ok=False)
             result = None
+            prior = None
             try:
+                async with quota.async_transaction():
+                    script_rel, prior = await run_workspace_operation(prepare)
                 options = {}
                 if getattr(sandbox, "supports_execution_options", False):
                     options = {"cancel_event": ctx.interrupt, "execution_id": execution_id}
+                enforces_quota = getattr(sandbox, "enforces_workspace_quota", False)
+                if enforces_quota:
+                    options["max_workspace_bytes"] = quota.max_bytes
                 execute = getattr(sandbox, method, None)
-                if method == "exec_python":
-                    script = contained_path(stage, _SCRIPT_NAME)
-                    script.write_bytes(value.encode("utf-8"))
-                    script_rel = script.relative_to(quota.root).as_posix()
+                if script_rel is not None:
                     if execute is None:
                         execute, value = sandbox.exec, [sys.executable, script_rel]
                     else:
                         value = script_rel
-                result = await execute(value, cwd, timeout_s, **options)
+                if enforces_quota:
+                    result = await execute(value, cwd, timeout_s, **options)
+                else:
+                    result = await run_with_workspace_quota(
+                        quota, lambda: execute(value, cwd, timeout_s, **options)
+                    )
             finally:
-                publish = result is not None and not result.cancelled and not result.timed_out
-                artifacts = await run_workspace_operation(
-                    _finish_execution, quota, execution_id, publish=publish,
-                    prior_legacy=prior, managed_writes=managed_writes,
+                publish = (
+                    result is not None and not result.cancelled and not result.timed_out
+                    and result.error_kind != "workspace_quota"
                 )
+                async with quota.async_transaction():
+                    artifacts = await run_workspace_operation(
+                        _finish_execution, quota, execution_id, publish=publish,
+                        prior_legacy=prior, managed_writes=managed_writes,
+                    )
             return result, artifacts
 
 

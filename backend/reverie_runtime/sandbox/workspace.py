@@ -7,25 +7,31 @@ while backend/core/paths.py re-exports contained_path() directly.
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Callable
-from contextlib import contextmanager
+import time
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from threading import Lock, RLock
+from threading import Lock
 from typing import BinaryIO, ParamSpec, TypeVar
 from weakref import WeakValueDictionary
 
 from ..protocols import DEFAULT_MAX_WORKSPACE_BYTES
 
 ARTIFACT_RUNS = ".artifacts/.runs"
-_quota_locks: WeakValueDictionary[Path, RLock] = WeakValueDictionary()
+_INTERNAL = ".workspace-internal"
+_quota_locks: WeakValueDictionary[Path, Lock] = WeakValueDictionary()
 _quota_locks_guard = Lock()
 _observed_writes: dict[Path, list[set[Path]]] = {}
+_observed_writes_guard = Lock()
+_held_locks: ContextVar[tuple[_ProjectLock, ...]] = ContextVar("project_write_locks", default=())
 
 
 _P = ParamSpec("_P")
@@ -57,23 +63,13 @@ class PathContainmentError(ValueError):
     """Raised whenever a requested path attempts to escape the project workspace."""
 
 
-def contained_path(workspace_root: Path | str, raw_path: str) -> Path:
-    """Resolve a relative path strictly within ``workspace_root``.
-
-    Security invariants:
-    - Rejects NUL bytes, absolute paths (POSIX/Windows/UNC), drive prefixes, and ``..`` segments.
-    - Resolves symlinks on existing ancestors/targets and guarantees the final target
-      lies inside the resolved ``workspace_root``.
-    """
+def workspace_relative_path(raw_path: str) -> PurePosixPath:
     if not isinstance(raw_path, str):
         raise PathContainmentError("Path must be a string")
     if "\x00" in raw_path:
         raise PathContainmentError("Path contains illegal NUL byte")
 
     cleaned = raw_path.strip()
-    if cleaned in ("", "."):
-        return Path(workspace_root).resolve()
-
     # Reject POSIX absolute, Windows absolute/drive, and UNC paths regardless of host OS.
     if cleaned.startswith(("/", "\\")):
         raise PathContainmentError(f"Absolute paths are forbidden: {raw_path!r}")
@@ -85,12 +81,19 @@ def contained_path(workspace_root: Path | str, raw_path: str) -> Path:
         raise PathContainmentError(f"Absolute paths are forbidden: {raw_path!r}")
     if any(part == ".." for part in posix_pure.parts):
         raise PathContainmentError(f"Parent traversal ('..') is forbidden: {raw_path!r}")
+    if any(":" in part for part in posix_pure.parts):
+        raise PathContainmentError(f"Path contains a forbidden colon: {raw_path!r}")
+    return posix_pure
 
+
+def contained_path(workspace_root: Path | str, raw_path: str) -> Path:
+    """Resolve a relative path strictly within ``workspace_root``."""
+    relative = workspace_relative_path(raw_path)
     root = Path(workspace_root).resolve()
     # Walk component by component to catch symlinks pointing outside root even when
     # the leaf file does not exist yet.
     cursor = root
-    for part in posix_pure.parts:
+    for part in relative.parts:
         if part in ("", "."):
             continue
         cursor = cursor / part
@@ -105,6 +108,46 @@ def contained_path(workspace_root: Path | str, raw_path: str) -> Path:
     return resolved
 
 
+def open_contained_file(workspace_root: Path | str, raw_path: str) -> BinaryIO:
+    """Open a contained regular file without following symlinks or junctions."""
+    relative = workspace_relative_path(raw_path)
+    if not relative.parts:
+        raise IsADirectoryError(raw_path)
+    root = Path(workspace_root).absolute()
+    if os.name == "nt":
+        from .windows_file import open_verified_file
+
+        return open_verified_file(root, relative)
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        raise NotImplementedError("Safe workspace opens require no-follow directory handles")
+
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = None
+    try:
+        directory = os.open(root, directory_flags)
+        for part in relative.parts[:-1]:
+            child = os.open(part, directory_flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(
+            relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory,
+        )
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Path must be a regular file")
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PathContainmentError("Workspace file path contains a symlink or non-directory") from exc
+        raise
+    finally:
+        if directory is not None:
+            os.close(directory)
+
+
 def execution_directory(root: Path, execution_id: str) -> Path:
     if not isinstance(execution_id, str) or not re.fullmatch(r"[0-9a-f]{32}", execution_id):
         raise ValueError("Invalid sandbox execution_id")
@@ -117,6 +160,72 @@ def execution_directory(root: Path, execution_id: str) -> Path:
 
 class WorkspaceQuotaError(ValueError):
     pass
+
+
+class _ProjectLock:
+    """Pair a thread mutex with a persistent lock file outside the writable project."""
+
+    def __init__(self, root: Path, *, namespace: str = "write", key: str | None = None) -> None:
+        internal = root.parent / _INTERNAL
+        directory = contained_path(root.parent, _INTERNAL)
+        if directory != internal or internal.is_symlink() or internal.is_junction():
+            raise PathContainmentError("Workspace lock directory must not be redirected")
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = directory / f"{root.name}.{namespace}{'.' + key if key else ''}.lock"
+        self.stream: BinaryIO | None = None
+        self.task: asyncio.Task | None = None
+        with _quota_locks_guard:
+            self.thread_lock = _quota_locks.get(self.path)
+            if self.thread_lock is None:
+                self.thread_lock = Lock()
+                _quota_locks[self.path] = self.thread_lock
+
+    def acquire(self) -> bool:
+        if not self.thread_lock.acquire(blocking=False):
+            return False
+        stream = None
+        try:
+            fd = os.open(
+                self.path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0), 0o600,
+            )
+            stream = os.fdopen(fd, "r+b")
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException as exc:
+            if stream is not None:
+                stream.close()
+            self.thread_lock.release()
+            if isinstance(exc, OSError) and stream is not None and exc.errno in (errno.EACCES, errno.EAGAIN):
+                return False
+            raise
+        self.stream = stream
+        return True
+
+    def release(self) -> None:
+        stream, self.stream = self.stream, None
+        try:
+            stream.close()  # Closing the only descriptor releases the OS lock.
+        finally:
+            self.thread_lock.release()
+
+
+def _in_transaction(lock: _ProjectLock) -> bool:
+    # Scoped async callers delegate their synchronous filesystem work via asyncio.to_thread.
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
+    return any(
+        other.path == lock.path and other.stream is not None and (task is None or task is other.task)
+        for other in _held_locks.get()
+    )
 
 
 @dataclass(slots=True)
@@ -141,21 +250,34 @@ class WorkspaceQuotaManager:
         return rel.as_posix()
 
     def usage_bytes(self) -> int:
-        if not self.root.exists():
-            return 0
+        return self._usage_bytes()
+
+    def upload_budget(self) -> tuple[int, int]:
+        sizes = self._file_sizes()
+        used = largest = 0
+        for size, links in sizes:
+            used += size
+            if links == 1:
+                largest = max(largest, size)
+        return self.max_bytes - used, largest
+
+    def _usage_bytes(self, *, stop_after: int | None = None) -> int:
         total = 0
-        for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
-            if Path(dirpath) == self.root / ".artifacts" and ".runs" in dirnames:
-                dirnames.remove(".runs")
-            for name in filenames:
-                fp = os.path.join(dirpath, name)
-                try:
-                    info = os.lstat(fp)
-                    if stat.S_ISREG(info.st_mode):
-                        total += info.st_size
-                except FileNotFoundError:
-                    continue
+        for size, _ in self._file_sizes():
+            total += size
+            if stop_after is not None and total > stop_after:
+                return total
         return total
+
+    def _file_sizes(self):
+        seen: set[tuple[int, int]] = set()
+        for info in _workspace_file_stats(self.root):
+            if info.st_ino and info.st_nlink > 1:
+                key = (info.st_dev, info.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+            yield info.st_size, info.st_nlink
 
     def check_quota(self, additional_bytes: int) -> None:
         if additional_bytes <= 0:
@@ -169,24 +291,55 @@ class WorkspaceQuotaManager:
     @contextmanager
     def transaction(self):
         """Serialize quota checks and commits across callers sharing this project."""
-        with _quota_locks_guard:
-            lock = _quota_locks.get(self.root)
-            if lock is None:
-                lock = RLock()
-                _quota_locks[self.root] = lock
-        with lock:
+        lock = _ProjectLock(self.root)
+        if _in_transaction(lock):
             yield
+            return
+        while not lock.acquire():
+            time.sleep(0.02)
+        token = _held_locks.set((*_held_locks.get(), lock))
+        try:
+            yield
+        finally:
+            _held_locks.reset(token)
+            lock.release()
+
+    @asynccontextmanager
+    async def async_transaction(self):
+        lock = _ProjectLock(self.root)
+        if _in_transaction(lock):
+            yield
+            return
+        while not lock.acquire():
+            await asyncio.sleep(0.02)
+        lock.task = asyncio.current_task()
+        token = _held_locks.set((*_held_locks.get(), lock))
+        try:
+            yield
+        finally:
+            _held_locks.reset(token)
+            lock.release()
+
+    @asynccontextmanager
+    async def parse_claim(self, key: str):
+        lock = _ProjectLock(self.root, namespace="parse", key=key)
+        while not lock.acquire():
+            await asyncio.sleep(0.05)
+        try:
+            yield
+        finally:
+            lock.release()
 
     @contextmanager
     def observe_writes(self):
         """Exclude managed writes from legacy sandbox artifact detection."""
         paths: set[Path] = set()
-        with self.transaction():
+        with _observed_writes_guard:
             _observed_writes.setdefault(self.root, []).append(paths)
         try:
             yield paths
         finally:
-            with self.transaction():
+            with _observed_writes_guard:
                 observers = _observed_writes[self.root]
                 remaining = [observer for observer in observers if observer is not paths]
                 if remaining:
@@ -200,6 +353,13 @@ class WorkspaceQuotaManager:
     def write_stream(self, rel_path: str, size: int, stream: BinaryIO) -> None:
         """Publish a previously measured binary stream from its current position."""
         self._write(rel_path, size, stream)
+
+    def require_within_quota(self) -> None:
+        used = self._usage_bytes(stop_after=self.max_bytes)
+        if used > self.max_bytes:
+            raise WorkspaceQuotaError(
+                f"Workspace disk quota exceeded: {used} > {self.max_bytes} bytes"
+            )
 
     def _write(
         self, rel_path: str, size: int, data: bytes | BinaryIO, *, create_only: bool = False
@@ -218,7 +378,7 @@ class WorkspaceQuotaManager:
                 raise FileExistsError(rel_path)
             if info is not None and not stat.S_ISREG(info.st_mode):
                 raise ValueError("Path must be a regular file")
-            self.check_quota(size - (info.st_size if info is not None else 0))
+            self.check_quota(size - (info.st_size if info is not None and info.st_nlink == 1 else 0))
             target.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
                 temp_path = Path(temp.name)
@@ -233,8 +393,9 @@ class WorkspaceQuotaManager:
                     if info is not None:
                         temp_path.chmod(stat.S_IMODE(info.st_mode))
                     os.replace(temp_path, target)
-                    for paths in _observed_writes.get(self.root, ()):
-                        paths.add(target)
+                    with _observed_writes_guard:
+                        for paths in _observed_writes.get(self.root, ()):
+                            paths.add(target)
                 finally:
                     temp.close()
                     temp_path.unlink(missing_ok=True)
@@ -242,3 +403,118 @@ class WorkspaceQuotaManager:
 
 # Existing adapters import this name for general workspace operations.
 WorkspaceManager = WorkspaceQuotaManager
+
+
+def _workspace_file_stats(root: Path):
+    def inaccessible(exc: OSError) -> None:
+        if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            return
+        raise exc
+
+    if hasattr(os, "fwalk"):
+        for _, _, filenames, directory in os.fwalk(root, onerror=inaccessible, follow_symlinks=False):
+            for name in filenames:
+                try:
+                    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode):
+                        yield info
+                except FileNotFoundError:
+                    continue
+    else:
+        for parent, dirs, filenames in os.walk(root, onerror=inaccessible, followlinks=False):
+            dirs[:] = [name for name in dirs if not (Path(parent) / name).is_junction()]
+            for name in filenames:
+                try:
+                    info = (Path(parent) / name).lstat()
+                    if stat.S_ISREG(info.st_mode):
+                        yield info
+                except FileNotFoundError:
+                    continue
+
+
+def _snapshot_workspace(root: Path, backup: Path) -> None:
+    copies: dict[tuple[int, int], str] = {}
+
+    def copy_file(source: str, target: str) -> str:
+        info = os.stat(source, follow_symlinks=False)
+        key = (info.st_dev, info.st_ino)
+        if info.st_ino and info.st_nlink > 1:
+            previous = copies.get(key)
+            if previous is not None:
+                os.link(previous, target)
+                return target
+            copies[key] = target
+        return shutil.copy2(source, target)
+
+    def reject_junctions(directory: str, names: list[str]) -> set[str]:
+        # copytree follows Windows junctions even with symlinks=True.
+        if any((Path(directory) / name).is_junction() for name in names):
+            raise PathContainmentError("Workspace rollback cannot copy through junctions")
+        return set()
+
+    shutil.copytree(
+        root, backup, symlinks=True, copy_function=copy_file,
+        ignore=reject_junctions if os.name == "nt" else None,
+    )
+
+
+def _restore_workspace(root: Path, backup: Path) -> None:
+    discarded = contained_path(backup.parent, "discarded")
+    root.rename(discarded)
+    try:
+        backup.rename(root)
+    except OSError:
+        discarded.rename(root)
+        raise
+
+
+async def run_with_workspace_quota(
+    quota: WorkspaceQuotaManager, execute: Callable[[], Awaitable[_T]],
+) -> _T:
+    """Watch writes while a sandbox runs and roll back the run on quota overflow."""
+    async with quota.async_transaction():
+        await run_workspace_operation(quota.require_within_quota)
+        internal = contained_path(quota.root.parent, _INTERNAL)
+        # Bubblewrap exposes only the project, so the process cannot modify the rollback copy.
+        with tempfile.TemporaryDirectory(prefix="sandbox-", dir=internal) as temporary:
+            backup = contained_path(temporary, "backup")
+            await run_workspace_operation(_snapshot_workspace, quota.root, backup)
+
+            async def verify() -> None:
+                try:
+                    await run_workspace_operation(quota.require_within_quota)
+                except (OSError, RecursionError) as exc:
+                    raise WorkspaceQuotaError("Workspace disk quota could not be verified") from exc
+
+            async def monitor() -> None:
+                while True:
+                    await asyncio.sleep(0.01)
+                    await verify()
+
+            operation = asyncio.ensure_future(execute())
+            watcher = asyncio.create_task(monitor())
+            overflow: WorkspaceQuotaError | None = None
+
+            async def finish() -> None:
+                for task in (operation, watcher):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(operation, watcher, return_exceptions=True)
+                try:
+                    if overflow is not None:
+                        raise overflow
+                    await verify()
+                except WorkspaceQuotaError:
+                    await run_workspace_operation(_restore_workspace, quota.root, backup)
+                    raise
+
+            try:
+                await asyncio.wait((operation, watcher), return_when=asyncio.FIRST_COMPLETED)
+                if watcher.done():
+                    watcher.result()
+                return operation.result()
+            except WorkspaceQuotaError as exc:
+                overflow = exc
+                raise
+            finally:
+                await finish_workspace_operation(asyncio.create_task(finish()))
