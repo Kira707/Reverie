@@ -8,6 +8,7 @@ import os
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,6 +18,7 @@ from backend.reverie_runtime.context import RuntimeContext
 from backend.reverie_runtime.events import CONFIG_SNAPSHOT, TOOL_APPROVAL, TOOL_RESULT, TURN_END
 from backend.reverie_runtime.llm.types import LLMDelta, LLMResult, LLMToolCall
 from backend.reverie_runtime.loop import HookBus, resume_turn, run_turn
+from backend.reverie_runtime.loop.hooks import ExecutionDecision
 from backend.reverie_runtime.loop.modes import attach_mode_hooks
 from backend.reverie_runtime.protocols import ToolContext
 from backend.reverie_runtime.sandbox import (
@@ -24,6 +26,7 @@ from backend.reverie_runtime.sandbox import (
     SandboxWorkerClient,
     validate_sandbox_argv,
 )
+from backend.reverie_runtime.sandbox.command_policy import CommandDenied, ensure_shell_allowed
 from backend.reverie_runtime.session import MemoryEventStore
 from backend.reverie_runtime.tools import (
     ApprovalPolicy,
@@ -31,6 +34,7 @@ from backend.reverie_runtime.tools import (
     build_runtime_registry,
 )
 from backend.reverie_runtime.tools.approval import effective_tool_permission, is_readonly_command
+from backend.reverie_runtime.tools import approval as approval_module
 from sandbox_worker import daemon as worker_daemon
 
 
@@ -416,6 +420,69 @@ async def test_local_shell_diagnostics_and_unicode(tmp_path: Path) -> None:
     sleep = "Start-Sleep -Seconds 8" if os.name == "nt" else "sleep 8"
     timeout = await run({"command": sleep, "timeout_s": 2})
     assert timeout.is_error and "timed_out" in timeout.content and "exit_code=-9" in timeout.content
+
+
+@pytest.mark.parametrize("separator", [";", "&&", "||", "|", "|&", "\n", "&"])
+def test_shell_policy_checks_every_command_unit(separator) -> None:
+    with pytest.raises(CommandDenied, match="forbidden"):
+        ensure_shell_allowed(f"echo ok {separator} dd --version")
+    ensure_shell_allowed("echo 'dd; rm' && (printf ok | cat)")
+
+
+@pytest.mark.parametrize(
+    ("command", "powershell"),
+    [
+        ("echo ok; (rm --version)", False),
+        ('echo "$(sudo --version)"', False),
+        ("echo `dd --version`", False),
+        ("Write-Output ok | Remove-Item example", True),
+        ("Write-Output ok; & 'rm' example", True),
+        ("Write-Output ok\rRemove-Item example", True),
+        ("Write-Output ok; & ('r' + 'm')", True),
+        ("Write-Output ok; pwsh -EncodedCommand AA==", True),
+    ],
+)
+def test_shell_policy_rejects_nested_and_opaque_forms(command, powershell) -> None:
+    with pytest.raises(CommandDenied):
+        ensure_shell_allowed(command, powershell=powershell)
+
+
+async def test_legacy_human_approval_cannot_override_absolute_shell_denial(tmp_path, monkeypatch) -> None:
+    async def unexpected_execution(*args, **kwargs):
+        pytest.fail("A forbidden command reached execution")
+
+    async def always_ask(*args):
+        return ExecutionDecision("ask")
+
+    command = "echo ok && (dd --version)"
+    tool = LLMToolCall("command", "run_command", json.dumps({"command": command}))
+    sandbox = SimpleNamespace(command_environment="Linux / POSIX sh", exec_command=unexpected_execution)
+    hooks = HookBus()
+    hooks.on_pre_execute(always_ask)
+    ctx = RuntimeContext(
+        session_id="shell", project_id="project", workspace_root=tmp_path,
+        store=MemoryEventStore(), sandbox=sandbox, hooks=hooks,
+        model=_ScriptedAdapter([
+            LLMResult(content="", tool_calls=[tool], finish_reason="tool_calls"),
+            LLMResult(content="Command blocked"),
+        ]),
+        tools=build_runtime_registry(), system_prompt="SYS",
+    )
+    with monkeypatch.context() as legacy_policy:
+        legacy_policy.setattr(approval_module, "absolute_command_denial", lambda *_: None)
+        initial = [ev async for ev in run_turn(ctx, "run command")]
+    assert any(ev.type == TOOL_APPROVAL for ev in initial)
+    for mode in ("auto_all", "confirm_mutations"):
+        assert (await ApprovalPolicy(approval_mode=mode)(ctx, tool, "exec")).action == "deny"
+    resumed = [ev async for ev in resume_turn(ctx, tool.id, True)]
+    result = next(ev for ev in resumed if ev.type == TOOL_RESULT)
+    assert result.data["is_error"] and "forbidden" in result.data["content"]
+
+    tool_ctx = ToolContext(ctx.session_id, ctx.project_id, tmp_path, tool.id, sandbox)
+    direct = await ctx.tools.execute("run_command", tool.arguments, tool_ctx)
+    assert direct.is_error and "command_denied" in direct.content
+    with pytest.raises(CommandDenied):
+        worker_daemon._request_argv({"command": command}, tmp_path)
 
 
 async def test_worker_python_selects_its_interpreter(tmp_path: Path) -> None:

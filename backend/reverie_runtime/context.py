@@ -69,7 +69,7 @@ class RuntimeContext:
     hooks: HookBus | None = None
     corpus_fingerprint: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
-    usage_purpose: UsagePurpose = "step"
+    usage_purpose: UsagePurpose = "step"  # Main loop requests. Auxiliary requests label their own usage.
     max_workspace_bytes: int = DEFAULT_MAX_WORKSPACE_BYTES
     step_timeout_s: float | None = None
     turn_timeout_s: float | None = None

@@ -13,6 +13,9 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from backend.reverie_runtime.sandbox.command_policy import (
+    CommandDenied, ensure_argv_allowed, ensure_shell_allowed,
+)
 from backend.reverie_runtime.sandbox.ipc import FrameError, read_frame, write_frame
 from backend.reverie_runtime.sandbox.process import run_process
 from backend.reverie_runtime.sandbox.worker_client import (
@@ -65,13 +68,17 @@ def _request_argv(payload: dict[str, Any], cwd: Path) -> list[str]:
     if len(invocation) != 1:
         raise ValueError("Supply exactly one of argv, command or python_script")
     if "command" in invocation:
-        return ["/bin/sh", "-c", validate_sandbox_command(payload["command"])]
+        command = validate_sandbox_command(payload["command"])
+        ensure_shell_allowed(command)
+        return ["/bin/sh", "-c", command]
     if "python_script" in invocation:
         target = contained_path(cwd, payload["python_script"])
         if not target.is_file():
             raise ValueError("python_script must be a file within cwd")
         return [sys.executable, str(target)]
-    return validate_argv(payload["argv"])
+    argv = validate_argv(payload["argv"])
+    ensure_argv_allowed(argv)
+    return argv
 
 
 def _bubblewrap_argv(
@@ -250,6 +257,8 @@ async def handle_client(
             resp = _result(execution_id, error_kind="protocol_error", stderr=str(exc) or "Frame timed out")
         except FileNotFoundError:
             resp = _result(execution_id, error_kind="executable_not_found", stderr="Executable is unavailable")
+        except CommandDenied as exc:
+            resp = _result(execution_id, error_kind="command_denied", stderr=str(exc)[:1024])
         except (TypeError, ValueError, OverflowError) as exc:
             resp = _result(execution_id, error_kind="invalid_arguments", stderr=str(exc)[:1024])
         except Exception:

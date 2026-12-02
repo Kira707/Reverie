@@ -10,15 +10,20 @@ from pydantic import ValidationError
 
 from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
 from backend.reverie_runtime.events import (
-    ASSISTANT_MESSAGE, GOAL_COMPLETION, LLM_USAGE, MODE_CHANGED, SESSION_FORKED,
-    SUBAGENT_END, SUBAGENT_START, TOOL_APPROVAL, TOOL_RESULT, TURN_START, USER_MESSAGE,
+    AGENT_ERROR, ASSISTANT_MESSAGE, GOAL_COMPLETION, INTERACTION_CONSUMED, LLM_USAGE, MODE_CHANGED,
+    PLAN_APPROVED, SESSION_FORKED, SUBAGENT_END, SUBAGENT_START, TOOL_APPROVAL, TOOL_CALL,
+    TOOL_RESULT, TURN_START, USER_MESSAGE,
 )
 from backend.reverie_runtime.llm.types import LLMDelta, LLMError, LLMResult, LLMToolCall, LLMUsage
+from backend.reverie_runtime.loop.hooks import HookBus
 from backend.reverie_runtime.loop.modes import GoalContract, compute_goal_progress, is_plan_approved
 from backend.reverie_runtime.loop.runner import resume_turn, run_turn
-from backend.reverie_runtime.protocols import ToolContext
+from backend.reverie_runtime.protocols import ToolContext, ToolOutput
+from backend.reverie_runtime.session.compaction import latest_main_usage
 from backend.reverie_runtime.session.memory_store import MemoryEventStore
+from backend.reverie_runtime.tools.approval import ApprovalPolicy
 from backend.reverie_runtime.tools.builtin.subagent import SubagentBudget, tool_subagent
+from backend.reverie_runtime.tools.builtin.workflow import tool_complete_goal
 from backend.reverie_runtime.tools.registry import build_runtime_registry
 from backend.schemas.auth import UserPreferencesOut, UserSettingsUpdate
 from backend.schemas.sessions import GoalContractPayload, GoalProgressOut
@@ -174,11 +179,13 @@ async def test_goal_report_fallback_and_closure(tmp_path, failure):
     assert not (tmp_path / "unexpected").exists()
     if failure in ("steps", "cost"):
         assert len(model.requests) == 1
+        assert [ev.data["purpose"] for ev in events if ev.type == LLM_USAGE] == ["step"]
     else:
         messages, tools = model.requests[1]
         assert tools is None
         assert messages[0]["content"] == "system"
         assert "Reply with text only" in messages[-1]["content"]
+        assert [ev.data["purpose"] for ev in events if ev.type == LLM_USAGE] == ["step", "goal_report"]
 
 
 async def test_dynamic_mode_replaces_plan_hooks_and_plan_approval_is_epoch_local(tmp_path):
@@ -206,6 +213,7 @@ async def test_dynamic_mode_replaces_plan_hooks_and_plan_approval_is_epoch_local
     assert not results["goal-write"]["is_error"]
     assert results["plan-write"]["is_error"]
     log = await ctx.store.read(ctx.session_id)
+    assert any(event.type == PLAN_APPROVED and event.data["mode_epoch_id"] == initial for event in log)
     assert is_plan_approved(log, initial)
     assert not is_plan_approved(log, plan_again)
     assert compute_goal_progress(log, GoalContract("goal"), goal).cost_usd == 0
@@ -216,14 +224,20 @@ async def test_dynamic_mode_replaces_plan_hooks_and_plan_approval_is_epoch_local
 
 async def test_next_goal_turn_starts_without_prior_completion_or_cost(tmp_path):
     ctx = runtime(tmp_path, ScriptedModel(
-        batch(call("complete_goal", "done", summary="First done"), cost=0.5),
-        LLMResult(content="First report."),
+        batch(call("complete_goal", "done", summary="First done", evidence=["Verified output"]), cost=0.5),
+        LLMResult(content="First report.", usage=LLMUsage(prompt_tokens=432)),
         LLMResult(content="Second incomplete."), LLMResult(content="Second incomplete."),
         LLMResult(content="Second incomplete."), LLMResult(content="Second incomplete."),
     ), execution_mode="goal")
     first = [event async for event in run_turn(ctx, "first")]
     second = [event async for event in run_turn(ctx, "second")]
     assert first[-1].data["goal_progress"]["completed"]
+    usage = [event for event in first if event.type == LLM_USAGE]
+    assert [event.data["purpose"] for event in usage] == ["step", "goal_report"]
+    assert latest_main_usage(first) is None
+    legacy = [replace(event, data={**event.data, "purpose": "step"}) if event == usage[-1] else event
+              for event in first]
+    assert latest_main_usage(legacy) is None
     assert second[-1].data["stop_reason"] == "no_progress"
     assert second[-1].data["goal_progress"]["cost_usd"] == 0
     assert not second[-1].data["goal_progress"]["completed"]
@@ -234,6 +248,8 @@ async def test_next_goal_turn_starts_without_prior_completion_or_cost(tmp_path):
     [
         (LLMError("child upstream failed"), "failed", "error", "child upstream failed"),
         (LLMResult(content=" "), "failed", "empty_reply", "Partial output: (none)"),
+        (LLMResult(content="Unfinished answer", finish_reason="length"), "truncated", "length",
+         "Partial output: Unfinished answer"),
         (batch(call("glob", "scan", pattern="*"), content="Preliminary"), "budget_exhausted",
          "max_steps", "Partial output: Preliminary"),
         (None, "timed_out", "subagent_timeout", "Partial output: (none)"),
@@ -256,6 +272,198 @@ async def test_child_terminal_and_quota_survive_context_rebuild(tmp_path, reply,
     log = await parent.store.read(parent.session_id)
     end = next(event.data for event in log if event.type == SUBAGENT_END)
     assert (end["status"], end["stop_reason"]) == (status, reason)
+    assert end["truncated"] is (status == "truncated")
     context.metadata["runtime_context"] = replace(parent, metadata={})
     rejected = await tool_subagent(args, context)
     assert rejected.is_error and "quota exhausted" in rejected.content
+
+
+async def test_runner_refuses_duplicate_ids_before_executing_any_tool(tmp_path):
+    ctx = runtime(tmp_path, ScriptedModel(batch(
+        call("write", "duplicate", path="first", content="first"),
+        call("write", "duplicate", path="second", content="second"),
+    )))
+    events = [ev async for ev in run_turn(ctx, "write")]
+    assert not any(ev.type in (ASSISTANT_MESSAGE, TOOL_CALL, TOOL_APPROVAL) for ev in events)
+    error = next(ev for ev in events if ev.type == AGENT_ERROR)
+    assert error.data["kind"] == "invalid_tool_call" and "Duplicate tool call ID" in error.data["message"]
+    assert events[-1].data["outcome"] == "failed"
+    assert not (tmp_path / "first").exists() and not (tmp_path / "second").exists()
+
+
+async def test_approval_is_consumed_once_and_later_slots_require_their_own_approval(tmp_path):
+    hooks = HookBus()
+    hooks.on_pre_execute(ApprovalPolicy(approval_mode="confirm_mutations"))
+    ctx = runtime(tmp_path, ScriptedModel(
+        batch(
+            call("glob", "inspect", pattern="*"),
+            call("write", "one", path="one", content="one"),
+            call("write", "two", path="two", content="two"),
+        ),
+        LLMResult(content="Both files are written"),
+    ), hooks=hooks)
+    events = [ev async for ev in run_turn(ctx, "write two files")]
+    first = next(ev for ev in events if ev.type == TOOL_APPROVAL)
+    assert first.data["call_index"] == 1 and first.data["step"] == 0
+    assert first.data["call_digest"] and first.data["batch_seq"] < first.seq
+
+    async def approve(call_id):
+        return [ev async for ev in resume_turn(ctx, call_id, True)]
+
+    attempts = await asyncio.gather(approve("one"), approve("one"), return_exceptions=True)
+    resumed, = [attempt for attempt in attempts if isinstance(attempt, list)]
+    assert sum(isinstance(attempt, ValueError) for attempt in attempts) == 1
+    consumed = next(ev for ev in resumed if ev.type == INTERACTION_CONSUMED)
+    assert consumed.data["call_digest"] == first.data["call_digest"]
+    second = next(ev for ev in resumed if ev.type == TOOL_APPROVAL)
+    assert second.data["batch_seq"] == first.data["batch_seq"] and second.data["call_index"] == 2
+    assert (tmp_path / "one").read_text() == "one"
+    assert not (tmp_path / "two").exists()
+    await approve("two")
+    assert (tmp_path / "two").read_text() == "two"
+
+
+@pytest.mark.parametrize("history", ["legacy_valid", "legacy_duplicate", "wrong_digest", "wrong_display"])
+async def test_resume_validates_historical_suspension_against_original_batch(tmp_path, history):
+    hooks = HookBus()
+    hooks.on_pre_execute(ApprovalPolicy(approval_mode="confirm_mutations"))
+    ctx = runtime(tmp_path, ScriptedModel(
+        batch(call("write", "target", path="target", content="approved")), LLMResult(content="done"),
+    ), hooks=hooks)
+    events = [ev async for ev in run_turn(ctx, "write")]
+    copy = MemoryEventStore()
+    entries = []
+    for ev in events:
+        data = dict(ev.data)
+        if ev.type == ASSISTANT_MESSAGE and history == "legacy_duplicate":
+            data["tool_calls"] = [*data["tool_calls"], call(
+                "write", "target", path="other", content="unapproved",
+            ).to_openai_dict()]
+        elif ev.type == TOOL_APPROVAL:
+            if history.startswith("legacy_"):
+                for key in ("batch_seq", "step", "call_index", "call_digest"):
+                    data.pop(key)
+            elif history == "wrong_digest":
+                data["call_digest"] = "bad digest"
+            elif history == "wrong_display":
+                data["arguments"] = '{"path":"other","content":"unapproved"}'
+        entries.append((ev.type, data))
+    await copy.append_many(ctx.session_id, entries)
+    ctx = replace(ctx, store=copy)
+    resumed = [ev async for ev in resume_turn(ctx, "target", True)]
+    if history == "legacy_valid":
+        assert (tmp_path / "target").read_text() == "approved"
+        assert resumed[-1].data["outcome"] == "completed"
+    else:
+        assert resumed[-1].data["stop_reason"] == "invalid_suspension"
+        assert resumed[-2].type == AGENT_ERROR and resumed[-2].data["message"]
+        assert not (tmp_path / "target").exists()
+    assert not (tmp_path / "other").exists()
+
+
+@pytest.mark.parametrize("target", ["goal", "standard", "goal_from_custom_handler"])
+async def test_unapproved_plan_rejects_model_switch_and_later_write(tmp_path, target, monkeypatch):
+    custom = target == "goal_from_custom_handler"
+    mode = "goal" if custom else target
+    ctx = runtime(tmp_path, ScriptedModel(
+        batch(
+            call("switch_mode", "switch", target_mode=mode, reason="try to leave Plan"),
+            call("write", "write", path="locked", content="forbidden"),
+        ),
+        LLMResult(content="Waiting for plan approval."),
+    ), execution_mode="plan")
+
+    if custom:
+        async def unchecked_switch(args, tool_ctx):
+            tool_ctx.metadata["pending_mode_switch"] = {
+                "from_mode": "plan", "to_mode": args["target_mode"], "trigger": "agent",
+                "prev_mode_epoch_id": tool_ctx.metadata["mode_epoch_id"],
+            }
+            return ToolOutput(content="Transition candidate")
+
+        monkeypatch.setitem(ctx.tools._handlers, "switch_mode", unchecked_switch)
+    events = [ev async for ev in run_turn(ctx, "plan")]
+    results = {ev.data["tool_call_id"]: ev.data for ev in events if ev.type == TOOL_RESULT}
+    assert results["switch"]["is_error"] and results["switch"]["error_kind"] == "mode_switch_denied"
+    assert "approve the Plan" in results["switch"]["content"]
+    assert results["write"]["is_error"] and "read-only" in results["write"]["content"]
+    assert not any(ev.type in (MODE_CHANGED, PLAN_APPROVED) for ev in events)
+    assert ctx.execution_mode == "plan" and not (tmp_path / "locked").exists()
+
+
+async def test_user_can_leave_unapproved_plan(tmp_path):
+    ctx = runtime(tmp_path, ScriptedModel(
+        LLMResult(content="Ready for review"),
+        batch(call("write", "write", path="allowed", content="allowed")),
+        LLMResult(content="Done"),
+    ), execution_mode="plan")
+    _ = [ev async for ev in run_turn(ctx, "make a plan")]
+    ctx.execution_mode = "standard"
+    events = [ev async for ev in run_turn(ctx, "return to Standard", mode_change={
+        "from_mode": "plan", "to_mode": "standard", "trigger": "user",
+    })]
+    assert events[0].type == MODE_CHANGED and events[0].data["trigger"] == "user"
+    assert (tmp_path / "allowed").read_text() == "allowed"
+
+
+@pytest.mark.parametrize("evidence", [{}, {"evidence": []}, {"evidence": [" \n\t"]}])
+async def test_complete_goal_requires_nonempty_evidence(tmp_path, evidence):
+    ctx = runtime(tmp_path, ScriptedModel(
+        batch(call("complete_goal", "empty", summary="Verified", **evidence)),
+    ), execution_mode="goal", max_steps=1)
+    tool_ctx = ToolContext(ctx.session_id, ctx.project_id, tmp_path, "empty",
+                           metadata={"runtime_context": ctx})
+    direct = await tool_complete_goal({"summary": "Verified", **evidence}, tool_ctx)
+    assert direct.is_error and "goal_completion" not in tool_ctx.metadata
+    events = [ev async for ev in run_turn(ctx, "verify")]
+    assert any(ev.type == TOOL_RESULT and ev.data["is_error"] for ev in events)
+    assert not any(ev.type == GOAL_COMPLETION for ev in events)
+    assert not events[-1].data["goal_progress"]["completed"]
+
+
+async def test_child_usage_hits_parent_goal_budget_and_is_deduplicated(tmp_path):
+    contract = GoalContract("verify", max_cost_usd=0.03)
+    ctx = runtime(tmp_path, ScriptedModel(
+        batch(
+            call("subagent", "delegate", agent_role="reviewer", task="verify"),
+            call("complete_goal", "done", summary="Verified", evidence=["review"]),
+            cost=0.01,
+        ),
+        LLMResult(content="Child conclusion", usage=LLMUsage(cost_usd=0.025)),
+    ), execution_mode="goal", metadata={"goal_contract": contract})
+    ctx.tools = build_runtime_registry(include_subagent=True, include_sandbox=False)
+    events = [ev async for ev in run_turn(ctx, "verify")]
+    log = await ctx.store.read(ctx.session_id)
+    child_end = next(ev for ev in log if ev.type == SUBAGENT_END)
+    usage = child_end.data["usage"]
+    last = events[-1].data
+    assert usage["usage_id"] and (usage["turn_id"], usage["mode_epoch_id"]) == (
+        last["turn_id"], last["mode_epoch_id"],
+    )
+    assert last["stop_reason"] == "goal_breaker"
+    assert last["goal_progress"]["cost_usd"] == pytest.approx(0.035)
+    assert not any(ev.type == GOAL_COMPLETION for ev in events)
+    replay = [
+        *log[:-1], replace(child_end, seq=log[-1].seq),
+        replace(child_end, seq=log[-1].seq + 1, data={
+            **child_end.data, "usage": {
+                **usage, "usage_id": "unrelated", "mode_epoch_id": "previous_epoch",
+            },
+        }),
+    ]
+    assert compute_goal_progress(replay, contract, usage["mode_epoch_id"]).cost_usd == pytest.approx(0.035)
+
+
+async def test_truncated_goal_report_keeps_partial_text_and_verified_goal(tmp_path):
+    text = "Partial description of verified results"
+    ctx = runtime(tmp_path, ScriptedModel(
+        batch(call("complete_goal", "done", summary="Verified", evidence=["test passed"])),
+        LLMResult(content=text, finish_reason="length", usage=LLMUsage(prompt_tokens=42)),
+    ), execution_mode="goal")
+    events = [ev async for ev in run_turn(ctx, "verify")]
+    report = next(ev for ev in reversed(events) if ev.type == ASSISTANT_MESSAGE)
+    assert report.data["content"] == text and report.data["finish_reason"] == "length"
+    last = events[-1].data
+    assert last["goal_progress"]["completed"] and last["truncated"]
+    assert last["stop_reason"] == "length" and last["outcome"] == "incomplete"
+    assert [ev.data["purpose"] for ev in events if ev.type == LLM_USAGE] == ["step", "goal_report"]

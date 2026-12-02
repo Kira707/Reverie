@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ...context_engine.skills import DEFAULT_SKILLS_DIR, read_skill_resource, scan_skills
+from ...loop.modes import model_mode_switch_denial
 from ...protocols import ToolContext, ToolOutput
 
 _VALID_TODO_STATUS = frozenset({"pending", "in_progress", "completed"})
@@ -48,10 +49,6 @@ async def tool_submit_plan(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
     if not title or not steps:
         raise ValueError("submit_plan requires a non-empty title and at least one step")
 
-    # Executed only after the user approves the plan approval card.
-    ctx.metadata["plan_approved"] = True
-    ctx.metadata["approved_plan"] = {"title": title, "steps": steps, "risks": risks}
-
     step_lines = "\n".join(f"{i}. {s}" for i, s in enumerate(steps, start=1))
     risk_block = ("\nRisks:\n" + "\n".join(f"- {r}" for r in risks)) if risks else ""
     return ToolOutput(
@@ -68,15 +65,21 @@ async def tool_complete_goal(args: dict[str, Any], ctx: ToolContext) -> ToolOutp
     if runtime_ctx is not None and runtime_ctx.execution_mode != "goal":
         raise ValueError("complete_goal requires an active Goal mode")
     summary = str(args["summary"]).strip()
-    evidence = [str(item).strip() for item in (args.get("evidence") or [])]
+    raw_evidence = args.get("evidence")
     if not summary:
         raise ValueError("complete_goal requires a non-empty summary")
 
-    if any(not item for item in evidence):
-        raise ValueError("complete_goal evidence entries must be non-empty")
+    if not isinstance(raw_evidence, list) or not raw_evidence or any(
+        not isinstance(item, str) or not item.strip() for item in raw_evidence
+    ):
+        return ToolOutput(
+            content="complete_goal requires at least one non-empty evidence string.",
+            is_error=True,
+        )
 
+    evidence = [item.strip() for item in raw_evidence]
     ctx.metadata["goal_completion"] = {"summary": summary, "evidence": evidence}
-    ev_block = ("\nEvidence:\n" + "\n".join(f"- {e}" for e in evidence)) if evidence else ""
+    ev_block = "\nEvidence:\n" + "\n".join(f"- {e}" for e in evidence)
     return ToolOutput(
         content=f"Goal completed: {summary}{ev_block}",
         stops_turn=False,
@@ -125,13 +128,18 @@ async def tool_load_skill(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 async def tool_switch_mode(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     target_mode = str(args["target_mode"]).strip().lower()
     reason = str(args["reason"]).strip()
-    if target_mode not in ("plan", "goal"):
-        raise ValueError("target_mode must be 'plan' or 'goal'")
     if not reason:
         raise ValueError("reason must be non-empty")
 
     runtime_ctx = ctx.metadata.get("runtime_context")
-    current_mode = getattr(runtime_ctx, "execution_mode", "standard")
+    if runtime_ctx is None:
+        return ToolOutput(content="switch_mode requires an active mode epoch.", is_error=True)
+    current_mode = runtime_ctx.execution_mode
+    epoch_id = ctx.metadata.get("mode_epoch_id")
+    denial = await model_mode_switch_denial(runtime_ctx, current_mode, target_mode, epoch_id)
+    if denial:
+        ctx.metadata["mode_switch_denied"] = True
+        return ToolOutput(content=denial, is_error=True)
     if current_mode == target_mode:
         return ToolOutput(content=f"Session is already in '{target_mode}' mode.")
 
@@ -140,6 +148,7 @@ async def tool_switch_mode(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
         "to_mode": target_mode,
         "trigger": "agent",
         "reason": reason,
+        "prev_mode_epoch_id": epoch_id,
     }
     if target_mode == "goal":
         objective = str(args.get("objective") or reason).strip()
@@ -151,10 +160,7 @@ async def tool_switch_mode(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
             "acceptance_criteria": criteria,
         }
 
-    if runtime_ctx is not None:
-        runtime_ctx.metadata["pending_mode_switch"] = switch_payload
-    else:
-        ctx.metadata["pending_mode_switch"] = switch_payload
+    ctx.metadata["pending_mode_switch"] = switch_payload
 
     return ToolOutput(
         content=f"Transitioned execution mode from '{current_mode}' to '{target_mode}'. Reason: {reason}"

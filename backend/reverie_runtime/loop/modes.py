@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
-from math import isfinite
+from math import fsum, isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -14,8 +14,11 @@ from ..events import (
     GOAL_COMPLETION,
     LLM_USAGE,
     MODE_CHANGED,
+    PLAN_APPROVED,
     STEP_END,
     STEP_START,
+    SUBAGENT_END,
+    SUBAGENT_START,
     TOOL_RESULT,
     TURN_END,
     TURN_START,
@@ -141,14 +144,26 @@ def mode_epoch_events(
 
 
 def is_plan_approved(log: Sequence[SessionEvent], mode_epoch_id: str | None = None) -> bool:
-    """True once an active ``submit_plan`` tool/result succeeded in this mode epoch."""
+    """Check the active Plan epoch for an explicit approval event."""
     active = mode_epoch_events(log, mode_epoch_id)
     return any(
-        ev.type == TOOL_RESULT
-        and ev.data.get("name") == "submit_plan"
-        and not ev.data.get("is_error")
+        ev.type == PLAN_APPROVED
+        and (mode_epoch_id is None or ev.data.get("mode_epoch_id") == mode_epoch_id)
         for ev in active
     )
+
+
+async def model_mode_switch_denial(
+    ctx: RuntimeContext, source: str | None, target: str | None, epoch_id: str | None,
+) -> str | None:
+    if not epoch_id or source != ctx.execution_mode or epoch_id != ctx.metadata.get("mode_epoch_id"):
+        return "The requested mode transition belongs to a stale mode epoch."
+    if source == "plan" and target in ("standard", "goal"):
+        if not is_plan_approved(await ctx.store.read(ctx.session_id), epoch_id):
+            return "Plan mode is read-only. Ask the user to approve the Plan before switching modes."
+    if target not in ("plan", "goal"):
+        return "The requested target mode is unavailable to switch_mode."
+    return None
 
 
 def compute_goal_progress(
@@ -157,18 +172,32 @@ def compute_goal_progress(
     """Pure deterministic computation of Goal Mode progress and circuit-breaker status."""
     active = mode_epoch_events(log, mode_epoch_id)
     steps_used = 0
-    cost_usd = 0.0
+    costs = []
+    seen_usage = set()
     consecutive_errors = 0
     completed = False
 
     epoch_is_tagged = any(
         ev.type in (TURN_START, MODE_CHANGED) and ev.data.get("mode_epoch_id") for ev in active
     ) or mode_epoch_id is not None
+    boundary = next((ev.data for ev in active if ev.type in (TURN_START, MODE_CHANGED)), {})
+    scope = (boundary.get("turn_id"), boundary.get("mode_epoch_id", mode_epoch_id))
+    children = {ev.data.get("child_session_id") for ev in active if ev.type == SUBAGENT_START}
     for ev in active:
+        usage = None
         if ev.type == STEP_START:
             steps_used += 1
         elif ev.type == LLM_USAGE:
-            cost_usd += float(ev.data.get("cost_usd") or 0.0)
+            usage = ev.data
+        elif ev.type == SUBAGENT_END:
+            child_id = ev.data.get("child_session_id")
+            summary = ev.data.get("usage")
+            if isinstance(summary, dict) and summary.get("usage_id"):
+                if (summary.get("turn_id"), summary.get("mode_epoch_id")) == scope:
+                    usage = summary
+            elif child_id and child_id in children and isinstance(summary, dict):
+                # Older summaries inherit attribution from their matching spawn event.
+                usage = {**summary, "usage_id": f"subagent:{child_id}"}
         elif ev.type == GOAL_COMPLETION:
             completed = True
         elif ev.type == STEP_END and "failed_batch" in ev.data:
@@ -181,6 +210,15 @@ def compute_goal_progress(
             elif ev.type == AGENT_ERROR:
                 consecutive_errors += 1
 
+        if usage is not None:
+            usage_id = usage.get("usage_id")
+            if usage_id and usage_id in seen_usage:
+                continue
+            if usage_id:
+                seen_usage.add(usage_id)
+            costs.append(float(usage.get("cost_usd") or 0.0))
+
+    cost_usd = fsum(costs)
     tripped: str | None = None
     if not completed:
         if contract.max_cost_usd is not None and cost_usd >= contract.max_cost_usd:
@@ -208,8 +246,8 @@ class PlanModePolicy:
     async def __call__(
         self, ctx: RuntimeContext, call: LLMToolCall, permission: str
     ) -> ExecutionDecision:
-        log = await ctx.store.read(ctx.session_id)
-        if is_plan_approved(log, ctx.metadata.get("mode_epoch_id")):
+        epoch_id = ctx.metadata.get("mode_epoch_id")
+        if epoch_id and is_plan_approved(await ctx.store.read(ctx.session_id), epoch_id):
             return ExecutionDecision(action="allow")
 
         if call.name == "submit_plan":

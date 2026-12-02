@@ -21,6 +21,7 @@ from ..events import (
     STEP_START,
     TOOL_RESULT,
     TURN_END,
+    TURN_START,
     USER_MESSAGE,
     SessionEvent,
     make_failed_llm_usage_data,
@@ -84,11 +85,19 @@ def request_size(messages: Sequence[dict], tools: Sequence[dict]) -> int:
 
 
 def latest_main_usage(active: Sequence[SessionEvent]) -> SessionEvent | None:
-    return next((
-        ev for ev in reversed(active)
-        if ev.type == LLM_USAGE and ev.data.get("purpose", "step") == "step"
-        and not ev.data.get("failed") and int(ev.data.get("prompt_tokens") or 0) > 0
-    ), None)
+    anchor = None
+    for ev in reversed(active):
+        if (
+            anchor is None and ev.type == LLM_USAGE and ev.data.get("purpose", "step") == "step"
+            and not ev.data.get("failed") and int(ev.data.get("prompt_tokens") or 0) > 0
+        ):
+            anchor = ev
+        elif anchor is not None and ev.type in (STEP_START, TURN_START, TURN_END):
+            # Historical goal reports sometimes claimed purpose=step.
+            if ev.type != STEP_START or ev.data.get("purpose", "step") == "step":
+                return anchor
+            anchor = None
+    return anchor
 
 
 def usage_request_sequence(active: Sequence[SessionEvent], usage: SessionEvent) -> int:
@@ -126,7 +135,7 @@ def estimate_prompt_tokens(
 
 
 # Budgeting retains measurement and conversation boundaries from the covered prefix.
-BUDGET_EVENT_TYPES = (USER_MESSAGE, LLM_USAGE, STEP_START, TURN_END, CONFIG_SNAPSHOT, COMPACTION_SUMMARY)
+BUDGET_EVENT_TYPES = (USER_MESSAGE, LLM_USAGE, STEP_START, TURN_START, TURN_END, CONFIG_SNAPSHOT, COMPACTION_SUMMARY)
 
 
 async def estimate_context_prompt_tokens(

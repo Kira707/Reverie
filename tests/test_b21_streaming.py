@@ -148,6 +148,76 @@ async def test_closed_anthropic_tool_without_argument_deltas_accepts_empty_objec
     assert deltas[-1].result.tool_calls[0].arguments == "{}"
 
 
+@pytest.mark.parametrize("protocol", ["openai", "anthropic"])
+async def test_adapter_rejects_duplicate_tool_ids_in_stream_and_complete(protocol) -> None:
+    if protocol == "openai":
+        adapter = OpenAICompatibleAdapter
+        first, = _tool_delta("{}")
+        calls = [first, {**first, "index": 1, "function": {"name": "write", "arguments": "{}"}}]
+        stream = _sse(_openai("tool_calls", tool_calls=calls))
+        complete = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": calls}}]}
+    else:
+        adapter = AnthropicCompatibleAdapter
+        second_block = {**_TOOL_START["content_block"], "name": "write"}
+        stream = _sse(
+            _TOOL_START, _BLOCK_STOP,
+            {**_TOOL_START, "index": 1, "content_block": second_block},
+            {**_BLOCK_STOP, "index": 1}, _STOP_REASON, _MESSAGE_STOP,
+        )
+        complete = {"stop_reason": "tool_use", "content": [_TOOL_START["content_block"], second_block]}
+
+    def handler(request):
+        return stream if json.loads(request.content)["stream"] else httpx.Response(200, json=complete)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        model = adapter(base_url="https://test.invalid/v1", api_key="test", model_id="x", client=client)
+        with pytest.raises(LLMError, match="Duplicate tool call ID"):
+            async for delta in model.stream([_USER]):
+                assert delta.result is None
+        with pytest.raises(LLMError, match="Duplicate tool call ID"):
+            await model.complete([_USER])
+
+
+@pytest.mark.parametrize("protocol", ["openai", "anthropic"])
+async def test_adapters_preserve_truncated_text_through_turn_end(tmp_path, protocol) -> None:
+    text = "The response was cut short"
+    if protocol == "openai":
+        adapter = OpenAICompatibleAdapter
+        incomplete_call = _tool_delta('{"path":')
+        stream = _sse(_openai("length", content=text, tool_calls=incomplete_call))
+        complete = {"choices": [{
+            "finish_reason": "length", "message": {"content": text, "tool_calls": incomplete_call},
+        }]}
+    else:
+        adapter = AnthropicCompatibleAdapter
+        text_block = {"type": "text", "text": text}
+        stream = _sse(
+            {**_TOOL_START, "content_block": text_block}, _BLOCK_STOP,
+            {**_TOOL_START, "index": 1},
+            {"type": "content_block_delta", "index": 1,
+             "delta": {"type": "input_json_delta", "partial_json": '{"path":'}},
+            {**_BLOCK_STOP, "index": 1},
+            {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}, _MESSAGE_STOP,
+        )
+        complete = {"stop_reason": "max_tokens", "content": [text_block, _TOOL_START["content_block"]]}
+
+    def handler(request):
+        return stream if json.loads(request.content)["stream"] else httpx.Response(200, json=complete)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        model = adapter(base_url="https://test.invalid/v1", api_key="test", model_id="x", client=client)
+        result = await model.complete([_USER])
+        assert result.content == text and result.truncated and not result.tool_calls
+        events = [ev async for ev in runner.run_turn(_runtime(tmp_path, model), "hello")]
+    response = next(ev for ev in events if ev.type == ASSISTANT_MESSAGE)
+    assert response.data["content"] == text and response.data["finish_reason"] == "length"
+    assert not any(ev.type == TOOL_CALL for ev in events)
+    assert events[-1].type == TURN_END
+    terminal = events[-1].data
+    assert terminal["outcome"] == "incomplete" and terminal["truncated"]
+    assert terminal["finish_reason"] == terminal["stop_reason"] == "length"
+
+
 @pytest.mark.parametrize("failure", [429, 502, 503, 504, "reset", "overloaded"])
 async def test_pre_semantic_failures_retry_same_request(tmp_path, monkeypatch, failure) -> None:
     requests: list[bytes] = []
@@ -435,7 +505,8 @@ async def test_1m_profile_drives_soft_compaction_and_hysteresis(tmp_path, monkey
 
 
 def test_b21_event_baseline_and_legacy_llm_error() -> None:
-    assert len(ALL_EVENT_TYPES) == 25
+    assert len(ALL_EVENT_TYPES) == 27
+    assert {"plan/approved", "interaction/consumed"} <= ALL_EVENT_TYPES
     assert {INTERACTION_QUESTION, INTERACTION_RESOLVED, GOAL_COMPLETION} <= ALL_EVENT_TYPES
     legacy = LLMError("legacy", status_code=502)
     assert (str(legacy), legacy.status_code, legacy.kind, legacy.retry_after_ms, legacy.semantic_output_started) == (

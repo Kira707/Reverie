@@ -461,6 +461,7 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
             # Verify Goal progress in SessionDetailOut & persisted subagent child session in lineage list!
             detail_g = (await client.get(f"/api/sessions/{goal_sid}")).json()
             assert detail_g["goal_progress"]["completed"] is True
+            assert detail_g["goal_progress"]["cost_usd"] == pytest.approx(0.035)
             assert detail_g["usage"]["child_session_count"] == 1
 
             all_sessions = (await client.get("/api/sessions", params={"project_id": project_id})).json()
@@ -471,7 +472,9 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
                 entries = (await session.scalars(
                     select(UsageLedger).where(UsageLedger.root_session_id == uuid.UUID(goal_sid))
                 )).all()
-                assert sorted(entry.purpose for entry in entries) == ["step", "step", "step", "step", "subagent"]
+                assert sorted(entry.purpose for entry in entries) == [
+                    "goal_report", "step", "step", "step", "subagent",
+                ]
                 child_usage = next(entry for entry in entries if entry.purpose == "subagent")
                 assert child_usage.session_id == uuid.UUID(child_sessions[0]["id"])
                 assert float(child_usage.cost_usd) == 0.005 and not child_usage.is_byok

@@ -11,7 +11,7 @@ import httpx
 from ._streaming import http_response_error, is_json_object, stream_error, transport_error
 from .pricing import calculate_cost_usd
 from .profiles import ModelProfile, match_model_profile
-from .types import LLMDelta, LLMError, LLMResult, LLMToolCall, LLMUsage
+from .types import LLMDelta, LLMError, LLMResult, LLMToolCall, LLMUsage, validate_tool_call_ids
 
 _ANTHROPIC_VERSION = "2023-06-01"
 _THINKING_BUDGETS: dict[str, int] = {
@@ -149,7 +149,7 @@ def _map_stop_reason(reason: str | None) -> str:
         return "tool_calls"
     if reason == "max_tokens":
         return "length"
-    return "stop"
+    return "stop" if reason in (None, "end_turn", "stop_sequence") else reason
 
 
 class AnthropicCompatibleAdapter:
@@ -406,8 +406,10 @@ class AnthropicCompatibleAdapter:
 
         content = "".join(content_parts)
         reasoning = "".join(reasoning_parts)
+        finish_reason = _map_stop_reason(stop_reason)
+        truncated = finish_reason == "length"
         tool_calls: list[LLMToolCall] = []
-        for idx, slot in sorted(tool_slots.items()):
+        for idx, slot in sorted(tool_slots.items()) if not truncated else ():
             parts = slot["parts"]
             initial_input = slot["input"]
             name = slot["name"]
@@ -427,7 +429,7 @@ class AnthropicCompatibleAdapter:
                 )
             tool_calls.append(LLMToolCall(id=slot["id"], name=name, arguments=arguments))
 
-        finish_reason = _map_stop_reason(stop_reason)
+        validate_tool_call_ids((call.id for call in tool_calls), usage=usage)
         if finish_reason == "tool_calls" and not tool_calls:
             raise LLMError(
                 "Anthropic stream stopped for tool_use without a tool block",
@@ -435,7 +437,7 @@ class AnthropicCompatibleAdapter:
                 semantic_output_started=semantic_started,
                 usage=usage,
             )
-        if finish_reason == "length" and not content.strip() and not tool_calls:
+        if truncated and not content.strip():
             raise LLMError(
                 "Model stopped with finish_reason='length' and empty content "
                 "(output token budget exhausted by thinking).",
@@ -487,13 +489,14 @@ class AnthropicCompatibleAdapter:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         tool_calls: list[LLMToolCall] = []
+        finish_reason = _map_stop_reason(data.get("stop_reason"))
         for idx, block in enumerate(data.get("content") or []):
             b_type = str(block.get("type") or "")
             if b_type == "text":
                 content_parts.append(str(block.get("text") or ""))
             elif b_type == "thinking":
                 reasoning_parts.append(str(block.get("thinking") or ""))
-            elif b_type == "tool_use":
+            elif b_type == "tool_use" and finish_reason != "length":
                 tool_calls.append(
                     LLMToolCall(
                         id=str(block.get("id") or f"call_{idx}"),
@@ -502,12 +505,12 @@ class AnthropicCompatibleAdapter:
                     )
                 )
 
-        finish_reason = _map_stop_reason(data.get("stop_reason"))
         content = "".join(content_parts)
         reasoning = "".join(reasoning_parts)
         response_model = str(data.get("model") or self.model_id)
         usage = _extract_anthropic_usage(data.get("usage"), response_model, profile)
-        if finish_reason == "length" and not content.strip() and not tool_calls:
+        validate_tool_call_ids((call.id for call in tool_calls), usage=usage)
+        if finish_reason == "length" and not content.strip():
             raise LLMError(
                 "Model stopped with finish_reason='length' and empty content "
                 "(output token budget exhausted).",

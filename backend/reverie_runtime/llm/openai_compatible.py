@@ -12,7 +12,7 @@ import httpx
 from ._streaming import http_response_error, is_json_object, stream_error, transport_error
 from .pricing import calculate_cost_usd
 from .profiles import ModelProfile, ParameterResolver, match_model_profile
-from .types import LLMDelta, LLMError, LLMResult, LLMToolCall, LLMUsage
+from .types import LLMDelta, LLMError, LLMResult, LLMToolCall, LLMUsage, validate_tool_call_ids
 
 
 def _validate_tool_call(call: LLMToolCall, index: int) -> LLMToolCall:
@@ -59,6 +59,7 @@ class ToolCallAccumulator:
 
     def finalize(self) -> list[LLMToolCall]:
         calls: list[LLMToolCall] = []
+        validate_tool_call_ids(slot["id"] or f"call_{idx}" for idx, slot in self._slots.items())
         for idx in sorted(self._slots):
             slot = self._slots[idx]
             # Deterministic fallback ID when a provider omits tool_call.id.
@@ -299,8 +300,9 @@ class OpenAICompatibleAdapter:
 
         content = "".join(content_parts)
         reasoning = "".join(reasoning_parts)
+        truncated = finish_reason in ("length", "max_tokens")
         try:
-            tool_calls = acc.finalize()
+            tool_calls = [] if truncated else acc.finalize()
         except LLMError as exc:
             exc.semantic_output_started |= semantic_started
             exc.usage = usage
@@ -314,9 +316,9 @@ class OpenAICompatibleAdapter:
             )
 
         # Reasoning-model empty content guard: surface truncation explicitly instead of silent empty text.
-        if finish_reason == "length" and not content.strip() and not tool_calls:
+        if truncated and not content.strip():
             raise LLMError(
-                "Model stopped with finish_reason='length' and empty content "
+                f"Model stopped with finish_reason={finish_reason!r} and empty content "
                 "(output token budget likely exhausted by reasoning_content); "
                 "increase max_tokens or lower reasoning_effort.",
                 kind="length_exhausted",
@@ -369,7 +371,8 @@ class OpenAICompatibleAdapter:
         finish_reason = str(choice.get("finish_reason") or "stop")
         content = str(msg.get("content") or "")
         reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
-        raw_calls = msg.get("tool_calls") or []
+        truncated = finish_reason in ("length", "max_tokens")
+        raw_calls = [] if truncated else (msg.get("tool_calls") or [])
         tool_calls = []
         for i, tc in enumerate(raw_calls):
             function = tc.get("function") or {}
@@ -384,9 +387,10 @@ class OpenAICompatibleAdapter:
 
         response_model = str(data.get("model") or self.model_id)
         usage = _extract_usage(data.get("usage"), response_model, profile)
-        if finish_reason == "length" and not content.strip() and not tool_calls:
+        validate_tool_call_ids((call.id for call in tool_calls), usage=usage)
+        if truncated and not content.strip():
             raise LLMError(
-                "Model stopped with finish_reason='length' and empty content "
+                f"Model stopped with finish_reason={finish_reason!r} and empty content "
                 "(output token budget exhausted).",
                 kind="length_exhausted",
                 usage=usage if data.get("usage") else None,

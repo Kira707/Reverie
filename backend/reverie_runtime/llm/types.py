@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 
@@ -43,6 +44,19 @@ class LLMToolCall:
         }
 
 
+def validate_tool_call_ids(ids: Iterable[str], *, usage: LLMUsage | None = None) -> None:
+    seen = set()
+    for call_id in ids:
+        if call_id in seen:
+            raise LLMError(
+                f"Duplicate tool call ID {call_id!r} in one batch",
+                kind="invalid_tool_call",
+                semantic_output_started=True,
+                usage=usage,
+            )
+        seen.add(call_id)
+
+
 @dataclass(frozen=True, slots=True)
 class LLMUsage:
     prompt_tokens: int = 0
@@ -60,6 +74,10 @@ class LLMResult:
     finish_reason: str = "stop"
     usage: LLMUsage = field(default_factory=LLMUsage)
     model: str = ""
+
+    @property
+    def truncated(self) -> bool:
+        return self.finish_reason in ("length", "max_tokens")
 
 
 @dataclass(frozen=True, slots=True)

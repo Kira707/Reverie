@@ -37,6 +37,7 @@ class PendingInteraction:
     def settled(self, resolution: str, payload: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
         data = self.info.model_dump(include={"suspension_id", "turn_id", "mode_epoch_id", "call_id", "kind"})
         data["resolution"] = resolution
+        data["request_seq"] = self.request.seq
         if payload is not None:
             data["payload"] = payload
         return INTERACTION_RESOLVED, data

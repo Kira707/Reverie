@@ -12,13 +12,14 @@
       },
       "evidence": {
         "type": "array",
+        "minItems": 1,
         "items": {
           "type": "string"
         },
         "description": "Concrete verification evidence (file paths, test results, artifacts, or cited lines)."
       }
     },
-    "required": ["summary"],
+    "required": ["summary", "evidence"],
     "additionalProperties": false
   }
 }

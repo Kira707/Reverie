@@ -11,6 +11,14 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..llm.types import LLMToolCall
 from ..loop.hooks import ExecutionDecision
+from ..sandbox.command_policy import (
+    POLICY_PATH,
+    CommandDenied,
+    ensure_argv_allowed,
+    ensure_executable_allowed,
+    ensure_shell_allowed,
+    uses_powershell,
+)
 from ..sandbox.worker_client import validate_sandbox_argv, validate_sandbox_command
 from ..sandbox.workspace import contained_path
 from .registry import ToolArgumentError, parse_arguments
@@ -27,7 +35,6 @@ def legacy_approval_mode(auto_writes: bool = True, auto_exec: bool = False) -> A
         return "auto_all"
     return "auto_edit" if auto_writes else "confirm_mutations"
 
-_POLICY_PATH = Path(__file__).resolve().parent.parent / "data" / "command_policy.json"
 _WORD_CHARS = r"\w./+,\-"
 _SHELL_WORD = re.compile(rf"""(?:[{_WORD_CHARS}]+|'[{_WORD_CHARS} ]+'|"[{_WORD_CHARS} ]+")(?= |$)""")
 _LITERAL = re.compile(rf"[{_WORD_CHARS} ]+")
@@ -212,7 +219,7 @@ class CommandPolicy:
     approval_required_executables: frozenset[str]
 
     @classmethod
-    def load(cls, path: Path = _POLICY_PATH) -> CommandPolicy:
+    def load(cls, path: Path = POLICY_PATH) -> CommandPolicy:
         raw = json.loads(path.read_text(encoding="utf-8"))
         return cls(
             denied_executables=frozenset(s.lower() for s in raw.get("denied_executables", [])),
@@ -225,26 +232,19 @@ class CommandPolicy:
     def evaluate_argv(self, argv: list[str]) -> ExecutionDecision:
         try:
             clean = validate_sandbox_argv(argv)
+            ensure_argv_allowed(clean, self.denied_executables)
         except ValueError as exc:
             return ExecutionDecision(action="deny", reason=str(exc))
 
         return self.evaluate_executable(clean[0])
 
     def evaluate_executable(self, executable: str) -> ExecutionDecision:
+        try:
+            ensure_executable_allowed(executable, self.denied_executables)
+        except CommandDenied as exc:
+            return ExecutionDecision(action="deny", reason=str(exc))
         exe = PureWindowsPath(executable).name.lower()
         exe_stem = PureWindowsPath(exe).stem
-        if exe in self.denied_executables or exe_stem in self.denied_executables:
-            return ExecutionDecision(
-                action="deny",
-                reason=f"Executable '{executable}' is forbidden by sandbox command_policy.json",
-            )
-
-        # Reject recursive delete targeting root or parent traversal even if rm were passed.
-        if exe in ("rm", "rmdir", "del", "erase"):
-            return ExecutionDecision(
-                action="deny",
-                reason=f"Destructive command '{executable}' is denied in sandbox",
-            )
 
         if exe in self.readonly_executables:
             return ExecutionDecision(
@@ -267,6 +267,32 @@ class CommandPolicy:
 @lru_cache(maxsize=1)
 def load_command_policy() -> CommandPolicy:
     return CommandPolicy.load()
+
+
+def absolute_command_denial(
+    ctx: RuntimeContext, call: LLMToolCall, *, policy: CommandPolicy | None = None,
+) -> ExecutionDecision | None:
+    if call.name != "run_command":
+        return None
+    try:
+        args = parse_arguments(call.arguments)
+    except ToolArgumentError:
+        return None  # The registry reports malformed arguments.
+    if ("command" in args) == ("argv" in args):
+        return None
+    denylist = policy.denied_executables if policy is not None else None
+    try:
+        if "command" in args:
+            ensure_shell_allowed(
+                validate_sandbox_command(args["command"]),
+                powershell=uses_powershell(ctx.sandbox),
+                denylist=denylist,
+            )
+        else:
+            ensure_argv_allowed(validate_sandbox_argv(args["argv"]), denylist)
+    except ValueError as exc:
+        return ExecutionDecision(action="deny", reason=str(exc))
+    return None
 
 
 class ApprovalPolicy:
@@ -293,6 +319,8 @@ class ApprovalPolicy:
     async def __call__(
         self, ctx: RuntimeContext, call: LLMToolCall, permission: str
     ) -> ExecutionDecision:
+        if denial := absolute_command_denial(ctx, call, policy=self._cmd_policy):
+            return denial
         if call.name == "submit_plan":
             return ExecutionDecision(action="ask", reason="The submitted plan requires approval")
         if permission == "read" and call.name != "run_command":
@@ -308,7 +336,6 @@ class ApprovalPolicy:
 
         # permission == "exec" (or unknown high-risk permission)
         if call.name == "run_command":
-            verified_executable = True
             try:
                 args = parse_arguments(call.arguments)
             except ToolArgumentError:
@@ -316,29 +343,15 @@ class ApprovalPolicy:
                 return ExecutionDecision(action="allow")
             if ("command" in args) == ("argv" in args):
                 return ExecutionDecision(action="allow")
-            if "argv" in args:
-                decision = self._cmd_policy.evaluate_argv(args["argv"])
-            else:
-                try:
-                    command = validate_sandbox_command(args["command"])
-                except ValueError as exc:
-                    return ExecutionDecision(action="deny", reason=str(exc))
-                words = _shell_words(command)
-                verified_executable = bool(words)
-                first = words[0] if words else re.match(r"[\w./\\-]+", command.lstrip())
-                decision = (
-                    self._cmd_policy.evaluate_executable(first if isinstance(first, str) else first[0])
-                    if first
-                    else ExecutionDecision(action="ask", reason="Shell command requires approval")
-                )
-            if decision.action == "deny":
-                return decision
+            words = args["argv"] if "argv" in args else _shell_words(args["command"])
             if (
-                (self.auto_approve_exec and verified_executable)
+                (self.auto_approve_exec and words)
                 or effective_tool_permission(ctx, call, "exec") == "read"
             ):
                 return ExecutionDecision(action="allow")
-            return decision
+            if words:
+                return self._cmd_policy.evaluate_executable(words[0])
+            return ExecutionDecision(action="ask", reason="Shell command requires approval")
 
         if self.auto_approve_exec:
             return ExecutionDecision(action="allow")

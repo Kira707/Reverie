@@ -2,7 +2,7 @@
   "name": "switch_mode",
   "permission": "read",
   "stops_turn": false,
-  "description": "Autonomously transition the current session from Standard mode into Plan mode (for multi-file or risky architecture changes requiring user approval before writes) or Goal mode (for complex multi-step objectives requiring acceptance criteria verification).",
+  "description": "Switch into Plan mode for work requiring review, or Goal mode for work requiring verified acceptance criteria. Leaving Plan mode requires the user's approval of the plan in the current mode epoch.",
   "parameters": {
     "type": "object",
     "properties": {

@@ -15,6 +15,7 @@ from functools import lru_cache
 from itertools import count
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -27,10 +28,13 @@ from ..events import (
     CONFIG_SNAPSHOT,
     CONTEXT_INJECTED,
     GOAL_COMPLETION,
+    INTERACTION_CONSUMED,
     INTERACTION_QUESTION,
     INTERACTION_RESOLVED,
     LLM_USAGE,
     MODE_CHANGED,
+    PLAN_APPROVED,
+    SESSION_FORKED,
     STEP_END,
     STEP_START,
     TOOL_APPROVAL,
@@ -47,7 +51,7 @@ from ..events import (
     make_user_message_data,
 )
 from ..llm._streaming import RETRYABLE_STATUS_CODES, transport_error
-from ..llm.types import LLMDelta, LLMError, LLMResult, LLMToolCall
+from ..llm.types import LLMDelta, LLMError, LLMResult, LLMToolCall, validate_tool_call_ids
 from ..protocols import ToolContext, ToolOutput
 from ..session.compaction import (
     BUDGET_EVENT_TYPES, compact_session, context_budget, estimate_context_prompt_tokens, request_size,
@@ -62,6 +66,7 @@ from .modes import (
     attach_mode_hooks,
     compute_goal_progress,
     mode_epoch_events,
+    model_mode_switch_denial,
     render_mode_instructions,
 )
 
@@ -70,6 +75,7 @@ _CHUNK_TIME_THRESHOLD_S = 0.15
 _MAX_LLM_RETRIES = 3
 _PROMPTS_DIR = Path(__file__).resolve().parent.parent / "data" / "prompts"
 _SUSPENSIONS = {"awaiting_approval", "awaiting_input"}
+_resolution_locks: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
 
 
 @lru_cache(maxsize=1)
@@ -161,6 +167,21 @@ def _tool_fingerprint(call: LLMToolCall) -> str | None:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+@dataclass(frozen=True, slots=True)
+class _CallBinding:
+    batch_seq: int
+    step: int
+    call_index: int
+    call_id: str
+    call_digest: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "batch_seq": self.batch_seq, "step": self.step, "call_index": self.call_index,
+            "call_id": self.call_id, "call_digest": self.call_digest,
+        }
+
+
 def _not_executed(call: LLMToolCall, ctx: RuntimeContext, reason: str) -> tuple[str, dict[str, Any]]:
     data = make_tool_result_data(
         tool_call_id=call.id, name=call.name, content=reason, is_error=True,
@@ -169,12 +190,12 @@ def _not_executed(call: LLMToolCall, ctx: RuntimeContext, reason: str) -> tuple[
 
 
 async def _suspend(
-    ctx: RuntimeContext, step: int, call: LLMToolCall, kind: str, data: dict[str, Any],
+    ctx: RuntimeContext, binding: _CallBinding, kind: str, data: dict[str, Any],
 ) -> list[SessionEvent]:
     epoch = _epoch_fields(ctx)
     return await ctx.store.append_many(ctx.session_id, [
-        (kind, {**epoch, **data, "suspension_id": uuid.uuid4().hex, "call_id": call.id}),
-        (STEP_END, {**epoch, "step": step, "stopped": True, "suspended": True}),
+        (kind, {**epoch, **data, **binding.to_dict(), "suspension_id": uuid.uuid4().hex}),
+        (STEP_END, {**epoch, "step": binding.step, "stopped": True, "suspended": True}),
     ])
 
 
@@ -184,11 +205,14 @@ async def _execute_tool_calls(
     step: int,
     calls: list[LLMToolCall],
     *,
-    skip_pre_execute_for: str | None = None,
+    batch_seq: int,
+    start_index: int = 0,
+    approval: _CallBinding | None = None,
 ) -> AsyncIterator[tuple[str, Any]]:
     """Execute a sequence of tool calls, yielding ('event', ev) or terminal ('status', state)."""
-    from ..tools.approval import effective_tool_permission
+    from ..tools.approval import absolute_command_denial, effective_tool_permission
 
+    validate_tool_call_ids(call.id for call in calls)
     log = _turn_events(await read_context(ctx.store, ctx.session_id, truncate=False), ctx.metadata["turn_id"])
     previous = None
     repeats = 0
@@ -197,12 +221,20 @@ async def _execute_tool_calls(
             repeats = repeats + 1 if previous == fingerprint else 1
             previous = fingerprint
 
-    for index, call in enumerate(calls):
+    for index in range(start_index, len(calls)):
+        call = calls[index]
         if await _is_interrupted(ctx):
             yield ("status", "interrupted")
             return
 
-        if call.id != skip_pre_execute_for:
+        fingerprint = _tool_fingerprint(call)
+        binding = _CallBinding(batch_seq, step, index, call.id, fingerprint)
+        authorized = approval is not None and approval == binding
+        if approval is not None:
+            if not authorized:
+                raise ValueError("Approval no longer matches the suspended tool call")
+            approval = None
+        if not authorized:
             ev_call = await _append_yield(
                 ctx,
                 TOOL_CALL,
@@ -215,8 +247,10 @@ async def _execute_tool_calls(
             )
             yield ("event", ev_call)
 
-        permission = effective_tool_permission(ctx, call, ctx.tools.get_permission(call.name))
-        decision = await hooks.emit_pre_execute(ctx, call, permission)
+        decision = absolute_command_denial(ctx, call)
+        if decision is None:
+            permission = effective_tool_permission(ctx, call, ctx.tools.get_permission(call.name))
+            decision = await hooks.emit_pre_execute(ctx, call, permission)
         if decision.action == "deny":
             ev_res = await _append_yield(
                 ctx,
@@ -231,10 +265,15 @@ async def _execute_tool_calls(
             yield ("event", ev_res)
             continue
 
-        if call.id != skip_pre_execute_for and call.name != "ask_user" and (
+        if not authorized and call.name != "ask_user" and (
             decision.action == "ask" or call.name == "submit_plan"
         ):
-            for event in await _suspend(ctx, step, call, TOOL_APPROVAL, {
+            if fingerprint is None:
+                yield ("event", await _append_yield(ctx, *_not_executed(
+                    call, ctx, "Invalid JSON arguments cannot be approved. Correct the arguments and retry.",
+                )))
+                continue
+            for event in await _suspend(ctx, binding, TOOL_APPROVAL, {
                 "tool_call_id": call.id,
                 "name": call.name,
                 "arguments": call.arguments,
@@ -246,7 +285,6 @@ async def _execute_tool_calls(
             yield ("status", "awaiting_approval")
             return
 
-        fingerprint = _tool_fingerprint(call)
         if fingerprint is not None:
             repeats = repeats + 1 if fingerprint == previous else 1
             previous = fingerprint
@@ -285,7 +323,7 @@ async def _execute_tool_calls(
         interrupted = raw_output is None or (ctx.interrupt is not None and ctx.interrupt.is_set())
         questions = tool_ctx.metadata.get("interaction_questions") if call.name == "ask_user" else None
         if questions and not interrupted and raw_output is not None and not raw_output.is_error:
-            for event in await _suspend(ctx, step, call, INTERACTION_QUESTION, {"questions": questions}):
+            for event in await _suspend(ctx, binding, INTERACTION_QUESTION, {"questions": questions}):
                 yield ("event", event)
             yield ("status", "awaiting_input")
             return
@@ -293,6 +331,19 @@ async def _execute_tool_calls(
             output = ToolOutput(content="Tool execution interrupted.", is_error=True)
         else:
             output = await hooks.emit_post_tool(ctx, call, raw_output)
+        pending_switch = tool_ctx.metadata.get("pending_mode_switch") if call.name == "switch_mode" else None
+        if output.is_error or interrupted:
+            pending_switch = None
+        switch_denied = tool_ctx.metadata.get("mode_switch_denied", False)
+        if isinstance(pending_switch, dict):
+            denial = await model_mode_switch_denial(
+                ctx, pending_switch.get("from_mode"), pending_switch.get("to_mode"),
+                pending_switch.get("prev_mode_epoch_id"),
+            )
+            if denial:
+                output = ToolOutput(content=denial, is_error=True)
+                pending_switch = None
+                switch_denied = True
         result = make_tool_result_data(
             tool_call_id=call.id,
             name=call.name,
@@ -304,7 +355,11 @@ async def _execute_tool_calls(
             citations=output.citations or None,
         )
         result.update(_epoch_fields(ctx), fingerprint=fingerprint)
+        if switch_denied:
+            result["error_kind"] = "mode_switch_denied"
         entries = [(TOOL_RESULT, result)]
+        if authorized and call.name == "submit_plan" and ctx.execution_mode == "plan" and not output.is_error:
+            entries.append((PLAN_APPROVED, {**_epoch_fields(ctx), **binding.to_dict()}))
         completion = tool_ctx.metadata.get("goal_completion") if call.name == "complete_goal" else None
         if completion is not None and not output.is_error:
             epoch = _epoch_fields(ctx)
@@ -336,10 +391,22 @@ async def _execute_tool_calls(
             yield ("status", "interrupted")
             return
 
-        pending_switch = ctx.metadata.pop("pending_mode_switch", None)
+        contract = ctx.metadata.get("goal_contract")
+        if call.name == "subagent" and isinstance(contract, GoalContract) and contract.max_cost_usd is not None:
+            progress = await _goal_progress_payload(ctx)
+            if progress is not None and progress["tripped_breaker"] == "max_cost_usd":
+                entries = [
+                    _not_executed(rest, ctx, "Not executed because the Goal cost limit was reached.")
+                    for rest in calls[index + 1:]
+                ]
+                for event in await ctx.store.append_many(ctx.session_id, entries):
+                    yield ("event", event)
+                yield ("status", "goal_breaker")
+                return
+
         if isinstance(pending_switch, dict):
             new_mode = str(pending_switch.get("to_mode") or "")
-            if new_mode in ("plan", "goal") and new_mode != ctx.execution_mode:
+            if new_mode != ctx.execution_mode:
                 previous_epoch = ctx.metadata["mode_epoch_id"]
                 ctx.execution_mode = new_mode
                 ctx.metadata["mode_epoch_id"] = uuid.uuid4().hex
@@ -355,7 +422,7 @@ async def _execute_tool_calls(
                     ctx.metadata["goal_contract"] = contract
                 attach_mode_hooks(hooks, new_mode, goal_contract=contract)
                 ev_mode = await _append_yield(ctx, MODE_CHANGED, {
-                    **pending_switch, **_epoch_fields(ctx), "prev_mode_epoch_id": previous_epoch,
+                    **pending_switch, **_epoch_fields(ctx), "prev_mode_epoch_id": previous_epoch, "trigger": "agent",
                 })
                 yield ("event", ev_mode)
                 # Append mode instructions at tail so the static system prefix remains cache-stable.
@@ -415,10 +482,13 @@ async def _append_step_end(
 
 async def _append_turn_end(
     ctx: RuntimeContext, turn_id: str, *, stop_reason: str, outcome: str = "completed",
+    result: LLMResult | None = None,
 ) -> SessionEvent:
     data: dict[str, Any] = {
         **_epoch_fields(ctx), "turn_id": turn_id, "stop_reason": stop_reason, "outcome": outcome,
     }
+    if result is not None:
+        data.update(finish_reason=result.finish_reason, truncated=result.truncated)
     gp = await _goal_progress_payload(ctx)
     if gp is not None:
         data["goal_progress"] = gp
@@ -453,6 +523,10 @@ async def _stream_with_retry(
                         delta.content_delta or delta.reasoning_delta or delta.tool_delta
                     )
                     finished = delta.result is not None
+                    if delta.result is not None:
+                        validate_tool_call_ids(
+                            (call.id for call in delta.result.tool_calls), usage=delta.result.usage,
+                        )
                     if not finished and await _is_interrupted(ctx):
                         finished = True
                         yield await record_failure(LLMError("Model request interrupted", kind="interrupted"))
@@ -522,18 +596,26 @@ def _configure_mode(ctx: RuntimeContext, hooks: HookBus) -> GoalContract | None:
 
 
 async def _finish_goal_report(
-    ctx: RuntimeContext, completion: dict[str, Any], *, step: int | None, text: str = "",
+    ctx: RuntimeContext, completion: dict[str, Any], *, step: int | None,
+    report: LLMResult | None = None,
 ) -> list[SessionEvent]:
+    text = report.content if report is not None else ""
+    if report is not None and not report.truncated:
+        text = text.strip()
+    finish_reason = report.finish_reason if report is not None else "stop"
     if not text:
         text = f"Goal completed: {completion['summary']}"
         if completion["evidence"]:
             text += "\n\nEvidence:\n" + "\n".join(f"- {item}" for item in completion["evidence"])
         status = "fallback"
-    else:
+        finish_reason = "stop"
+    elif finish_reason == "stop":
         status = "reported"
+    else:
+        status = "truncated" if report.truncated else "incomplete"
     entries = [
         (ASSISTANT_MESSAGE, {
-            "content": text, "tool_calls": [], "reasoning": "", "finish_reason": "stop",
+            "content": text, "tool_calls": [], "reasoning": "", "finish_reason": finish_reason,
             **_epoch_fields(ctx),
         }),
         (GOAL_COMPLETION, {**completion, "report_status": status}),
@@ -544,10 +626,16 @@ async def _finish_goal_report(
             "step": step, "stopped": True, "failed_batch": False,
             "goal_progress": progress, **_epoch_fields(ctx),
         }))
-    entries.append((TURN_END, {
+    end_data = {
         **_epoch_fields(ctx), "outcome": "completed", "stop_reason": "goal_completed",
         "goal_progress": progress,
-    }))
+    }
+    if finish_reason != "stop":
+        end_data.update(
+            outcome="incomplete", stop_reason=finish_reason, finish_reason=finish_reason,
+            truncated=report.truncated,
+        )
+    entries.append((TURN_END, end_data))
     return await ctx.store.append_many(ctx.session_id, entries)
 
 
@@ -566,7 +654,7 @@ async def _report_goal(
         and (contract.max_steps is None or progress.steps_used < contract.max_steps)
         and (contract.max_cost_usd is None or progress.cost_usd < contract.max_cost_usd)
     )
-    text = ""
+    report = None
     report_step = None
     if within_budget and not await _is_interrupted(ctx):
         start = await _append_yield(ctx, STEP_START, {
@@ -579,7 +667,7 @@ async def _report_goal(
         )
         usage_params = dict(
             model_id=ctx.model.model_id, turn_id=turn_id, request_seq=start.seq,
-            mode_epoch_id=ctx.metadata.get("mode_epoch_id"), purpose=ctx.usage_purpose,
+            mode_epoch_id=ctx.metadata.get("mode_epoch_id"), purpose="goal_report",
         )
         try:
             result = None
@@ -599,11 +687,11 @@ async def _report_goal(
             usage = make_llm_usage_data(result, **usage_params)
             cost_limit = contract.max_cost_usd
             within_cost = cost_limit is None or progress.cost_usd + result.usage.cost_usd < cost_limit
-            if within_cost and not (
+            report_allowed = within_cost and not (
                 attempted_tools or result.tool_calls or result.finish_reason in ("tool_calls", "tool_use")
-                or await _is_interrupted(ctx)
-            ):
-                text = result.content.strip()
+            )
+            if (report_allowed or result.truncated) and not await _is_interrupted(ctx):
+                report = result
         except asyncio.CancelledError:
             error = LLMError("Goal report interrupted", kind="interrupted")
             await _append_yield(ctx, LLM_USAGE, make_failed_llm_usage_data(error, **usage_params))
@@ -613,7 +701,7 @@ async def _report_goal(
             usage = make_failed_llm_usage_data(error, **usage_params)
         yield await _append_yield(ctx, LLM_USAGE, usage)
 
-    for event in await _finish_goal_report(ctx, completion, step=report_step, text=text):
+    for event in await _finish_goal_report(ctx, completion, step=report_step, report=report):
         yield event
 
 
@@ -629,13 +717,17 @@ async def _finish_batch(
     if status == "stops_turn":
         yield await _append_turn_end(ctx, turn_id, stop_reason="tool_stop")
         return
-    if status in ("doom_loop", "goal_completed"):
+    if status in ("doom_loop", "goal_completed", "goal_breaker"):
+        if status == "goal_breaker":
+            yield await _append_yield(ctx, AGENT_ERROR, {
+                "stage": "goal_breaker", "breaker": "max_cost_usd", "message": "Goal cost limit reached",
+            })
         yield await _append_step_end(ctx, step, stopped=True)
-        if status == "doom_loop":
-            yield await _append_turn_end(ctx, turn_id, stop_reason=status, outcome="blocked")
-        else:
+        if status == "goal_completed":
             async for event in _report_goal(ctx, turn_id, step + 1):
                 yield event
+        else:
+            yield await _append_turn_end(ctx, turn_id, stop_reason=status, outcome="blocked")
         return
 
     log = _turn_events(await read_context(ctx.store, ctx.session_id, truncate=False), turn_id)
@@ -907,10 +999,11 @@ async def _run_steps(
             yield await _append_turn_end(ctx, turn_id, stop_reason="error", outcome="failed")
             return
 
+        abnormal_finish = final_result.finish_reason not in ("stop", "tool_calls", "tool_use")
         message_data = {
             "content": final_result.content,
             "reasoning": final_result.reasoning,
-            "tool_calls": [tc.to_openai_dict() for tc in final_result.tool_calls],
+            "tool_calls": [] if abnormal_finish else [tc.to_openai_dict() for tc in final_result.tool_calls],
             "finish_reason": final_result.finish_reason,
         }
         if replay_source and final_result.reasoning:
@@ -927,13 +1020,22 @@ async def _run_steps(
                 "delta": "".join(pending_c), "reasoning_delta": "".join(pending_r),
             }))
         entries.extend([(ASSISTANT_MESSAGE, message_data), (LLM_USAGE, usage_data)])
-        for event in await ctx.store.append_many(ctx.session_id, entries):
+        committed = await ctx.store.append_many(ctx.session_id, entries)
+        for event in committed:
             yield event
+
+        if abnormal_finish:
+            yield await _append_step_end(ctx, step, stopped=True)
+            yield await _append_turn_end(
+                ctx, turn_id, stop_reason=final_result.finish_reason, result=final_result,
+                outcome="incomplete" if final_result.truncated else "failed",
+            )
+            return
 
         if final_result.tool_calls:
             batch_status = "completed"
             async for kind, payload in _execute_tool_calls(
-                ctx, hooks, step, final_result.tool_calls
+                ctx, hooks, step, final_result.tool_calls, batch_seq=committed[-2].seq,
             ):
                 if kind == "event":
                     yield payload
@@ -1188,6 +1290,94 @@ async def resume_turn(
             yield event
 
 
+def _restore_suspended_batch(
+    log: list[SessionEvent], request: SessionEvent, batch: SessionEvent | None,
+    step_start: SessionEvent | None, call_id: str, epoch: dict[str, Any],
+) -> tuple[list[LLMToolCall], _CallBinding]:
+    if batch is None or step_start is None or batch.seq <= step_start.seq:
+        raise ValueError("The suspension has no enclosing assistant tool batch and step")
+    if request.type == TOOL_APPROVAL and request.data.get("tool_call_id") != call_id:
+        raise ValueError("The approval contains conflicting call IDs")
+    for field, value in epoch.items():
+        if field in request.data and request.data[field] != value:
+            raise ValueError("The suspension belongs to a different turn or mode epoch")
+    calls = []
+    for index, raw in enumerate(batch.data.get("tool_calls") or []):
+        if not isinstance(raw, dict):
+            raise ValueError("The suspended batch contains an invalid tool call")
+        fn = raw.get("function") if isinstance(raw.get("function"), dict) else raw
+        calls.append(LLMToolCall(
+            id=str(raw.get("id") or f"call_{index}"),
+            name=str(fn.get("name") or ""),
+            arguments=str(fn.get("arguments") or "{}"),
+        ))
+    validate_tool_call_ids(call.id for call in calls)
+    index = next((i for i, call in enumerate(calls) if call.id == call_id), None)
+    if index is None:
+        raise ValueError("The suspended call ID is missing from its assistant batch")
+    target = calls[index]
+    digest = _tool_fingerprint(target)
+    binding = _CallBinding(batch.seq, int(step_start.data["step"]), index, target.id, digest)
+    if digest is None:
+        raise ValueError("The suspended call has invalid JSON arguments")
+    if any(field in request.data for field in ("batch_seq", "call_index", "call_digest")):
+        if any(
+            type(request.data.get(field)) is not type(value) or request.data.get(field) != value
+            for field, value in binding.to_dict().items()
+        ):
+            raise ValueError("The suspension binding does not match its batch, slot or call digest")
+    observed = [
+        event for event in log if batch.seq < event.seq < request.seq
+        and event.type == TOOL_CALL and event.data.get("tool_call_id") == call_id
+    ]
+    if len(observed) != 1:
+        raise ValueError("The suspension needs exactly one recorded tool call in its assistant batch")
+    records = [observed[0].data]
+    if request.type == TOOL_APPROVAL:
+        records.append(request.data)
+    if any(
+        not isinstance(data.get("name"), str) or not isinstance(data.get("arguments"), str)
+        or _tool_fingerprint(LLMToolCall(call_id, data["name"], data["arguments"])) != digest
+        for data in records
+    ):
+        raise ValueError("The suspended call name or arguments do not match its call digest")
+    done = {
+        event.data.get("tool_call_id") for event in log
+        if batch.seq < event.seq < request.seq and event.type == TOOL_RESULT
+    }
+    if done != {call.id for call in calls[:index]}:
+        raise ValueError("The suspended slot does not match the tool results already recorded for the batch")
+    return calls, binding
+
+
+def _ensure_pending(
+    log: list[SessionEvent], request: SessionEvent, call_id: str, *,
+    session_id: str, interaction_seq: int | None, resolution: str,
+) -> None:
+    suspension_id = request.data.get("suspension_id") or uuid.uuid5(
+        uuid.NAMESPACE_URL, f"reverie:{session_id}:{request.seq}",
+    ).hex
+    if not any(event.seq == request.seq for event in log):
+        raise ValueError(f"Suspension for tool call {call_id!r} is no longer active")
+    for event in log:
+        if event.seq <= request.seq:
+            continue
+        if event.type in (TURN_START, TURN_END, SESSION_FORKED, ASSISTANT_MESSAGE, MODE_CHANGED,
+                          TOOL_APPROVAL, INTERACTION_QUESTION):
+            raise ValueError(f"Suspension for tool call {call_id!r} is no longer active")
+        if (
+            (event.type == INTERACTION_CONSUMED and event.data.get("request_seq") == request.seq)
+            or event.type == TOOL_RESULT
+        ):
+            raise ValueError(f"Tool call {call_id!r} has already been resolved")
+        if event.type == INTERACTION_RESOLVED and (
+            event.data.get("request_seq") == request.seq
+            or event.data.get("suspension_id") == suspension_id
+        ):
+            if interaction_seq != request.seq or event.data.get("resolution") != resolution:
+                raise ValueError(f"Suspension for tool call {call_id!r} has a different resolution")
+
+
 async def _resume_turn(
     ctx: RuntimeContext, state: _TurnDeadlines, call_id: str, approved: bool, *, reason: str,
     interaction_seq: int | None, resolution: str | None, payload: dict[str, Any] | None,
@@ -1198,47 +1388,42 @@ async def _resume_turn(
 
     approval_ev: SessionEvent | None = None
     for ev in reversed(active):
+        if ev.type == SESSION_FORKED:
+            break
         if interaction_seq is not None:
             matches = ev.seq == interaction_seq and ev.type in (TOOL_APPROVAL, INTERACTION_QUESTION)
         else:
             matches = ev.type == TOOL_APPROVAL and ev.data.get("tool_call_id") == call_id
         if matches and (ev.data.get("call_id") or ev.data.get("tool_call_id")) == call_id:
+            if approval_ev is not None:
+                raise ValueError(f"Tool call ID {call_id!r} was reused. Specify the suspension event sequence.")
             approval_ev = ev
-            break
+            if interaction_seq is not None:
+                break
     if approval_ev is None:
         raise ValueError(f"No pending tool/approval found for call_id={call_id!r}")
 
-    # Verify call_id has not already been resolved.
-    resolved_ids = {
-        str(ev.data.get("tool_call_id"))
-        for ev in active
-        if ev.type == TOOL_RESULT and ev.seq > approval_ev.seq
-    }
-    if call_id in resolved_ids:
-        raise ValueError(f"Tool call {call_id!r} has already been resolved")
+    expected_resolution = ("approved" if approved else "denied")
+    if approval_ev.type == INTERACTION_QUESTION:
+        expected_resolution = resolution or "skipped"
+    _ensure_pending(
+        active, approval_ev, call_id, session_id=ctx.session_id,
+        interaction_seq=interaction_seq, resolution=expected_resolution,
+    )
 
     # Locate enclosing turn_id, step index, and assistant/message batch.
     turn_id = state.turn_id
-    step = None
-    batch_calls: list[LLMToolCall] = []
-    batch_seq = approval_ev.seq
+    step_start = batch = None
     mode_boundary = None
     for ev in reversed(active):
         if ev.seq > approval_ev.seq:
             continue
-        if not batch_calls and ev.type == ASSISTANT_MESSAGE:
-            batch_seq = ev.seq
-            for idx, raw in enumerate(ev.data.get("tool_calls") or []):
-                fn = raw.get("function") if isinstance(raw.get("function"), dict) else raw
-                batch_calls.append(
-                    LLMToolCall(
-                        id=str(raw.get("id") or f"call_{idx}"),
-                        name=str(fn.get("name") or ""),
-                        arguments=str(fn.get("arguments") or "{}"),
-                    )
-                )
-        if ev.type == STEP_START and step is None:
-            step = int(ev.data.get("step") or 0)
+        if ev.type in (TURN_END, SESSION_FORKED):
+            break
+        if batch is None and ev.type == ASSISTANT_MESSAGE:
+            batch = ev
+        if step_start is None and ev.type == STEP_START:
+            step_start = ev
         if mode_boundary is None and ev.type in (MODE_CHANGED, TURN_START):
             mode_boundary = ev
         if ev.type == TURN_START:
@@ -1275,31 +1460,39 @@ async def _resume_turn(
                     await asyncio.sleep(0)  # Let the expired timer fire before running an approved tool.
             break
     state.turn_id = turn_id
-    step = step if step is not None else 0
-    state.begin_step(step, ctx.step_timeout_s)
+    if mode_boundary is None or ctx.metadata.get("turn_id") != turn_id:
+        raise ValueError(f"Suspension for tool call {call_id!r} has no enclosing turn")
     _configure_mode(ctx, hooks)
 
-    already_done = {
-        str(ev.data.get("tool_call_id"))
-        for ev in active
-        if ev.type == TOOL_RESULT and ev.seq > batch_seq
-    }
-    pending_calls = [c for c in batch_calls if c.id not in already_done]
-    target_call = next((c for c in pending_calls if c.id == call_id), None)
-    if target_call is None:
-        target_call = LLMToolCall(
-            id=call_id,
-            name=str(approval_ev.data.get("name") or ""),
-            arguments=str(approval_ev.data.get("arguments") or "{}"),
+    try:
+        calls, binding = _restore_suspended_batch(
+            active, approval_ev, batch, step_start, call_id, _epoch_fields(ctx),
         )
-        remaining_calls: list[LLMToolCall] = []
-    else:
-        idx = pending_calls.index(target_call)
-        remaining_calls = pending_calls[idx + 1 :]
+    except (LLMError, KeyError, TypeError, ValueError) as exc:
+        yield await _append_yield(ctx, AGENT_ERROR, {
+            **_epoch_fields(ctx), "stage": "resume", "kind": "invalid_suspension", "message": str(exc),
+        })
+        yield await _append_turn_end(ctx, turn_id, stop_reason="invalid_suspension", outcome="failed")
+        return
 
-    calls = [target_call, *remaining_calls] if approved else remaining_calls
+    step = binding.step
+    state.begin_step(step, ctx.step_timeout_s)
+    lock = _resolution_locks.setdefault((id(ctx.store), ctx.session_id), asyncio.Lock())
+    async with lock:
+        latest = _filter_rolled_back(await read_context(ctx.store, ctx.session_id, truncate=False))
+        _ensure_pending(
+            latest, approval_ev, call_id, session_id=ctx.session_id,
+            interaction_seq=interaction_seq, resolution=expected_resolution,
+        )
+        claimed = await _append_yield(ctx, INTERACTION_CONSUMED, {
+            **_epoch_fields(ctx), **binding.to_dict(), "request_seq": approval_ev.seq,
+            "resolution": expected_resolution,
+        })
+    yield claimed
+
+    approval = binding if approved and approval_ev.type == TOOL_APPROVAL else None
+    start_index = binding.call_index if approval is not None else binding.call_index + 1
     if approval_ev.type == INTERACTION_QUESTION:
-        calls = remaining_calls
         answered = resolution == "answered"
         result = make_tool_result_data(
             tool_call_id=call_id, name="ask_user",
@@ -1308,6 +1501,7 @@ async def _resume_turn(
         )
         yield await _append_yield(ctx, TOOL_RESULT, {**result, **_epoch_fields(ctx)})
     elif not approved:
+        target_call = calls[binding.call_index]
         result = make_tool_result_data(
             tool_call_id=call_id, name=target_call.name,
             content=f"User denied execution of '{target_call.name}': {reason or 'rejected'}",
@@ -1317,7 +1511,7 @@ async def _resume_turn(
 
     batch_status = "completed"
     async for kind, payload in _execute_tool_calls(
-        ctx, hooks, step, calls, skip_pre_execute_for=call_id if approved else None,
+        ctx, hooks, step, calls, batch_seq=binding.batch_seq, start_index=start_index, approval=approval,
     ):
         if kind == "event":
             yield payload

@@ -15,6 +15,9 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from ...protocols import ExecResult, ToolContext, ToolOutput
+from ...sandbox.command_policy import (
+    CommandDenied, ensure_argv_allowed, ensure_shell_allowed, uses_powershell,
+)
 from ...sandbox.worker_client import validate_sandbox_argv, validate_sandbox_command
 from ...sandbox.workspace import (
     run_workspace_operation,
@@ -186,11 +189,15 @@ async def tool_run_command(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
             raise ValueError("Supply exactly one of command or argv")
         if "command" in args:
             method, value = "exec_command", validate_sandbox_command(args["command"])
+            ensure_shell_allowed(value, powershell=uses_powershell(ctx.sandbox))
         else:
             method, value = "exec", validate_sandbox_argv(args["argv"])
+            ensure_argv_allowed(value)
         timeout_s = max(1, min(30, int(args.get("timeout_s") or 20)))
         target_cwd = contained_path(ctx.workspace_root, args.get("cwd") or ".")
         rel_cwd = target_cwd.relative_to(ctx.workspace_root.resolve()).as_posix()
+    except CommandDenied as exc:
+        return command_failure(ctx, "command_denied", str(exc))
     except (TypeError, ValueError) as exc:
         return command_failure(ctx, "invalid_arguments", str(exc))
 

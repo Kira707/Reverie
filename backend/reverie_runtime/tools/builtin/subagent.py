@@ -7,6 +7,7 @@ import uuid
 from contextlib import aclosing
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from math import fsum
 from typing import Any
 
 from ...context import RuntimeContext
@@ -26,7 +27,7 @@ from ...loop.hooks import HookBus, make_l3_artifact_offload_hook
 from ...loop.interrupt import InterruptController
 from ...loop.runner import run_turn
 from ...protocols import ToolContext, ToolOutput
-from ...session.projection import _filter_rolled_back
+from ...session.projection import _filter_rolled_back, read_context
 from ..approval import StrictApprovalPolicy
 from ..registry import ToolRegistry
 
@@ -96,6 +97,7 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         raise ValueError("task must not be empty")
     req_steps = int(args.get("max_steps") or budget.max_steps)
     child_max_steps = max(1, min(budget.max_steps, req_steps))
+    parent_scope = {key: parent_rt.metadata.get(key) for key in ("turn_id", "mode_epoch_id")}
 
     # Allow Web gateway to persist a real child Session row (parent_id + agent_role) in PostgreSQL.
     child_creator: ChildSessionCreator | None = parent_rt.metadata.get("child_session_creator")
@@ -122,8 +124,7 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             "agent": agent_role,
             "task": task_text[:500],
             "parent_session_id": parent_rt.session_id,
-            "turn_id": parent_rt.metadata.get("turn_id"),
-            "mode_epoch_id": parent_rt.metadata.get("mode_epoch_id"),
+            **parent_scope,
             "call_id": ctx.call_id,
         },
     )
@@ -185,13 +186,10 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     terminal = None
     errors: list[str] = []
     steps = 0
-    prompt_t = completion_t = cached_t = total_t = 0
-    cost_usd = 0.0
     cancelled = False
 
     async def _consume_child() -> None:
         nonlocal final_answer, partial_answer, terminal, steps
-        nonlocal prompt_t, completion_t, cached_t, total_t, cost_usd
         async with aclosing(run_turn(child_ctx, task_text)) as events:
             async for ev in events:
                 if ev.type == STEP_START:
@@ -200,33 +198,34 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
                 elif ev.type == ASSISTANT_CHUNK:
                     chunks.append(str(ev.data.get("delta") or ""))
                 elif ev.type == ASSISTANT_MESSAGE:
-                    content = str(ev.data.get("content") or "").strip()
-                    if content:
+                    content = str(ev.data.get("content") or "")
+                    if content.strip():
                         partial_answer = content
-                    final_answer = content if not ev.data.get("tool_calls") else ""
+                    final_answer = content.strip() if not ev.data.get("tool_calls") else ""
                     chunks.clear()
                 elif ev.type == AGENT_ERROR:
                     errors.append(str(ev.data.get("message") or ev.data.get("kind") or "Child error"))
                 elif ev.type == TURN_END:
                     terminal = ev.data
-                elif ev.type == LLM_USAGE:
-                    pt = int(ev.data.get("prompt_tokens") or 0)
-                    ct = int(ev.data.get("completion_tokens") or 0)
-                    prompt_t += pt
-                    completion_t += ct
-                    cached_t += int(ev.data.get("cached_tokens") or 0)
-                    total_t += int(ev.data.get("total_tokens") or (pt + ct))
-                    cost_usd += float(ev.data.get("cost_usd") or 0.0)
 
     status = "incomplete"
     stop_reason = "missing_terminal"
+    truncated = False
     try:
         async with asyncio.timeout(budget.timeout_s):
             await _consume_child()
         if terminal is not None:
             stop_reason = str(terminal.get("stop_reason") or "missing_stop_reason")
             status = str(terminal.get("outcome") or "incomplete")
-            if stop_reason in ("step_timeout", "turn_timeout"):
+            finish_reason = terminal.get("finish_reason")
+            truncated = bool(terminal.get("truncated")) or (
+                finish_reason in ("length", "max_tokens") or stop_reason in ("length", "max_tokens")
+            )
+            if truncated:
+                status = "truncated"
+                if finish_reason in ("length", "max_tokens"):
+                    stop_reason = finish_reason
+            elif stop_reason in ("step_timeout", "turn_timeout"):
                 status = "timed_out"
             elif stop_reason in ("max_steps", "goal_breaker", "max_cost_usd"):
                 status = "budget_exhausted"
@@ -246,13 +245,20 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         status, stop_reason = "failed", "error"
         errors.append(str(exc))
 
-    usage_summary = {
-        "prompt_tokens": prompt_t,
-        "completion_tokens": completion_t,
-        "cached_tokens": cached_t,
-        "total_tokens": total_t,
-        "cost_usd": round(cost_usd, 6),
+    # Read the persisted ledger so cancellation cannot hide a billed request that was not yielded.
+    child_usage = {
+        ev.data.get("usage_id") or ev.seq: ev.data
+        for ev in await read_context(child_ctx.store, child_session_id, truncate=False)
+        if ev.type == LLM_USAGE
     }
+    usage_summary = {
+        field: sum(data.get(field) or 0 for data in child_usage.values())
+        for field in ("prompt_tokens", "completion_tokens", "cached_tokens", "total_tokens")
+    }
+    usage_summary.update(
+        parent_scope, usage_id=f"subagent:{child_session_id}",
+        cost_usd=fsum(data.get("cost_usd") or 0 for data in child_usage.values()),
+    )
     await parent_rt.store.append(
         parent_rt.session_id,
         SUBAGENT_END,
@@ -261,9 +267,11 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             "agent": agent_role,
             "steps": steps,
             "timed_out": status == "timed_out",
+            "truncated": truncated,
             "status": status,
             "stop_reason": stop_reason,
             "usage": usage_summary,
+            **parent_scope,
         },
     )
 
@@ -283,7 +291,8 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
     summary_text = (
         f"[Subagent '{agent_role}' completed | child_session_id={child_session_id} | "
-        f"steps={steps} | tokens={total_t} | cost=${cost_usd:.4f}]\n\n"
+        f"steps={steps} | tokens={usage_summary['total_tokens']} | "
+        f"cost=${usage_summary['cost_usd']:.4f}]\n\n"
         f"{final_answer}"
     )
     return ToolOutput(content=summary_text)

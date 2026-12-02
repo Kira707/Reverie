@@ -9,6 +9,7 @@ import json
 import uuid
 import zipfile
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any
 
@@ -33,11 +34,10 @@ from backend.services.quota_service import ResolvedLLMCredentials
 class QueuedModelAdapter:
     """Replays pre-queued LLMResult turns across multiple HTTP SSE requests."""
 
-    def __init__(self, script: list[LLMResult], *, delay_s: float = 0.0) -> None:
+    def __init__(self, script: list[LLMResult]) -> None:
         self.model_id = "deepseek-chat"
         self.context_window = 128000
         self._script = script
-        self._delay_s = delay_s
 
     async def stream(
         self,
@@ -47,8 +47,6 @@ class QueuedModelAdapter:
     ) -> AsyncIterator[LLMDelta]:
         result = self._script.pop(0)
         for idx in range(0, max(1, len(result.content)), 16):
-            if self._delay_s > 0:
-                await asyncio.sleep(self._delay_s)
             chunk = result.content[idx : idx + 16]
             if chunk:
                 yield LLMDelta(content_delta=chunk)
@@ -577,10 +575,19 @@ async def test_live_interrupt_and_process_pool_pdf_parsing(tmp_path: Path) -> No
         )
         await s.commit()
 
-    slow_adapter = QueuedModelAdapter(
-        [LLMResult(content="A" * 200, finish_reason="stop")],
-        delay_s=0.05,
-    )
+    stream_started = asyncio.Event()
+    interrupt_requested = asyncio.Event()
+
+    class PausedModelAdapter(QueuedModelAdapter):
+        async def stream(self, *args, **kwargs) -> AsyncIterator[LLMDelta]:
+            async with aclosing(super().stream(*args, **kwargs)) as deltas:
+                yield await anext(deltas)
+                stream_started.set()
+                await interrupt_requested.wait()
+                async for delta in deltas:
+                    yield delta
+
+    paused_adapter = PausedModelAdapter([LLMResult(content="A" * 200, finish_reason="stop")])
 
     cfg = Settings(
         env="test",
@@ -593,7 +600,7 @@ async def test_live_interrupt_and_process_pool_pdf_parsing(tmp_path: Path) -> No
         settings=cfg,
         db=db,
         coordinator=InMemoryCoordinator(),
-        model_factory=lambda _c, _h: slow_adapter,
+        model_factory=lambda _c, _h: paused_adapter,
         enable_process_pool=True,
     )
 
@@ -640,9 +647,13 @@ async def test_live_interrupt_and_process_pool_pdf_parsing(tmp_path: Path) -> No
             ).json()["id"]
 
             async def _trigger_interrupt() -> None:
-                await asyncio.sleep(0.08)
-                r_int = await client.post(f"/api/sessions/{sess_id}/interrupt", headers=headers)
-                assert r_int.status_code == 200
+                try:
+                    await asyncio.wait_for(stream_started.wait(), timeout=10)
+                    r_int = await client.post(f"/api/sessions/{sess_id}/interrupt", headers=headers)
+                    assert r_int.status_code == 200
+                    assert r_int.json()["was_active"] is True
+                finally:
+                    interrupt_requested.set()
 
             int_task = asyncio.create_task(_trigger_interrupt())
             r_stream = await client.post(
