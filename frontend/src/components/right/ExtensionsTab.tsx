@@ -118,7 +118,7 @@ export function ExtensionsTab() {
       name: m.name,
       transport: m.transport === 'stdio' ? 'stdio' : 'sse',
       url: m.url ?? '',
-      command: m.command.join(' '),
+      command: [m.command ?? '', ...(m.args ?? [])].filter(Boolean).join(' '),
     });
   };
 
@@ -203,25 +203,44 @@ export function ExtensionsTab() {
       showToast('请填写 MCP 服务名称', 'error');
       return;
     }
-    const payload = {
-      name: mcpDraft.name.trim(),
-      transport: mcpDraft.transport,
-      url: mcpDraft.transport === 'sse' ? mcpDraft.url.trim() || null : null,
-      command:
-        mcpDraft.transport === 'stdio'
-          ? mcpDraft.command
-              .trim()
-              .split(/\s+/)
-              .filter(Boolean)
-          : [],
-    };
+    const tokens = mcpDraft.command
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
     try {
       if (existing) {
-        await updateMcp(existing.id, payload);
+        await updateMcp(
+          existing.id,
+          mcpDraft.transport === 'stdio'
+            ? {
+                name: mcpDraft.name.trim(),
+                transport: 'stdio',
+                command: tokens[0] ?? '',
+                args: tokens.slice(1),
+              }
+            : {
+                name: mcpDraft.name.trim(),
+                transport: 'sse',
+                url: mcpDraft.url.trim(),
+              },
+        );
         setExpandedId(null);
         showToast('已更新 MCP 服务', 'success');
       } else {
-        await createMcp(payload);
+        await createMcp(
+          mcpDraft.transport === 'stdio'
+            ? {
+                name: mcpDraft.name.trim(),
+                transport: 'stdio',
+                command: tokens[0] ?? '',
+                args: tokens.slice(1),
+              }
+            : {
+                name: mcpDraft.name.trim(),
+                transport: 'sse',
+                url: mcpDraft.url.trim(),
+              },
+        );
         setCreating(false);
         showToast('已添加 MCP 服务', 'success');
       }
@@ -883,7 +902,7 @@ export function ExtensionsTab() {
                             className="mt-0.5 truncate font-mono text-[12px]"
                             style={{ color: 'var(--fg-muted)' }}
                           >
-                            {m.url || m.command.join(' ') || '未填写端点'}
+                            {m.url || [m.command, ...(m.args ?? [])].filter(Boolean).join(' ') || '未填写端点'}
                           </div>
                         </div>
                       </button>

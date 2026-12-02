@@ -1,7 +1,6 @@
 /**
- * Strict discriminated union for all 21 canonical Reverie SessionEvent types.
- * Strictly aligned with backend/reverie_runtime/events.py, loop/runner.py,
- * loop/modes.py, tools/builtin/rag_search.py, and tools/builtin/subagent.py.
+ * Strict discriminated union for all 26 canonical Reverie SessionEvent types.
+ * Strictly aligned with frozen backend `afeea86` (backend/reverie_runtime/events.py).
  */
 
 export const EVENT_TYPES = {
@@ -29,10 +28,15 @@ export const EVENT_TYPES = {
   // 5. Context evolution
   CONTEXT_INJECTED: 'context/injected',
   COMPACTION_SUMMARY: 'compaction/summary',
-  // 6. Control & error
+  // 6. Control, interactions & error
   MODE_CHANGED: 'mode/changed',
+  PLAN_APPROVED: 'plan/approved',
   AGENT_INTERRUPT: 'agent/interrupt',
   AGENT_ERROR: 'agent/error',
+  INTERACTION_QUESTION: 'interaction/question',
+  INTERACTION_RESOLVED: 'interaction/resolved',
+  INTERACTION_CONSUMED: 'interaction/consumed',
+  GOAL_COMPLETION: 'goal/completion',
 } as const;
 
 export type EventType = (typeof EVENT_TYPES)[keyof typeof EVENT_TYPES];
@@ -43,6 +47,16 @@ export type EventFilterCategory =
   | 'model'
   | 'tool_subagent'
   | 'context_control';
+
+export type UsagePurpose = 'step' | 'compaction' | 'subagent' | 'goal_report';
+
+export interface InteractionQuestion {
+  id: string;
+  question: string;
+  options: string[];
+  multi_select: boolean;
+  allow_free_text: boolean;
+}
 
 export interface UserAttachment {
   name?: string;
@@ -85,9 +99,9 @@ export interface RagCitation {
 
 export interface GoalProgressSnapshot {
   steps_used: number;
-  max_steps: number;
+  max_steps: number | null;
   cost_usd: number;
-  max_cost_usd: number;
+  max_cost_usd: number | null;
   consecutive_errors: number;
   max_consecutive_errors: number;
   completed: boolean;
@@ -142,6 +156,10 @@ export type TurnEndEvent = SessionEventBase<
   {
     turn_id: string;
     stop_reason: string;
+    outcome?: 'completed' | 'interrupted' | 'blocked' | 'incomplete' | 'error' | string;
+    finish_reason?: string | null;
+    truncated?: boolean;
+    mode_epoch_id?: string | null;
     goal_progress?: GoalProgressSnapshot;
   }
 >;
@@ -166,6 +184,8 @@ export type StepEndEvent = SessionEventBase<
   {
     step: number;
     stopped: boolean;
+    suspended?: boolean;
+    failed_batch?: boolean;
     goal_progress?: GoalProgressSnapshot;
   }
 >;
@@ -200,12 +220,21 @@ export type AssistantMessageEvent = SessionEventBase<
 export type LlmUsageEvent = SessionEventBase<
   typeof EVENT_TYPES.LLM_USAGE,
   {
+    usage_id?: string;
+    turn_id?: string;
+    mode_epoch_id?: string | null;
+    purpose?: UsagePurpose;
     model: string;
+    model_id?: string;
     prompt_tokens: number;
     completion_tokens: number;
     cached_tokens: number;
     total_tokens: number;
     cost_usd: number;
+    request_seq?: number | null;
+    failed?: boolean;
+    usage_available?: boolean;
+    error_kind?: string;
   }
 >;
 
@@ -221,11 +250,16 @@ export type ToolCallEvent = SessionEventBase<
 export type ToolApprovalEvent = SessionEventBase<
   typeof EVENT_TYPES.TOOL_APPROVAL,
   {
+    suspension_id?: string;
+    turn_id?: string;
+    mode_epoch_id?: string | null;
+    call_id?: string;
     tool_call_id: string;
     name: string;
     arguments: string;
     reason?: string | null;
     permission?: string;
+    effective_permission?: string;
   }
 >;
 
@@ -263,6 +297,10 @@ export type SubagentEndEvent = SessionEventBase<
     agent?: string;
     steps?: number;
     timed_out?: boolean;
+    status?: string;
+    stop_reason?: string;
+    is_error?: boolean;
+    truncated?: boolean;
     usage?: {
       prompt_tokens?: number;
       completion_tokens?: number;
@@ -281,6 +319,10 @@ export type ContextInjectedEvent = SessionEventBase<
     source: string;
     key: string;
     content: string;
+    content_hash?: string;
+    revoked?: boolean;
+    turn_id?: string;
+    mode_epoch_id?: string | null;
   }
 >;
 
@@ -301,7 +343,72 @@ export type ModeChangedEvent = SessionEventBase<
     to_mode: string;
     trigger?: 'user' | 'agent' | string;
     reason?: string;
+    mode_epoch_id?: string | null;
     goal_contract?: Record<string, unknown> | null;
+  }
+>;
+
+export type PlanApprovedEvent = SessionEventBase<
+  typeof EVENT_TYPES.PLAN_APPROVED,
+  {
+    turn_id?: string;
+    mode_epoch_id?: string | null;
+    call_id?: string;
+    batch_seq?: number;
+    call_index?: number;
+    step?: number;
+    call_digest?: string;
+  }
+>;
+
+export type InteractionQuestionEvent = SessionEventBase<
+  typeof EVENT_TYPES.INTERACTION_QUESTION,
+  {
+    suspension_id: string;
+    turn_id?: string;
+    mode_epoch_id?: string | null;
+    call_id: string;
+    batch_seq?: number;
+    call_index?: number;
+    step?: number;
+    questions: InteractionQuestion[];
+  }
+>;
+
+export type InteractionResolvedEvent = SessionEventBase<
+  typeof EVENT_TYPES.INTERACTION_RESOLVED,
+  {
+    suspension_id: string;
+    turn_id?: string;
+    mode_epoch_id?: string | null;
+    call_id: string;
+    kind: 'approval' | 'question';
+    resolution: 'approved' | 'denied' | 'answered' | 'skipped' | 'cancelled' | 'superseded' | string;
+    request_seq: number;
+    payload?: Record<string, unknown>;
+  }
+>;
+
+export type InteractionConsumedEvent = SessionEventBase<
+  typeof EVENT_TYPES.INTERACTION_CONSUMED,
+  {
+    suspension_id?: string;
+    request_seq: number;
+    turn_id?: string;
+    mode_epoch_id?: string | null;
+    call_id?: string;
+  }
+>;
+
+export type GoalCompletionEvent = SessionEventBase<
+  typeof EVENT_TYPES.GOAL_COMPLETION,
+  {
+    turn_id?: string;
+    mode_epoch_id?: string | null;
+    call_id?: string;
+    summary: string;
+    evidence: string[];
+    report_status: 'pending' | 'reported' | 'fallback' | 'truncated' | 'incomplete';
   }
 >;
 
@@ -343,6 +450,11 @@ export type SessionEvent =
   | ContextInjectedEvent
   | CompactionSummaryEvent
   | ModeChangedEvent
+  | PlanApprovedEvent
+  | InteractionQuestionEvent
+  | InteractionResolvedEvent
+  | InteractionConsumedEvent
+  | GoalCompletionEvent
   | AgentInterruptEvent
   | AgentErrorEvent;
 
@@ -367,6 +479,11 @@ export const EVENT_CATEGORY_MAP: Record<EventType, EventFilterCategory> = {
   'context/injected': 'context_control',
   'compaction/summary': 'context_control',
   'mode/changed': 'context_control',
+  'plan/approved': 'context_control',
+  'interaction/question': 'tool_subagent',
+  'interaction/resolved': 'tool_subagent',
+  'interaction/consumed': 'tool_subagent',
+  'goal/completion': 'context_control',
   'agent/interrupt': 'context_control',
   'agent/error': 'context_control',
 };

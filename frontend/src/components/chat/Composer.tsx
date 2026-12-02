@@ -227,14 +227,17 @@ export function Composer({ projectId, waterline }: ComposerProps) {
               <input
                 type="number"
                 min={1}
-                max={100}
-                value={goalContract.max_steps}
-                onChange={(e) =>
+                placeholder="无限制"
+                value={goalContract.max_steps ?? ''}
+                onChange={(e) => {
+                  const trimmed = e.target.value.trim();
                   setGoalContract({
-                    max_steps: Math.max(1, Number.parseInt(e.target.value, 10) || 20),
-                  })
-                }
-                className="tabular-nums h-6 w-14 rounded-[6px] px-1.5 text-right text-[12px] outline-none"
+                    max_steps: trimmed
+                      ? Math.max(1, Number.parseInt(trimmed, 10) || 1)
+                      : null,
+                  });
+                }}
+                className="tabular-nums h-6 w-16 rounded-[6px] px-1.5 text-right text-[12px] outline-none"
                 style={{ backgroundColor: 'var(--bg-subtle)' }}
               />
             </label>
@@ -243,14 +246,17 @@ export function Composer({ projectId, waterline }: ComposerProps) {
               <input
                 type="number"
                 min={0.05}
-                max={50}
                 step={0.1}
-                value={goalContract.max_cost_usd}
-                onChange={(e) =>
+                placeholder="无限制"
+                value={goalContract.max_cost_usd ?? ''}
+                onChange={(e) => {
+                  const trimmed = e.target.value.trim();
                   setGoalContract({
-                    max_cost_usd: Math.max(0.05, Number.parseFloat(e.target.value) || 1.0),
-                  })
-                }
+                    max_cost_usd: trimmed
+                      ? Math.max(0.05, Number.parseFloat(trimmed) || 0.05)
+                      : null,
+                  });
+                }}
                 className="tabular-nums h-6 w-16 rounded-[6px] px-1.5 text-right text-[12px] outline-none"
                 style={{ backgroundColor: 'var(--bg-subtle)' }}
               />

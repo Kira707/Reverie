@@ -55,13 +55,13 @@ export function GoalBanner({ progress, isRunning }: GoalBannerProps) {
         </span>
 
         <span className="tabular-nums shrink-0 font-mono text-[11.5px]" style={{ color: 'var(--fg-secondary)' }}>
-          步数 <strong style={{ color: 'var(--fg-primary)' }}>{progress.steps_used}</strong> /{' '}
-          {progress.max_steps}
+          步数 <strong style={{ color: 'var(--fg-primary)' }}>{progress.steps_used}</strong>
+          {progress.max_steps != null ? ` / ${progress.max_steps}` : ''}
         </span>
 
         <span className="tabular-nums shrink-0 font-mono text-[11.5px]" style={{ color: 'var(--fg-secondary)' }}>
-          费用 <strong style={{ color: 'var(--fg-primary)' }}>${progress.cost_usd.toFixed(2)}</strong> / $
-          {progress.max_cost_usd.toFixed(2)}
+          费用 <strong style={{ color: 'var(--fg-primary)' }}>${progress.cost_usd.toFixed(2)}</strong>
+          {progress.max_cost_usd != null ? ` / $${progress.max_cost_usd.toFixed(2)}` : ''}
         </span>
 
         <span className="tabular-nums shrink-0 font-mono text-[11.5px]" style={{ color: 'var(--fg-secondary)' }}>

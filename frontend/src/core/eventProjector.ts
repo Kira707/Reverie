@@ -7,7 +7,7 @@
  * RAG citations, and offline Eval trajectory replay.
  */
 
-import type { ExecutionMode, SessionStatus } from '@/types/api';
+import type { ExecutionMode, PendingInteractionOut, SessionStatus } from '@/types/api';
 import {
   EVENT_CATEGORY_MAP,
   EVENT_TYPES,
@@ -21,6 +21,8 @@ import type {
   AssistantStepBlock,
   CompactionDividerItem,
   ContextWaterline,
+  GoalCompletionReport,
+  InteractionQuestionItem,
   ModelParamOverrides,
   ParameterCleanWarning,
   ParsedPlanProposal,
@@ -42,6 +44,16 @@ export interface ModelProfileHint {
 }
 
 const MODEL_PROFILE_HINTS: Array<{ pattern: string; profile: ModelProfileHint }> = [
+  {
+    pattern: 'deepseek-v4',
+    profile: {
+      contextWindow: 1_000_000,
+      maxOutputTokens: 32_768,
+      supportsReasoning: true,
+      tokenLimitKey: 'max_tokens',
+      unsupportedParams: [],
+    },
+  },
   {
     pattern: 'deepseek-reasoner',
     profile: {
@@ -291,8 +303,14 @@ export function summarizeToolArgs(toolName: string, rawArgs: string): string {
 
 export function formatCompactTokens(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return '0';
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
-  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
+  if (tokens >= 1_000_000) {
+    const millions = tokens / 1_000_000;
+    return `${millions.toFixed(millions >= 10 || Number.isInteger(millions) ? 0 : 1).replace(/\.0$/, '')}M`;
+  }
+  if (tokens >= 1_000) {
+    const thousands = tokens / 1_000;
+    return `${thousands.toFixed(thousands >= 100 || Number.isInteger(thousands) ? 0 : 1).replace(/\.0$/, '')}K`;
+  }
   return String(Math.round(tokens));
 }
 
@@ -331,6 +349,7 @@ export interface ProjectOptions {
   defaultModel?: string;
   initialGoalProgress?: GoalProgressSnapshot | null;
   sessionStatus?: string;
+  pendingInteraction?: PendingInteractionOut | null;
 }
 
 export function projectSessionUiState(
@@ -384,6 +403,8 @@ export function projectSessionUiState(
   const streamItems: StreamItem[] = [];
   const turns: RenderTurn[] = [];
   const toolIndex = new Map<string, ToolCallItem>();
+  const toolBySuspensionId = new Map<string, ToolCallItem>();
+  const questionBySuspensionId = new Map<string, InteractionQuestionItem>();
   const citationsByChunkId: Record<string, RagCitation> = {};
   let lastActiveSubagentCall: ToolCallItem | null = null;
 
@@ -409,9 +430,11 @@ export function projectSessionUiState(
   let sawErrorInTurn = false;
   let lastTurnStoppedReason: string | null = null;
   const unresolvedApprovals = new Set<string>();
+  const unresolvedQuestions = new Set<string>();
   let planApproved = false;
   let goalCompleted = Boolean(options.initialGoalProgress?.completed);
   let goalProgress: GoalProgressSnapshot | null = options.initialGoalProgress ?? null;
+  let latestGoalCompletion: GoalCompletionReport | null = null;
 
   const stopCurrentStepStreaming = (): void => {
     if (currentStep) {
@@ -420,7 +443,7 @@ export function projectSessionUiState(
     }
   };
 
-  const ensureStep = (): AssistantStepBlock => {
+  const ensureTurn = (): RenderTurn => {
     if (!currentTurn) {
       const syntheticTurn: RenderTurn = {
         id: `turn-orphan-${stepCounter}`,
@@ -435,18 +458,28 @@ export function projectSessionUiState(
         modeChanges: [],
         errors: [],
         interrupts: [],
+        questionItems: [],
+        goalCompletion: null,
         isRunning: turnActive,
         stopReason: null,
+        outcome: null,
+        finishReason: null,
+        truncated: false,
         lastAssistantSeq: null,
       };
       turns.push(syntheticTurn);
       streamItems.push({ kind: 'turn', turn: syntheticTurn });
       currentTurn = syntheticTurn;
     }
+    return currentTurn;
+  };
+
+  const ensureStep = (): AssistantStepBlock => {
+    const turn = ensureTurn();
     if (!currentStep) {
-      const nextIdx = currentTurn.steps.length;
+      const nextIdx = turn.steps.length;
       currentStep = {
-        id: `${currentTurn.id}-step-${nextIdx}`,
+        id: `${turn.id}-step-${nextIdx}`,
         stepIndex: nextIdx,
         reasoning: '',
         reasoningStreaming: false,
@@ -457,7 +490,7 @@ export function projectSessionUiState(
         finishReason: null,
         toolCalls: [],
       };
-      currentTurn.steps.push(currentStep);
+      turn.steps.push(currentStep);
       reasoningStartMs = null;
       reasoningEndMs = null;
     }
@@ -507,8 +540,13 @@ export function projectSessionUiState(
           modeChanges: [],
           errors: [],
           interrupts: [],
+          questionItems: [],
+          goalCompletion: null,
           isRunning: true,
           stopReason: null,
+          outcome: null,
+          finishReason: null,
+          truncated: false,
           lastAssistantSeq: null,
         };
         turns.push(turn);
@@ -587,20 +625,27 @@ export function projectSessionUiState(
       }
 
       case EVENT_TYPES.LLM_USAGE: {
+        if (ev.data.failed && ev.data.usage_available === false) {
+          break;
+        }
         const pt = Number(ev.data.prompt_tokens) || 0;
         const ct = Number(ev.data.completion_tokens) || 0;
         const ca = Number(ev.data.cached_tokens) || 0;
         const tt = Number(ev.data.total_tokens) || pt + ct;
         const cost = Number(ev.data.cost_usd) || 0;
-        latestPromptTokens = pt;
-        latestCachedTokens = Math.min(ca, pt);
-        latestCompletionTokens = ct;
-        latestTotalTokens = tt;
         cumulativeTokens += tt;
         cumulativeCostUsd += cost;
-        if (ev.data.model) activeModel = ev.data.model;
-        hasUsage = true;
-        isWaterlineEstimated = false;
+        // Only main-loop step usage reflects the active conversation context waterline.
+        const isMainStepUsage = !ev.data.purpose || ev.data.purpose === 'step';
+        if (isMainStepUsage) {
+          latestPromptTokens = pt;
+          latestCachedTokens = Math.min(ca, pt);
+          latestCompletionTokens = ct;
+          latestTotalTokens = tt;
+          if (ev.data.model) activeModel = ev.data.model;
+          hasUsage = true;
+          isWaterlineEstimated = false;
+        }
         break;
       }
 
@@ -625,12 +670,16 @@ export function projectSessionUiState(
           artifacts: [],
           uiDiff: null,
           citations: [],
+          suspensionId: null,
           approvalReason: null,
           approvalPermission: null,
+          resolutionStatus: null,
           childSessionId: null,
           subagentAgent: null,
           subagentSteps: null,
           subagentTokens: null,
+          subagentStatus: null,
+          subagentTruncated: false,
           planProposal: toolName === 'submit_plan' ? parsePlanProposal(argsRaw) : null,
         };
         step.toolCalls.push(item);
@@ -643,6 +692,8 @@ export function projectSessionUiState(
 
       case EVENT_TYPES.TOOL_APPROVAL: {
         const callId = ev.data.tool_call_id;
+        const suspensionId = ev.data.suspension_id ?? null;
+        const effectivePerm = ev.data.effective_permission ?? ev.data.permission ?? null;
         let item = toolIndex.get(callId);
         if (!item) {
           const step = ensureStep();
@@ -664,29 +715,130 @@ export function projectSessionUiState(
             artifacts: [],
             uiDiff: null,
             citations: [],
+            suspensionId,
             approvalReason: ev.data.reason ?? null,
-            approvalPermission: ev.data.permission ?? null,
+            approvalPermission: effectivePerm,
+            resolutionStatus: null,
             childSessionId: null,
             subagentAgent: null,
             subagentSteps: null,
             subagentTokens: null,
+            subagentStatus: null,
+            subagentTruncated: false,
             planProposal: toolName === 'submit_plan' ? parsePlanProposal(argsRaw) : null,
           };
           step.toolCalls.push(item);
           toolIndex.set(callId, item);
         } else {
           item.status = 'awaiting_approval';
+          item.suspensionId = suspensionId ?? item.suspensionId;
           item.approvalReason = ev.data.reason ?? null;
-          item.approvalPermission = ev.data.permission ?? null;
+          item.approvalPermission = effectivePerm;
+          item.resolutionStatus = null;
           if (item.name === 'submit_plan' && !item.planProposal) {
             item.planProposal = parsePlanProposal(item.argumentsRaw);
           }
+        }
+        if (suspensionId) {
+          toolBySuspensionId.set(suspensionId, item);
         }
         unresolvedApprovals.add(callId);
         turnActive = false;
         if (currentTurn) {
           currentTurn.isRunning = false;
         }
+        break;
+      }
+
+      case EVENT_TYPES.PLAN_APPROVED: {
+        planApproved = true;
+        const callId = ev.data.call_id;
+        if (callId) {
+          unresolvedApprovals.delete(callId);
+          const item = toolIndex.get(callId);
+          if (item) {
+            item.resolutionStatus = 'approved';
+          }
+        }
+        break;
+      }
+
+      case EVENT_TYPES.INTERACTION_QUESTION: {
+        const turn = ensureTurn();
+        const suspensionId = ev.data.suspension_id;
+        const qItem: InteractionQuestionItem = {
+          suspensionId,
+          callId: ev.data.call_id ?? '',
+          seq: ev.seq,
+          questions: Array.isArray(ev.data.questions) ? ev.data.questions : [],
+          status: 'pending',
+        };
+        turn.questionItems.push(qItem);
+        questionBySuspensionId.set(suspensionId, qItem);
+        unresolvedQuestions.add(suspensionId);
+        turnActive = false;
+        turn.isRunning = false;
+        stopCurrentStepStreaming();
+        break;
+      }
+
+      case EVENT_TYPES.INTERACTION_RESOLVED: {
+        const suspensionId = ev.data.suspension_id;
+        const callId = ev.data.call_id;
+        const resolution = ev.data.resolution;
+
+        const qItem = suspensionId ? questionBySuspensionId.get(suspensionId) : undefined;
+        if (qItem) {
+          unresolvedQuestions.delete(suspensionId);
+          qItem.resolutionPayload = ev.data.payload;
+          qItem.status =
+            resolution === 'answered'
+              ? 'answered'
+              : resolution === 'skipped'
+                ? 'skipped'
+                : resolution === 'superseded'
+                  ? 'superseded'
+                  : 'cancelled';
+        }
+
+        const toolItem =
+          (suspensionId ? toolBySuspensionId.get(suspensionId) : undefined) ??
+          (callId ? toolIndex.get(callId) : undefined);
+        if (toolItem) {
+          unresolvedApprovals.delete(toolItem.id);
+          if (
+            resolution === 'approved' ||
+            resolution === 'denied' ||
+            resolution === 'cancelled' ||
+            resolution === 'superseded'
+          ) {
+            toolItem.resolutionStatus = resolution;
+          }
+          if (
+            toolItem.status === 'awaiting_approval' &&
+            (resolution === 'denied' || resolution === 'cancelled' || resolution === 'superseded')
+          ) {
+            toolItem.status = 'error';
+          }
+        }
+        break;
+      }
+
+      case EVENT_TYPES.INTERACTION_CONSUMED: {
+        break;
+      }
+
+      case EVENT_TYPES.GOAL_COMPLETION: {
+        goalCompleted = true;
+        const report: GoalCompletionReport = {
+          seq: ev.seq,
+          summary: ev.data.summary ?? '',
+          evidence: Array.isArray(ev.data.evidence) ? ev.data.evidence : [],
+          reportStatus: ev.data.report_status ?? 'reported',
+        };
+        latestGoalCompletion = report;
+        const turn = ensureTurn();
+        turn.goalCompletion = report;
         break;
       }
 
@@ -715,6 +867,10 @@ export function projectSessionUiState(
           if (agent) target.subagentAgent = agent;
           if (steps !== null) target.subagentSteps = steps;
           if (tokens !== null) target.subagentTokens = tokens;
+          target.subagentStatus =
+            ev.data.status ??
+            (ev.data.timed_out ? 'timed_out' : ev.data.is_error ? 'error' : 'completed');
+          target.subagentTruncated = Boolean(ev.data.truncated);
         }
         break;
       }
@@ -760,12 +916,16 @@ export function projectSessionUiState(
             artifacts: Array.isArray(ev.data.artifacts) ? ev.data.artifacts : [],
             uiDiff: ev.data.ui_diff ?? null,
             citations,
+            suspensionId: null,
             approvalReason: null,
             approvalPermission: null,
+            resolutionStatus: null,
             childSessionId: fallbackChildId,
             subagentAgent: null,
             subagentSteps: null,
             subagentTokens: null,
+            subagentStatus: null,
+            subagentTruncated: false,
             planProposal: null,
           };
           step.toolCalls.push(item);
@@ -902,6 +1062,9 @@ export function projectSessionUiState(
         if (currentTurn) {
           currentTurn.isRunning = false;
           currentTurn.stopReason = lastTurnStoppedReason;
+          currentTurn.outcome = ev.data.outcome ?? null;
+          currentTurn.finishReason = ev.data.finish_reason ?? null;
+          currentTurn.truncated = Boolean(ev.data.truncated);
         }
         break;
       }
@@ -911,9 +1074,12 @@ export function projectSessionUiState(
     }
   }
 
-  // When loading historical conversation-only messages (which exclude low-level turn/end),
-  // reconcile trailing turn running state against authoritative backend session status.
-  if (options.sessionStatus === 'idle' && unresolvedApprovals.size === 0) {
+  // Reconcile trailing turn running state against authoritative backend session status.
+  if (
+    options.sessionStatus === 'idle' &&
+    unresolvedApprovals.size === 0 &&
+    unresolvedQuestions.size === 0
+  ) {
     turnActive = false;
     stopCurrentStepStreaming();
     if (currentTurn && currentTurn.isRunning) {
@@ -929,9 +1095,23 @@ export function projectSessionUiState(
     unresolvedApprovals.size > 0 ? (Array.from(unresolvedApprovals)[0] ?? null) : null;
   const pendingApprovalItem =
     pendingApprovalCallId !== null ? (toolIndex.get(pendingApprovalCallId) ?? null) : null;
+  const pendingApprovalSuspensionId =
+    pendingApprovalItem?.suspensionId ??
+    (options.pendingInteraction &&
+    options.pendingInteraction.kind === 'approval' &&
+    (!pendingApprovalItem || options.pendingInteraction.call_id === pendingApprovalItem.id)
+      ? options.pendingInteraction.suspension_id
+      : null);
   const isPlanPendingApproval = pendingApprovalItem?.name === 'submit_plan';
 
-  if (pendingApprovalCallId !== null) {
+  const pendingQuestionId =
+    unresolvedQuestions.size > 0 ? (Array.from(unresolvedQuestions)[0] ?? null) : null;
+  const pendingQuestionItem =
+    pendingQuestionId !== null ? (questionBySuspensionId.get(pendingQuestionId) ?? null) : null;
+
+  if (pendingQuestionItem !== null) {
+    derivedStatus = 'awaiting_input';
+  } else if (pendingApprovalCallId !== null) {
     derivedStatus = 'awaiting_approval';
   } else if (turnActive) {
     derivedStatus = 'running';
@@ -983,11 +1163,14 @@ export function projectSessionUiState(
     latestSeq,
     canRollback,
     pendingApprovalCallId,
+    pendingApprovalSuspensionId,
     pendingApprovalItem,
+    pendingQuestionItem,
     isPlanPendingApproval,
     planApproved,
     goalProgress,
     goalCompleted,
+    latestGoalCompletion,
     citationsByChunkId,
     activeModel,
     stepCount: stepCounter,

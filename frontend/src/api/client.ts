@@ -1,7 +1,6 @@
 /**
  * Typed REST API client with Cookie auth + Double-Submit CSRF header injection.
- * Aligned with backend V2 routers: auth, configs (profile/settings/providers/extensions),
- * projects (tree + file CRUD), sessions (quick-start/update/read/duplicate/status/turns/trace).
+ * Strictly aligned with frozen backend `main@afeea86`.
  */
 
 import type {
@@ -15,9 +14,6 @@ import type {
   DiscoverModelsRequest,
   DiscoverModelsResponse,
   DuplicateSessionRequest,
-  EvalRunDetailOut,
-  EvalRunListItemOut,
-  EvalTaskTrajectoryOut,
   EventPageResponse,
   ExtensionsOverviewOut,
   ExtensionTokenEstimateOut,
@@ -26,13 +22,19 @@ import type {
   FilePreviewResponse,
   FileRenameRequest,
   FileTreeResponse,
+  FileUpdateRequest,
+  FileUpdateResponse,
+  InterruptResponse,
+  KBIndexRequest,
   KBIndexResponse,
   KBSearchRequest,
   KBSearchResponse,
+  KBStatusResponse,
   LoginRequest,
   LorebookExtensionCreate,
   LorebookExtensionOut,
   LorebookExtensionUpdate,
+  McpConnectionTestOut,
   McpExtensionCreate,
   McpExtensionOut,
   McpExtensionUpdate,
@@ -51,10 +53,6 @@ import type {
   QuotaOut,
   RegisterRequest,
   RollbackResponse,
-  RuntimeConfigCreate,
-  RuntimeConfigKind,
-  RuntimeConfigOut,
-  RuntimeConfigUpdate,
   SessionCreate,
   SessionDetailOut,
   SessionOut,
@@ -63,7 +61,6 @@ import type {
   SkillExtensionCreate,
   SkillExtensionOut,
   SkillExtensionUpdate,
-  SkillsScanResponse,
   StructuredPromptViewOut,
   TurnSummaryOut,
   TurnTraceOut,
@@ -71,7 +68,8 @@ import type {
   UserOut,
   UserPreferencesOut,
   UserSettingsUpdate,
-  InterruptResponse,
+  WebSearchProbeOut,
+  WebSearchProbeRequest,
 } from '@/types/api';
 
 const CSRF_COOKIE_NAME = 'reverie_csrf';
@@ -231,7 +229,7 @@ export function getMeApi(): Promise<UserOut> {
   return apiFetch<UserOut>('/api/auth/me', { skipUnauthorizedRedirect: true });
 }
 
-/* --- Account Profile, Settings & Quota API --- */
+/* --- Account Profile, Settings, Web Search Probe & Quota API --- */
 
 export function updateProfileApi(payload: ProfileUpdate): Promise<UserOut> {
   return apiFetch<UserOut>('/api/account/profile', {
@@ -247,6 +245,15 @@ export function getUserSettingsApi(): Promise<UserPreferencesOut> {
 export function updateUserSettingsApi(payload: UserSettingsUpdate): Promise<UserPreferencesOut> {
   return apiFetch<UserPreferencesOut>('/api/account/settings', {
     method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function testWebSearchProviderApi(
+  payload: WebSearchProbeRequest,
+): Promise<WebSearchProbeOut> {
+  return apiFetch<WebSearchProbeOut>('/api/account/settings/web-search/test', {
+    method: 'POST',
     body: JSON.stringify(payload),
   });
 }
@@ -293,7 +300,7 @@ export function discoverProviderModelsApi(
   });
 }
 
-/* Legacy API key endpoints kept temporarily */
+/* Legacy API key endpoints kept for compatibility */
 export function listApiKeysApi(): Promise<ApiKeyOut[]> {
   return apiFetch<ApiKeyOut[]>('/api/account/api-keys');
 }
@@ -315,7 +322,7 @@ export function deleteApiKeyApi(keyId: string): Promise<void> {
   });
 }
 
-/* --- Projects, Project Tree & Workspace File CRUD API --- */
+/* --- Projects, Project Tree, Workspace Files & Inline Edit API --- */
 
 export function listProjectsApi(): Promise<ProjectOut[]> {
   return apiFetch<ProjectOut[]>('/api/projects');
@@ -352,11 +359,28 @@ export function listProjectFilesApi(projectId: string): Promise<FileTreeResponse
 export function previewProjectFileApi(
   projectId: string,
   filePath: string,
+  full = false,
 ): Promise<FilePreviewResponse> {
   const qs = new URLSearchParams({ path: filePath });
+  if (full) qs.set('full', 'true');
   return apiFetch<FilePreviewResponse>(
     `/api/projects/${encodeURIComponent(projectId)}/files/preview?${qs.toString()}`,
   );
+}
+
+export function updateProjectFileApi(
+  projectId: string,
+  payload: FileUpdateRequest,
+): Promise<FileUpdateResponse> {
+  return apiFetch<FileUpdateResponse>(`/api/projects/${encodeURIComponent(projectId)}/files`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getProjectFileRawUrl(projectId: string, filePath: string): string {
+  const qs = new URLSearchParams({ path: filePath });
+  return `/api/projects/${encodeURIComponent(projectId)}/files/raw?${qs.toString()}`;
 }
 
 export function getProjectFileDownloadUrl(projectId: string, filePath: string): string {
@@ -368,26 +392,20 @@ export function createProjectFileOrDirApi(
   projectId: string,
   payload: FileCreateRequest,
 ): Promise<FileEntry> {
-  return apiFetch<FileEntry>(
-    `/api/projects/${encodeURIComponent(projectId)}/files/create`,
-    {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    },
-  );
+  return apiFetch<FileEntry>(`/api/projects/${encodeURIComponent(projectId)}/files/create`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export function renameProjectFileOrDirApi(
   projectId: string,
   payload: FileRenameRequest,
 ): Promise<FileEntry> {
-  return apiFetch<FileEntry>(
-    `/api/projects/${encodeURIComponent(projectId)}/files/rename`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    },
-  );
+  return apiFetch<FileEntry>(`/api/projects/${encodeURIComponent(projectId)}/files/rename`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
 }
 
 export function uploadProjectFileApi(
@@ -417,6 +435,38 @@ export function deleteProjectFileApi(projectId: string, filePath: string): Promi
   );
 }
 
+/* --- Project Hybrid RAG Knowledge Base API (/api/projects/{pid}/kb/*) --- */
+
+export function getProjectKbStatusApi(projectId: string): Promise<KBStatusResponse> {
+  return apiFetch<KBStatusResponse>(`/api/projects/${encodeURIComponent(projectId)}/kb`);
+}
+
+export function indexProjectKbApi(
+  projectId: string,
+  mode: KBIndexRequest['mode'] = 'incremental',
+): Promise<KBIndexResponse> {
+  return apiFetch<KBIndexResponse>(`/api/projects/${encodeURIComponent(projectId)}/kb/index`, {
+    method: 'POST',
+    body: JSON.stringify({ mode }),
+  });
+}
+
+export function searchProjectKbApi(
+  projectId: string,
+  payload: KBSearchRequest,
+): Promise<KBSearchResponse> {
+  return apiFetch<KBSearchResponse>(`/api/projects/${encodeURIComponent(projectId)}/kb/search`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function clearProjectKbApi(projectId: string): Promise<void> {
+  return apiFetch<void>(`/api/projects/${encodeURIComponent(projectId)}/kb`, {
+    method: 'DELETE',
+  });
+}
+
 /* --- Unified Extensions API (/api/extensions/*) --- */
 
 export function getExtensionsOverviewApi(): Promise<ExtensionsOverviewOut> {
@@ -438,13 +488,10 @@ export function updateSkillExtensionApi(
   skillId: string,
   payload: SkillExtensionUpdate,
 ): Promise<SkillExtensionOut> {
-  return apiFetch<SkillExtensionOut>(
-    `/api/extensions/skills/${encodeURIComponent(skillId)}`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    },
-  );
+  return apiFetch<SkillExtensionOut>(`/api/extensions/skills/${encodeURIComponent(skillId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
 }
 
 export function deleteSkillExtensionApi(skillId: string): Promise<void> {
@@ -476,6 +523,13 @@ export function deleteMcpExtensionApi(mcpId: string): Promise<void> {
   });
 }
 
+export function testMcpExtensionApi(mcpId: string): Promise<McpConnectionTestOut> {
+  return apiFetch<McpConnectionTestOut>(
+    `/api/extensions/mcps/${encodeURIComponent(mcpId)}/test`,
+    { method: 'POST' },
+  );
+}
+
 export function createPresetExtensionApi(
   payload: PresetExtensionCreate,
 ): Promise<PresetExtensionOut> {
@@ -489,13 +543,10 @@ export function updatePresetExtensionApi(
   presetId: string,
   payload: PresetExtensionUpdate,
 ): Promise<PresetExtensionOut> {
-  return apiFetch<PresetExtensionOut>(
-    `/api/extensions/presets/${encodeURIComponent(presetId)}`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    },
-  );
+  return apiFetch<PresetExtensionOut>(`/api/extensions/presets/${encodeURIComponent(presetId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
 }
 
 export function deletePresetExtensionApi(presetId: string): Promise<void> {
@@ -532,7 +583,7 @@ export function deleteLorebookExtensionApi(lorebookId: string): Promise<void> {
   });
 }
 
-/* --- Sessions, Telemetry Status & Turn Trace API --- */
+/* --- Sessions, Telemetry Status, Interactions, Rollback & Turn Trace API --- */
 
 export function listSessionsApi(params?: {
   project_id?: string;
@@ -603,17 +654,20 @@ export function forkSessionApi(sessionId: string, atSeq: number): Promise<Sessio
   );
 }
 
+export function rollbackSessionApi(sessionId: string): Promise<RollbackResponse> {
+  return apiFetch<RollbackResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/rollback`, {
+    method: 'POST',
+  });
+}
+
 export function compactSessionApi(
   sessionId: string,
   payload: CompactRequest = {},
 ): Promise<CompactResponse> {
-  return apiFetch<CompactResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/compact`,
-    {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    },
-  );
+  return apiFetch<CompactResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export function getSessionMessagesApi(
@@ -673,78 +727,5 @@ export function getEventsPageApi(
 export function getPromptViewApi(sessionId: string): Promise<StructuredPromptViewOut> {
   return apiFetch<StructuredPromptViewOut>(
     `/api/sessions/${encodeURIComponent(sessionId)}/prompt-view`,
-  );
-}
-
-/* Legacy stubs retained until Step 4 cleanup */
-export function getProjectArchiveUrl(projectId: string): string {
-  return `/api/projects/${encodeURIComponent(projectId)}/files`;
-}
-export function getProjectArchiveDownloadUrl(projectId: string): string {
-  return getProjectArchiveUrl(projectId);
-}
-export function indexProjectKbApi(projectId: string): Promise<KBIndexResponse> {
-  return apiFetch<KBIndexResponse>(`/api/projects/${encodeURIComponent(projectId)}/kb/index`, {
-    method: 'POST',
-  });
-}
-export function searchProjectKbApi(
-  projectId: string,
-  payload: KBSearchRequest,
-): Promise<KBSearchResponse> {
-  return apiFetch<KBSearchResponse>(`/api/projects/${encodeURIComponent(projectId)}/kb/search`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-}
-export function listRuntimeSkillsApi(): Promise<SkillsScanResponse> {
-  return apiFetch<SkillsScanResponse>('/api/runtime/skills');
-}
-export function listSkillsApi(): Promise<SkillsScanResponse> {
-  return listRuntimeSkillsApi();
-}
-export function listRuntimeConfigsApi(kind?: RuntimeConfigKind): Promise<RuntimeConfigOut[]> {
-  const suffix = kind ? `?kind=${encodeURIComponent(kind)}` : '';
-  return apiFetch<RuntimeConfigOut[]>(`/api/runtime/configs${suffix}`);
-}
-export function createRuntimeConfigApi(payload: RuntimeConfigCreate): Promise<RuntimeConfigOut> {
-  return apiFetch<RuntimeConfigOut>('/api/runtime/configs', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-}
-export function updateRuntimeConfigApi(
-  configId: string,
-  payload: RuntimeConfigUpdate,
-): Promise<RuntimeConfigOut> {
-  return apiFetch<RuntimeConfigOut>(`/api/runtime/configs/${encodeURIComponent(configId)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(payload),
-  });
-}
-export function deleteRuntimeConfigApi(configId: string): Promise<void> {
-  return apiFetch<void>(`/api/runtime/configs/${encodeURIComponent(configId)}`, {
-    method: 'DELETE',
-  });
-}
-export function rollbackSessionApi(sessionId: string): Promise<RollbackResponse> {
-  return apiFetch<RollbackResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/rollback`, {
-    method: 'POST',
-  });
-}
-
-/* Optional Offline Eval Dashboard API (when REVERIE_ENABLE_EVAL_API=true) */
-export function listEvalRunsApi(): Promise<EvalRunListItemOut[]> {
-  return apiFetch<EvalRunListItemOut[]>('/api/eval/runs');
-}
-export function getEvalRunApi(runId: string): Promise<EvalRunDetailOut> {
-  return apiFetch<EvalRunDetailOut>(`/api/eval/runs/${encodeURIComponent(runId)}`);
-}
-export function getEvalTaskTrajectoryApi(
-  runId: string,
-  taskId: string,
-): Promise<EvalTaskTrajectoryOut> {
-  return apiFetch<EvalTaskTrajectoryOut>(
-    `/api/eval/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}`,
   );
 }

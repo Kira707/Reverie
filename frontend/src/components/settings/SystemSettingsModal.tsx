@@ -22,6 +22,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { testWebSearchProviderApi } from '@/api/client';
 import { UserAvatar } from '@/components/common/UserAvatar';
 import { useAuthStore } from '@/stores/authStore';
 import { useExtensionStore } from '@/stores/extensionStore';
@@ -30,10 +31,12 @@ import { useSessionStore } from '@/stores/sessionStore';
 import { useUiStore } from '@/stores/uiStore';
 import type {
   DiscoveredModelOut,
+  ModelCapabilityOverride,
   ProviderOut,
   ProviderProtocol,
   ThemePreference,
   ThinkingEffort,
+  WebSearchProvider,
 } from '@/types/api';
 import type { SettingsSection } from '@/types/ui';
 
@@ -103,6 +106,7 @@ export function SystemSettingsModal() {
     apiKey: string;
     maskedKey: string | null;
     enabledModels: string[];
+    modelCapabilities: Record<string, ModelCapabilityOverride>;
     isActive: boolean;
   } | null>(null);
   const [showKey, setShowKey] = useState(false);
@@ -117,17 +121,47 @@ export function SystemSettingsModal() {
   const [savingProvider, setSavingProvider] = useState(false);
   const [providerFormError, setProviderFormError] = useState<string | null>(null);
 
+  // Agent settings: nullable max_steps + Web Search configuration
+  const [maxStepsDraft, setMaxStepsDraft] = useState('');
+  const [searxngUrlDraft, setSearxngUrlDraft] = useState('');
+  const [bochaKeyDraft, setBochaKeyDraft] = useState('');
+  const [tavilyKeyDraft, setTavilyKeyDraft] = useState('');
+  const [exaKeyDraft, setExaKeyDraft] = useState('');
+  const [savingWebSearch, setSavingWebSearch] = useState(false);
+  const [probingProvider, setProbingProvider] = useState<WebSearchProvider | null>(null);
+  const [probeResult, setProbeResult] = useState<{
+    provider: WebSearchProvider;
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
   useEffect(() => {
     if (!settingsModalOpen) return;
     setDisplayName(user?.display_name || user?.username || '');
     setAvatarUrl(user?.avatar_url || '');
+    setMaxStepsDraft(
+      user?.preferences?.max_steps != null ? String(user.preferences.max_steps) : '',
+    );
+    setSearxngUrlDraft(user?.preferences?.searxng_url ?? '');
+    setBochaKeyDraft('');
+    setTavilyKeyDraft('');
+    setExaKeyDraft('');
+    setProbeResult(null);
     setAddStepOneOpen(false);
     setEditingProvider(null);
     setProviderFormError(null);
     setDiscoverStatus(null);
     setDiscoveredModels([]);
     void refreshProviders();
-  }, [settingsModalOpen, user?.display_name, user?.username, user?.avatar_url, refreshProviders]);
+  }, [
+    settingsModalOpen,
+    user?.display_name,
+    user?.username,
+    user?.avatar_url,
+    user?.preferences?.max_steps,
+    user?.preferences?.searxng_url,
+    refreshProviders,
+  ]);
 
   useEffect(() => {
     if (!settingsModalOpen) return;
@@ -220,6 +254,7 @@ export function SystemSettingsModal() {
       apiKey: '',
       maskedKey: null,
       enabledModels: [],
+      modelCapabilities: {},
       isActive: true,
     });
   };
@@ -240,8 +275,103 @@ export function SystemSettingsModal() {
       apiKey: '',
       maskedKey: p.masked_key,
       enabledModels: [...p.enabled_models],
+      modelCapabilities: { ...(p.model_capabilities ?? {}) },
       isActive: p.is_active,
     });
+  };
+
+  const updateModelCapability = (
+    modelId: string,
+    field: keyof ModelCapabilityOverride,
+    rawVal: string,
+  ) => {
+    setEditingProvider((prev) => {
+      if (!prev) return prev;
+      const trimmed = rawVal.trim();
+      const parsed = trimmed ? Number.parseInt(trimmed, 10) : undefined;
+      const current = { ...(prev.modelCapabilities[modelId] ?? {}) };
+      if (parsed && Number.isFinite(parsed) && parsed > 0) {
+        current[field] = parsed;
+      } else {
+        delete current[field];
+      }
+      const nextCaps = { ...prev.modelCapabilities };
+      if (Object.keys(current).length > 0) {
+        nextCaps[modelId] = current;
+      } else {
+        delete nextCaps[modelId];
+      }
+      return { ...prev, modelCapabilities: nextCaps };
+    });
+  };
+
+  const handleCommitMaxSteps = async () => {
+    const trimmed = maxStepsDraft.trim();
+    if (!trimmed) {
+      await updateSettings({ max_steps: null });
+      return;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      showToast('最大步数请留空（无限制）或输入正整数', 'error');
+      return;
+    }
+    await updateSettings({ max_steps: parsed });
+  };
+
+  const handleSaveWebSearch = async () => {
+    setSavingWebSearch(true);
+    try {
+      const payload: Record<string, string | null | undefined> = {
+        searxng_url: searxngUrlDraft.trim() || null,
+      };
+      if (bochaKeyDraft.trim()) payload.bocha_api_key = bochaKeyDraft.trim();
+      if (tavilyKeyDraft.trim()) payload.tavily_api_key = tavilyKeyDraft.trim();
+      if (exaKeyDraft.trim()) payload.exa_api_key = exaKeyDraft.trim();
+      await updateSettings(payload);
+      setBochaKeyDraft('');
+      setTavilyKeyDraft('');
+      setExaKeyDraft('');
+      showToast('联网搜索配置已保存', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '保存搜索配置失败', 'error');
+    } finally {
+      setSavingWebSearch(false);
+    }
+  };
+
+  const handleClearSearchKey = async (
+    field: 'bocha_api_key' | 'tavily_api_key' | 'exa_api_key',
+  ) => {
+    try {
+      await updateSettings({ [field]: null });
+      showToast('已清除密钥', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '清除密钥失败', 'error');
+    }
+  };
+
+  const handleProbeWebSearch = async (provider: WebSearchProvider) => {
+    setProbingProvider(provider);
+    setProbeResult(null);
+    try {
+      const res = await testWebSearchProviderApi({ provider });
+      setProbeResult({
+        provider,
+        ok: res.reachable,
+        message: res.reachable
+          ? `${provider} 连接正常（${res.status}）`
+          : `${provider} 不可用（${res.status}）`,
+      });
+    } catch (err) {
+      setProbeResult({
+        provider,
+        ok: false,
+        message: err instanceof Error ? err.message : `${provider} 测试失败`,
+      });
+    } finally {
+      setProbingProvider(null);
+    }
   };
 
   const handleDiscoverModels = async () => {
@@ -338,6 +468,7 @@ export function SystemSettingsModal() {
           base_url: editingProvider.baseUrl.trim(),
           api_key: editingProvider.apiKey.trim() || undefined,
           enabled_models: editingProvider.enabledModels,
+          model_capabilities: editingProvider.modelCapabilities,
           is_active: editingProvider.isActive,
         });
         showToast('已更新模型服务配置', 'success');
@@ -348,6 +479,7 @@ export function SystemSettingsModal() {
           base_url: editingProvider.baseUrl.trim(),
           api_key: editingProvider.apiKey.trim(),
           enabled_models: editingProvider.enabledModels,
+          model_capabilities: editingProvider.modelCapabilities,
           is_active: editingProvider.isActive,
         });
         showToast(`已添加模型服务「${editingProvider.name.trim()}」`, 'success');
@@ -616,24 +748,146 @@ export function SystemSettingsModal() {
                   <div>
                     <div className="text-[13.5px] font-medium">单轮最大执行步数</div>
                     <div className="text-[12px]" style={{ color: 'var(--fg-muted)' }}>
-                      限制单次任务中工具调用与多步推理的最大轮次（1–100）
+                      留空表示无限制，由任务自然收敛或外部预算控制
                     </div>
                   </div>
                   <input
                     type="number"
                     min={1}
-                    max={100}
-                    value={prefs?.max_steps ?? 20}
-                    onChange={(e) => {
-                      const val = Math.max(
-                        1,
-                        Math.min(100, Number.parseInt(e.target.value, 10) || 20),
-                      );
-                      void updateSettings({ max_steps: val });
+                    data-testid="settings-max-steps-input"
+                    value={maxStepsDraft}
+                    placeholder="无限制"
+                    onChange={(e) => setMaxStepsDraft(e.target.value)}
+                    onBlur={() => void handleCommitMaxSteps()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleCommitMaxSteps();
                     }}
-                    className="tabular-nums h-9 w-20 rounded-[10px] px-3 text-right text-[13px] outline-none"
+                    className="tabular-nums h-9 w-24 rounded-[10px] px-3 text-right text-[13px] outline-none"
                     style={{ backgroundColor: 'var(--bg-subtle)' }}
                   />
+                </div>
+
+                {/* Web Search Providers */}
+                <div
+                  className="space-y-3 rounded-[14px] p-4"
+                  style={{
+                    backgroundColor: 'var(--bg-rail)',
+                    borderTop: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-[13.5px] font-medium">联网搜索引擎</div>
+                      <div className="text-[11.5px]" style={{ color: 'var(--fg-muted)' }}>
+                        配置个人 SearXNG 或 Bocha / Tavily / Exa 密钥（安全只写存储）
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={savingWebSearch}
+                      onClick={() => void handleSaveWebSearch()}
+                      className="h-8 rounded-[8px] px-3 text-[12px] font-medium text-white disabled:opacity-50"
+                      style={{ backgroundColor: 'var(--accent-cobalt-solid)' }}
+                    >
+                      {savingWebSearch ? '保存中…' : '保存搜索配置'}
+                    </button>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2">
+                      <span className="w-20 shrink-0 text-[12px]" style={{ color: 'var(--fg-secondary)' }}>
+                        SearXNG
+                      </span>
+                      <input
+                        type="url"
+                        value={searxngUrlDraft}
+                        onChange={(e) => setSearxngUrlDraft(e.target.value)}
+                        placeholder="https://searx.example.com"
+                        className="h-8 flex-1 rounded-[8px] px-2.5 font-mono text-[12px] outline-none"
+                        style={{ backgroundColor: 'var(--bg-surface)' }}
+                      />
+                      <button
+                        type="button"
+                        disabled={probingProvider === 'searxng'}
+                        onClick={() => void handleProbeWebSearch('searxng')}
+                        className="h-8 shrink-0 rounded-[8px] px-2.5 text-[11.5px] transition-colors hover:bg-[var(--hover-wash-strong)]"
+                        style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--fg-secondary)' }}
+                      >
+                        {probingProvider === 'searxng' ? '测试中…' : '测试'}
+                      </button>
+                    </div>
+
+                    {(
+                      [
+                        {
+                          id: 'bocha' as const,
+                          label: 'Bocha',
+                          field: 'bocha_api_key' as const,
+                          value: bochaKeyDraft,
+                          setValue: setBochaKeyDraft,
+                        },
+                        {
+                          id: 'tavily' as const,
+                          label: 'Tavily',
+                          field: 'tavily_api_key' as const,
+                          value: tavilyKeyDraft,
+                          setValue: setTavilyKeyDraft,
+                        },
+                        {
+                          id: 'exa' as const,
+                          label: 'Exa',
+                          field: 'exa_api_key' as const,
+                          value: exaKeyDraft,
+                          setValue: setExaKeyDraft,
+                        },
+                      ] as const
+                    ).map((item) => (
+                      <div key={item.id} className="flex items-center gap-2">
+                        <span className="w-20 shrink-0 text-[12px]" style={{ color: 'var(--fg-secondary)' }}>
+                          {item.label}
+                        </span>
+                        <input
+                          type="password"
+                          value={item.value}
+                          onChange={(e) => item.setValue(e.target.value)}
+                          placeholder={`输入 ${item.label} API Key（留空保持不变）`}
+                          className="h-8 flex-1 rounded-[8px] px-2.5 font-mono text-[12px] outline-none"
+                          style={{ backgroundColor: 'var(--bg-surface)' }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleClearSearchKey(item.field)}
+                          className="h-8 shrink-0 rounded-[8px] px-2 text-[11.5px] hover:bg-[var(--hover-wash)]"
+                          style={{ color: 'var(--accent-coral-solid)' }}
+                        >
+                          清除
+                        </button>
+                        <button
+                          type="button"
+                          disabled={probingProvider === item.id}
+                          onClick={() => void handleProbeWebSearch(item.id)}
+                          className="h-8 shrink-0 rounded-[8px] px-2.5 text-[11.5px] transition-colors hover:bg-[var(--hover-wash-strong)]"
+                          style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--fg-secondary)' }}
+                        >
+                          {probingProvider === item.id ? '测试中…' : '测试'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  {probeResult && (
+                    <div
+                      className="flex items-center gap-1.5 text-[12px]"
+                      style={{
+                        color: probeResult.ok
+                          ? 'var(--accent-emerald-solid)'
+                          : 'var(--accent-coral-solid)',
+                      }}
+                    >
+                      {probeResult.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                      <span>{probeResult.message}</span>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -819,28 +1073,93 @@ export function SystemSettingsModal() {
 
                       {/* Selected Enabled Model Chips */}
                       {editingProvider.enabledModels.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {editingProvider.enabledModels.map((m) => (
-                            <span
-                              key={m}
-                              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-mono text-[11.5px]"
-                              style={{
-                                backgroundColor: 'var(--bg-surface)',
-                                color: 'var(--fg-primary)',
-                                boxShadow: 'var(--shadow-card)',
-                              }}
-                            >
-                              <span>{m}</span>
-                              <button
-                                type="button"
-                                onClick={() => toggleModelEnabled(m)}
-                                className="rounded-full p-0.5 hover:bg-[var(--hover-wash)]"
-                                style={{ color: 'var(--fg-muted)' }}
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap gap-1.5">
+                            {editingProvider.enabledModels.map((m) => (
+                              <span
+                                key={m}
+                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-mono text-[11.5px]"
+                                style={{
+                                  backgroundColor: 'var(--bg-surface)',
+                                  color: 'var(--fg-primary)',
+                                  boxShadow: 'var(--shadow-card)',
+                                }}
                               >
-                                <X size={11} />
-                              </button>
-                            </span>
-                          ))}
+                                <span>{m}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleModelEnabled(m)}
+                                  className="rounded-full p-0.5 hover:bg-[var(--hover-wash)]"
+                                  style={{ color: 'var(--fg-muted)' }}
+                                >
+                                  <X size={11} />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+
+                          {/* Optional per-model capability overrides (context_window / soft compact / max output) */}
+                          <details className="rounded-[10px] px-3 py-2" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                            <summary
+                              className="cursor-pointer select-none text-[11.5px] font-medium"
+                              style={{ color: 'var(--fg-secondary)' }}
+                            >
+                              高级：自定义模型上下文窗口与压缩阈值（可选）
+                            </summary>
+                            <div className="mt-2.5 space-y-2">
+                              {editingProvider.enabledModels.map((m) => {
+                                const cap = editingProvider.modelCapabilities[m] ?? {};
+                                return (
+                                  <div
+                                    key={m}
+                                    className="grid grid-cols-1 gap-1.5 rounded-[8px] p-2 sm:grid-cols-4 sm:items-center"
+                                    style={{ backgroundColor: 'var(--bg-rail)' }}
+                                  >
+                                    <span className="truncate font-mono text-[11.5px]" title={m}>
+                                      {m}
+                                    </span>
+                                    <input
+                                      type="number"
+                                      min={1024}
+                                      placeholder="上下文窗口 (如 1000000)"
+                                      value={cap.context_window ?? ''}
+                                      onChange={(e) =>
+                                        updateModelCapability(m, 'context_window', e.target.value)
+                                      }
+                                      className="tabular-nums h-7 rounded-[6px] px-2 text-[11.5px] outline-none"
+                                      style={{ backgroundColor: 'var(--bg-surface)' }}
+                                    />
+                                    <input
+                                      type="number"
+                                      min={1024}
+                                      placeholder="软压缩阈值 (如 256000)"
+                                      value={cap.auto_compact_soft_tokens ?? ''}
+                                      onChange={(e) =>
+                                        updateModelCapability(
+                                          m,
+                                          'auto_compact_soft_tokens',
+                                          e.target.value,
+                                        )
+                                      }
+                                      className="tabular-nums h-7 rounded-[6px] px-2 text-[11.5px] outline-none"
+                                      style={{ backgroundColor: 'var(--bg-surface)' }}
+                                    />
+                                    <input
+                                      type="number"
+                                      min={256}
+                                      placeholder="最大输出 (如 32768)"
+                                      value={cap.max_output_tokens ?? ''}
+                                      onChange={(e) =>
+                                        updateModelCapability(m, 'max_output_tokens', e.target.value)
+                                      }
+                                      className="tabular-nums h-7 rounded-[6px] px-2 text-[11.5px] outline-none"
+                                      style={{ backgroundColor: 'var(--bg-surface)' }}
+                                    />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </details>
                         </div>
                       )}
 

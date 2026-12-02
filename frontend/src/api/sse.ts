@@ -1,15 +1,29 @@
 /**
- * Fetch-based SSE parser with 15s keepalive watchdog, AbortController support,
- * quick-start header discovery (X-Session-Id / X-Project-Id),
- * and automatic gapless GET /stream?after_seq={n} reconnect on transient network drops.
+ * Channel 1 — Session Event SSE parser with:
+ * - 15s keepalive watchdog & AbortController cancellation
+ * - quick-start header discovery (X-Session-Id / X-Project-Id)
+ * - seq continuity gap self-healing via GET /events/page?conversation_only=false
+ * - unified interaction resolution via POST /interactions/{suspension_id}/resolve
+ * - automatic gapless GET /stream?after_seq={n} reconnect on transient network drops
  */
 
-import type { ApprovalRequest, QuickStartRequest, SendMessageRequest } from '@/types/api';
+import type {
+  ApprovalRequest,
+  QuickStartRequest,
+  ResolveInteractionRequest,
+  SendMessageRequest,
+} from '@/types/api';
 import type { SessionEvent } from '@/types/events';
-import { getActiveCsrfToken, parseErrorResponse, ReverieApiError } from './client';
+import {
+  getActiveCsrfToken,
+  getEventsPageApi,
+  parseErrorResponse,
+  ReverieApiError,
+} from './client';
 
 const HEARTBEAT_WATCHDOG_MS = 45_000;
 const MAX_RECONNECT_ATTEMPTS = 4;
+const MAX_GAP_FILL_PAGES = 10;
 
 export interface StreamHandlers {
   onEvent: (event: SessionEvent) => void;
@@ -25,7 +39,38 @@ interface SingleStreamResult {
   resolvedSessionId: string | null;
 }
 
+async function backfillSeqGap(
+  sessionId: string,
+  afterSeq: number,
+  targetSeq: number,
+  onEvent: (event: SessionEvent) => void,
+  signal?: AbortSignal,
+): Promise<number> {
+  let cursor = afterSeq;
+  for (let pageIdx = 0; pageIdx < MAX_GAP_FILL_PAGES; pageIdx += 1) {
+    if (signal?.aborted || cursor >= targetSeq - 1) break;
+    const page = await getEventsPageApi(sessionId, {
+      after: cursor,
+      limit: 200,
+      conversation_only: false,
+    });
+    if (!page.events.length) break;
+    const ordered = [...page.events].sort((a, b) => a.seq - b.seq);
+    let progressed = false;
+    for (const ev of ordered) {
+      if (ev.seq <= cursor) continue;
+      if (ev.seq >= targetSeq) break;
+      cursor = ev.seq;
+      progressed = true;
+      onEvent(ev);
+    }
+    if (!progressed || !page.has_more) break;
+  }
+  return cursor;
+}
+
 async function consumeSingleSseStream(
+  knownSessionId: string | null,
   url: string,
   init: RequestInit,
   initialLastSeq: number,
@@ -60,6 +105,7 @@ async function consumeSingleSseStream(
 
   const headerSessionId = res.headers.get('X-Session-Id');
   const headerProjectId = res.headers.get('X-Project-Id');
+  let activeSessionId = headerSessionId || knownSessionId;
   if (headerSessionId) {
     handlers.onSessionResolved?.({
       sessionId: headerSessionId,
@@ -126,7 +172,30 @@ async function consumeSingleSseStream(
         }
 
         const parsed = JSON.parse(payload) as SessionEvent;
+        if (
+          parsed.type === 'session/start' &&
+          !activeSessionId &&
+          parsed.data.session &&
+          typeof parsed.data.session.id === 'string'
+        ) {
+          activeSessionId = parsed.data.session.id;
+        }
+
         if (typeof parsed.seq === 'number' && parsed.seq > lastSeq) {
+          // ISS-FB07: Self-heal any non-contiguous seq gap via full events page before applying current event
+          if (lastSeq >= 0 && parsed.seq > lastSeq + 1 && activeSessionId) {
+            try {
+              lastSeq = await backfillSeqGap(
+                activeSessionId,
+                lastSeq,
+                parsed.seq,
+                handlers.onEvent,
+                signal,
+              );
+            } catch {
+              // Proceed with live stream if gap backfill transiently fails
+            }
+          }
           lastSeq = parsed.seq;
           handlers.onEvent(parsed);
         }
@@ -147,7 +216,7 @@ async function consumeSingleSseStream(
     }
   }
 
-  return { sawDone, lastSeq, resolvedSessionId: headerSessionId };
+  return { sawDone, lastSeq, resolvedSessionId: activeSessionId };
 }
 
 function isAbortError(err: unknown): boolean {
@@ -196,7 +265,14 @@ async function runWithGaplessReconnect(
     const init: RequestInit = isInitial ? initialInit : { method: 'GET' };
 
     try {
-      const result = await consumeSingleSseStream(url, init, cursorSeq, handlers, signal);
+      const result = await consumeSingleSseStream(
+        sessionId,
+        url,
+        init,
+        cursorSeq,
+        handlers,
+        signal,
+      );
       if (result.resolvedSessionId) {
         sessionId = result.resolvedSessionId;
       }
@@ -277,6 +353,27 @@ export function streamReconnectSession(
     sessionId,
     `/api/sessions/${encodeURIComponent(sessionId)}/stream?after_seq=${afterSeq}`,
     { method: 'GET' },
+    afterSeq,
+    handlers,
+    signal,
+  );
+}
+
+export function streamResolveInteraction(
+  sessionId: string,
+  suspensionId: string,
+  payload: ResolveInteractionRequest,
+  afterSeq: number,
+  handlers: StreamHandlers,
+  signal?: AbortSignal,
+): Promise<number> {
+  return runWithGaplessReconnect(
+    sessionId,
+    `/api/sessions/${encodeURIComponent(sessionId)}/interactions/${encodeURIComponent(suspensionId)}/resolve`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
     afterSeq,
     handlers,
     signal,

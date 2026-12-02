@@ -1,13 +1,14 @@
 import { create } from 'zustand';
 import {
+  ReverieApiError,
   compactSessionApi,
   createSessionApi,
   deleteSessionApi,
   duplicateSessionApi,
   forkSessionApi,
+  getEventsPageApi,
   getPromptViewApi,
   getSessionDetailApi,
-  getSessionMessagesApi,
   getSessionStatusApi,
   interruptSessionApi,
   listSessionTurnsApi,
@@ -19,16 +20,20 @@ import {
 import {
   streamQuickStartSession,
   streamReconnectSession,
+  streamResolveInteraction,
   streamSendMessage,
   streamSubmitApproval,
 } from '@/api/sse';
+import type { SessionStatusChangedPayload } from '@/api/userEvents';
 import { mergeSortedEvents } from '@/core/eventProjector';
 import { StreamBatcher } from '@/core/streamBatcher';
 import type {
+  ApprovalMode,
   CompactResponse,
   ExecutionMode,
   GoalContractPayload,
   QuickStartRequest,
+  ResolveInteractionRequest,
   SendMessageRequest,
   SessionCreate,
   SessionDetailOut,
@@ -48,8 +53,8 @@ import { useUiStore } from './uiStore';
 const DEFAULT_GOAL_CONTRACT: GoalContractPayload = {
   objective: '',
   acceptance_criteria: [],
-  max_steps: 20,
-  max_cost_usd: 1.0,
+  max_steps: null,
+  max_cost_usd: null,
   max_consecutive_errors: 3,
 };
 
@@ -81,6 +86,7 @@ interface SessionState {
   selectedProviderId: string;
   selectedModelId: string;
   thinkingEffort: ThinkingEffort;
+  approvalMode: ApprovalMode;
   goalContract: GoalContractPayload;
 
   /* Legacy fields retained during transitional compilation */
@@ -94,6 +100,7 @@ interface SessionState {
   removePendingAttachment: (pathOrName: string) => void;
   setSelectedModel: (providerId: string, modelId: string) => void;
   setThinkingEffort: (effort: ThinkingEffort) => void;
+  setApprovalMode: (mode: ApprovalMode) => void;
   setGoalContract: (patch: Partial<GoalContractPayload>) => void;
 
   /* Legacy setters retained during transitional compilation */
@@ -110,13 +117,23 @@ interface SessionState {
   duplicateSession: (sessionId: string, title?: string) => Promise<SessionOut>;
   markSessionRead: (sessionId: string) => Promise<void>;
   deleteSession: (sessionId: string) => Promise<void>;
+  syncActiveSessionFromUserEvent: (payload: SessionStatusChangedPayload) => void;
 
   sendMessage: (
     content: string,
     opts?: { projectId?: string | null; modeOverride?: ExecutionMode },
   ) => Promise<void>;
   interruptActiveTurn: () => Promise<void>;
-  submitApproval: (callId: string, approved: boolean, reason?: string) => Promise<void>;
+  resolveInteraction: (
+    suspensionId: string,
+    payload: ResolveInteractionRequest,
+  ) => Promise<void>;
+  submitApproval: (
+    callId: string,
+    approved: boolean,
+    reason?: string,
+    suspensionId?: string | null,
+  ) => Promise<void>;
   forkAtSeq: (atSeq: number) => Promise<SessionOut | null>;
   rollbackLastTurn: () => Promise<void>;
   compactSession: (keepHint?: string) => Promise<CompactResponse | null>;
@@ -147,6 +164,7 @@ function resolveDefaultSelection(): {
   providerId: string;
   modelId: string;
   thinkingEffort: ThinkingEffort;
+  approvalMode: ApprovalMode;
 } {
   const { user, providers } = useAuthStore.getState();
   const prefs = user?.preferences;
@@ -158,11 +176,33 @@ function resolveDefaultSelection(): {
   const providerId = provider?.id ?? 'platform';
   const preferredModel = prefs?.default_model_id || '';
   const modelId =
-    preferredModel && (!provider || provider.enabled_models.length === 0 || provider.enabled_models.includes(preferredModel))
+    preferredModel &&
+    (!provider || provider.enabled_models.length === 0 || provider.enabled_models.includes(preferredModel))
       ? preferredModel
       : provider?.enabled_models[0] ?? '';
   const effort = prefs?.default_thinking_effort ?? 'medium';
-  return { providerId, modelId, thinkingEffort: effort };
+  let approvalMode: ApprovalMode = 'auto_edit';
+  if (prefs?.auto_approve_exec) {
+    approvalMode = 'auto_all';
+  } else if (prefs && prefs.auto_approve_writes === false) {
+    approvalMode = 'confirm_mutations';
+  }
+  return { providerId, modelId, thinkingEffort: effort, approvalMode };
+}
+
+function formatApiErrorFeedback(err: unknown, fallback: string): string {
+  if (err instanceof ReverieApiError) {
+    if (err.status === 409) {
+      if (err.code === 'stale_interaction') return '该确认请求已被处理或已过期，已自动刷新状态';
+      if (err.code === 'resource_draining') return '当前资源正在安全收尾，请稍后再试';
+      if (err.code === 'turn_active') return '当前会话仍有执行中的任务，请稍候或先中止';
+    }
+    if (err.status === 402 || err.status === 429 || err.code === 'quota_exceeded') {
+      return err.message || '账号额度已用尽或达到限流，请检查配额设置';
+    }
+    return err.message || fallback;
+  }
+  return err instanceof Error ? err.message : fallback;
 }
 
 export const useSessionStore = create<SessionState>((set, get) => {
@@ -183,9 +223,10 @@ export const useSessionStore = create<SessionState>((set, get) => {
           }
         }
         if (
-          ev.type === 'tool/result' &&
-          ev.data.name === 'complete_goal' &&
-          !ev.data.is_error
+          ev.type === 'goal/completion' ||
+          (ev.type === 'tool/result' &&
+            ev.data.name === 'complete_goal' &&
+            !ev.data.is_error)
         ) {
           goalJustCompleted = true;
         }
@@ -216,7 +257,10 @@ export const useSessionStore = create<SessionState>((set, get) => {
     set({ isStreaming: false, reconnectingAttempt: 0 });
     const detail = await getSessionDetailApi(sessionId).catch(() => null);
     if (detail && get().activeSessionId === sessionId) {
-      set({ activeSessionDetail: detail });
+      set({
+        activeSessionDetail: detail,
+        approvalMode: detail.approval_mode ?? get().approvalMode,
+      });
       useProjectStore.getState().upsertSessionInTree(detail);
       void useProjectStore.getState().fetchFiles(detail.project_id);
       if (detail.has_unread) {
@@ -256,6 +300,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     selectedProviderId: 'platform',
     selectedModelId: '',
     thinkingEffort: 'medium',
+    approvalMode: 'auto_edit',
     goalContract: { ...DEFAULT_GOAL_CONTRACT },
 
     selectedApiKeyId: null,
@@ -285,6 +330,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
         })
           .then((updated) => {
             useProjectStore.getState().upsertSessionInTree(updated);
+            void get().refreshSessionStatus(activeId);
           })
           .catch(() => undefined);
       }
@@ -302,6 +348,27 @@ export const useSessionStore = create<SessionState>((set, get) => {
             useProjectStore.getState().upsertSessionInTree(updated);
           })
           .catch(() => undefined);
+      }
+    },
+
+    setApprovalMode: (approvalMode) => {
+      set({ approvalMode });
+      const activeId = get().activeSessionId;
+      if (activeId) {
+        void updateSessionApi(activeId, { approval_mode: approvalMode })
+          .then((updated) => {
+            useProjectStore.getState().upsertSessionInTree(updated);
+            set((s) => ({
+              activeSessionDetail:
+                s.activeSessionDetail && s.activeSessionDetail.id === activeId
+                  ? { ...s.activeSessionDetail, approval_mode: updated.approval_mode }
+                  : s.activeSessionDetail,
+            }));
+            void get().refreshSessionStatus(activeId);
+          })
+          .catch((err) => {
+            useUiStore.getState().showToast(formatApiErrorFeedback(err, '更新审批策略失败'), 'error');
+          });
       }
     },
 
@@ -335,6 +402,8 @@ export const useSessionStore = create<SessionState>((set, get) => {
         selectedProviderId: defaults.providerId,
         selectedModelId: defaults.modelId,
         thinkingEffort: defaults.thinkingEffort,
+        approvalMode: defaults.approvalMode,
+        goalContract: { ...DEFAULT_GOAL_CONTRACT },
       });
     },
 
@@ -371,7 +440,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
       try {
         const [detail, page] = await Promise.all([
           getSessionDetailApi(sessionId),
-          getSessionMessagesApi(sessionId, { limit: 200 }),
+          getEventsPageApi(sessionId, { limit: 200, conversation_only: false }),
         ]);
 
         if (get().activeSessionId !== sessionId) return;
@@ -384,6 +453,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
         const providerId = detail.provider_id || defaults.providerId;
         const modelId = detail.model_id || defaults.modelId;
         const effort: ThinkingEffort = detail.thinking_effort ?? defaults.thinkingEffort;
+        const approvalMode: ApprovalMode = detail.approval_mode ?? defaults.approvalMode;
 
         const rawOverrides = detail.model_overrides_json ?? {};
         const restoredContract =
@@ -403,6 +473,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
           selectedProviderId: providerId,
           selectedModelId: modelId,
           thinkingEffort: effort,
+          approvalMode,
           goalContract: restoredContract,
           loadingSession: false,
         });
@@ -434,7 +505,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
             .catch((err) => {
               if (get().activeSessionId === sessionId) {
                 set({
-                  streamError: err instanceof Error ? err.message : '流式连接中断',
+                  streamError: formatApiErrorFeedback(err, '流式连接中断'),
                 });
               }
             })
@@ -446,7 +517,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
         if (get().activeSessionId === sessionId) {
           set({
             loadingSession: false,
-            streamError: err instanceof Error ? err.message : '加载会话失败',
+            streamError: formatApiErrorFeedback(err, '加载会话失败'),
           });
         }
       }
@@ -459,6 +530,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
         provider_id: payload.provider_id ?? get().selectedProviderId ?? defaults.providerId,
         model_id: payload.model_id ?? (get().selectedModelId || defaults.modelId || undefined),
         thinking_effort: payload.thinking_effort ?? get().thinkingEffort,
+        approval_mode: payload.approval_mode ?? get().approvalMode,
       });
       useProjectStore.getState().upsertSessionInTree(created);
       set((s) => ({ sessions: [created, ...s.sessions] }));
@@ -517,6 +589,31 @@ export const useSessionStore = create<SessionState>((set, get) => {
       }
     },
 
+    syncActiveSessionFromUserEvent: (payload) => {
+      if (get().activeSessionId !== payload.session_id) return;
+      if (payload.op === 'delete') {
+        get().enterWelcomeMode();
+        return;
+      }
+      set((s) => ({
+        activeSessionDetail: s.activeSessionDetail
+          ? {
+              ...s.activeSessionDetail,
+              status: payload.status,
+              task_state: payload.task_state,
+              has_unread: payload.has_unread,
+              updated_at: payload.updated_at || s.activeSessionDetail.updated_at,
+            }
+          : null,
+      }));
+      if (!get().isStreaming) {
+        void get().refreshSessionStatus(payload.session_id);
+        if (payload.has_unread && payload.status === 'idle') {
+          void get().markSessionRead(payload.session_id);
+        }
+      }
+    },
+
     sendMessage: async (content, opts) => {
       const trimmed = content.trim();
       if (!trimmed || get().isStreaming) return;
@@ -528,12 +625,14 @@ export const useSessionStore = create<SessionState>((set, get) => {
       const providerId = get().selectedProviderId || defaults.providerId;
       const modelId = get().selectedModelId || defaults.modelId;
       const effort = get().thinkingEffort;
+      const approvalMode = get().approvalMode;
       const goalContract = get().goalContract;
 
       const basePayload: SendMessageRequest = {
         content: trimmed,
         attachments: attachments.length > 0 ? attachments : undefined,
         mode,
+        approval_mode: approvalMode,
         provider_id: providerId || 'platform',
         model_id: modelId || undefined,
         thinking_effort: effort,
@@ -557,7 +656,6 @@ export const useSessionStore = create<SessionState>((set, get) => {
         streamError: null,
       });
 
-      // Welcome-page Quick-Start flow: auto-creates session in default folder and streams immediately.
       if (!currentSessionId) {
         let resolvedId: string | null = null;
         const batcher = createSessionBatcher(() => resolvedId);
@@ -594,7 +692,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
             controller.signal,
           );
         } catch (err) {
-          const message = err instanceof Error ? err.message : '发送消息失败';
+          const message = formatApiErrorFeedback(err, '发送消息失败');
           set({ streamError: message });
           useUiStore.getState().showToast(message, 'error');
         } finally {
@@ -603,13 +701,11 @@ export const useSessionStore = create<SessionState>((set, get) => {
         return;
       }
 
-      // Existing session turn streaming
       const currentEvents = get().events;
       const afterSeq =
         currentEvents.length > 0 ? (currentEvents[currentEvents.length - 1]?.seq ?? -1) : -1;
       const batcher = createSessionBatcher(() => currentSessionId);
 
-      // Optimistically show running dot in sidebar tree
       const detail = get().activeSessionDetail;
       if (detail) {
         useProjectStore.getState().upsertSessionInTree({
@@ -631,7 +727,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
           controller.signal,
         );
       } catch (err) {
-        const message = err instanceof Error ? err.message : '发送消息失败';
+        const message = formatApiErrorFeedback(err, '发送消息失败');
         set({ streamError: message });
         useUiStore.getState().showToast(message, 'error');
       } finally {
@@ -646,14 +742,83 @@ export const useSessionStore = create<SessionState>((set, get) => {
         await interruptSessionApi(sessionId);
         useUiStore.getState().showToast('已请求停止生成', 'info');
       } catch (err) {
-        const message = err instanceof Error ? err.message : '中断失败';
+        const message = formatApiErrorFeedback(err, '中断失败');
         useUiStore.getState().showToast(message, 'error');
       }
     },
 
-    submitApproval: async (callId, approved, reason = '') => {
+    resolveInteraction: async (suspensionId, payload) => {
       const sessionId = get().activeSessionId;
       if (!sessionId || get().isStreaming) return;
+
+      const normalizedPayload: ResolveInteractionRequest =
+        payload.kind === 'question' && payload.resolution === 'skipped'
+          ? { kind: 'question', resolution: 'skipped' }
+          : payload;
+
+      const currentEvents = get().events;
+      const afterSeq =
+        currentEvents.length > 0 ? (currentEvents[currentEvents.length - 1]?.seq ?? -1) : -1;
+      const controller = new AbortController();
+      activeAbortController = controller;
+      const batcher = createSessionBatcher(() => sessionId);
+
+      set({ isStreaming: true, reconnectingAttempt: 0, streamError: null });
+
+      try {
+        await streamResolveInteraction(
+          sessionId,
+          suspensionId,
+          normalizedPayload,
+          afterSeq,
+          {
+            onEvent: (ev) => batcher.push(ev),
+            onReconnect: (attempt) => set({ reconnectingAttempt: attempt }),
+          },
+          controller.signal,
+        );
+      } catch (err) {
+        const message = formatApiErrorFeedback(err, '提交交互响应失败');
+        if (
+          err instanceof ReverieApiError &&
+          err.status === 409 &&
+          err.code === 'stale_interaction'
+        ) {
+          useUiStore.getState().showToast(message, 'info');
+          const page = await getEventsPageApi(sessionId, {
+            limit: 200,
+            conversation_only: false,
+          }).catch(() => null);
+          if (page && get().activeSessionId === sessionId) {
+            set({ events: mergeSortedEvents(get().events, page.events) });
+          }
+        } else {
+          set({ streamError: message });
+          useUiStore.getState().showToast(message, 'error');
+        }
+      } finally {
+        await finalizeAfterStream(sessionId);
+      }
+    },
+
+    submitApproval: async (callId, approved, reason = '', suspensionId) => {
+      const sessionId = get().activeSessionId;
+      if (!sessionId || get().isStreaming) return;
+
+      const resolvedSuspensionId =
+        suspensionId ??
+        (get().sessionStatus?.pending_interaction?.call_id === callId
+          ? get().sessionStatus?.pending_interaction?.suspension_id
+          : null);
+
+      if (resolvedSuspensionId) {
+        await get().resolveInteraction(resolvedSuspensionId, {
+          kind: 'approval',
+          resolution: approved ? 'approved' : 'denied',
+          payload: reason.trim() ? { reason: reason.trim() } : null,
+        });
+        return;
+      }
 
       const currentEvents = get().events;
       const afterSeq =
@@ -677,7 +842,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
           controller.signal,
         );
       } catch (err) {
-        const message = err instanceof Error ? err.message : '审批提交失败';
+        const message = formatApiErrorFeedback(err, '审批提交失败');
         set({ streamError: message });
         useUiStore.getState().showToast(message, 'error');
       } finally {
@@ -695,7 +860,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
         useUiStore.getState().showToast('已创建分支会话', 'success');
         return forked;
       } catch (err) {
-        const message = err instanceof Error ? err.message : '派生分支失败';
+        const message = formatApiErrorFeedback(err, '派生分支失败');
         useUiStore.getState().showToast(message, 'error');
         return null;
       }
@@ -721,7 +886,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
           provider_id: get().selectedProviderId || undefined,
           model_id: get().selectedModelId || undefined,
         });
-        const page = await getSessionMessagesApi(sessionId, { limit: 200 });
+        const page = await getEventsPageApi(sessionId, { limit: 200, conversation_only: false });
         if (get().activeSessionId === sessionId) {
           set({
             events: mergeSortedEvents([], page.events),
@@ -740,7 +905,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
         }
         return res;
       } catch (err) {
-        const message = err instanceof Error ? err.message : '上下文压缩失败';
+        const message = formatApiErrorFeedback(err, '上下文压缩失败');
         useUiStore.getState().showToast(message, 'error');
         return null;
       } finally {
@@ -755,9 +920,10 @@ export const useSessionStore = create<SessionState>((set, get) => {
       }
       set({ loadingOlderEvents: true });
       try {
-        const page = await getSessionMessagesApi(activeSessionId, {
+        const page = await getEventsPageApi(activeSessionId, {
           before: eventsNextBefore,
           limit: 200,
+          conversation_only: false,
         });
         if (get().activeSessionId !== activeSessionId) return;
         set((s) => ({
@@ -778,7 +944,10 @@ export const useSessionStore = create<SessionState>((set, get) => {
       try {
         const status = await getSessionStatusApi(sessionId);
         if (get().activeSessionId === sessionId) {
-          set({ sessionStatus: status });
+          set({
+            sessionStatus: status,
+            approvalMode: status.approval_mode ?? get().approvalMode,
+          });
         }
         return status;
       } catch {
@@ -845,6 +1014,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
         streamError: null,
         composerDraft: '',
         pendingAttachments: [],
+        approvalMode: 'auto_edit',
         goalContract: { ...DEFAULT_GOAL_CONTRACT },
       });
     },

@@ -135,7 +135,14 @@ export function WorkspaceFilePane({
           content: '',
           size_bytes: 0,
           truncated: false,
+          preview_kind: 'image',
+          editable: false,
+          etag: '',
+          inline_url: `/api/projects/${encodeURIComponent(pid)}/files/raw?path=${encodeURIComponent(path)}`,
           parsed_path: null,
+          parse_status: 'none',
+          parse_error: null,
+          parsed_content: null,
         });
         setPreviewError(null);
         setLoadingPreview(false);

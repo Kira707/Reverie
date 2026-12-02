@@ -6,6 +6,7 @@ import type { ExecutionMode, SessionStatus, ThemePreference, ThinkingEffort } fr
 import type {
   EventFilterCategory,
   GoalProgressSnapshot,
+  InteractionQuestion,
   RagCitation,
   SessionEvent,
   ToolArtifact,
@@ -19,7 +20,7 @@ export type ReasoningEffort = 'low' | 'medium' | 'high';
 export type EdgeAuraState = 'none' | 'awaiting_approval' | 'error' | 'goal_completed';
 export type SettingsSection = 'general' | 'agent' | 'providers' | 'account';
 
-export type RightPaneTabKind = 'file' | 'extensions' | 'trace';
+export type RightPaneTabKind = 'file' | 'extensions' | 'trace' | 'launcher';
 
 export interface RightPaneTab {
   id: string;
@@ -63,6 +64,7 @@ export interface ParameterCleanWarning {
 export interface ToolCallItem {
   id: string;
   callSeq: number;
+  suspensionId: string | null;
   name: string;
   argumentsRaw: string;
   summary: string;
@@ -78,11 +80,30 @@ export interface ToolCallItem {
   citations: RagCitation[];
   approvalReason: string | null;
   approvalPermission: string | null;
+  resolutionStatus: string | null;
   childSessionId: string | null;
   subagentAgent: string | null;
   subagentSteps: number | null;
   subagentTokens: number | null;
+  subagentStatus: string | null;
+  subagentTruncated: boolean;
   planProposal: ParsedPlanProposal | null;
+}
+
+export interface InteractionQuestionItem {
+  suspensionId: string;
+  callId: string;
+  seq: number;
+  questions: InteractionQuestion[];
+  status: 'pending' | 'answered' | 'skipped' | 'cancelled' | 'superseded';
+  resolutionPayload?: Record<string, unknown>;
+}
+
+export interface GoalCompletionReport {
+  seq: number;
+  summary: string;
+  evidence: string[];
+  reportStatus: 'pending' | 'reported' | 'fallback' | 'truncated' | 'incomplete';
 }
 
 export interface AssistantStepBlock {
@@ -103,6 +124,7 @@ export interface ContextInjectionNotice {
   source: string;
   key: string;
   content: string;
+  revoked?: boolean;
 }
 
 export interface ModeChangeNotice {
@@ -138,10 +160,15 @@ export interface RenderTurn {
   steps: AssistantStepBlock[];
   injections: ContextInjectionNotice[];
   modeChanges: ModeChangeNotice[];
+  questionItems: InteractionQuestionItem[];
+  goalCompletion: GoalCompletionReport | null;
   errors: TurnErrorNotice[];
   interrupts: TurnInterruptNotice[];
   isRunning: boolean;
   stopReason: string | null;
+  outcome: string | null;
+  finishReason: string | null;
+  truncated: boolean;
   lastAssistantSeq: number | null;
 }
 
@@ -199,11 +226,14 @@ export interface ProjectedSessionState {
   latestSeq: number;
   canRollback: boolean;
   pendingApprovalCallId: string | null;
+  pendingApprovalSuspensionId: string | null;
   pendingApprovalItem: ToolCallItem | null;
+  pendingQuestionItem: InteractionQuestionItem | null;
   isPlanPendingApproval: boolean;
   planApproved: boolean;
   goalProgress: GoalProgressSnapshot | null;
   goalCompleted: boolean;
+  latestGoalCompletion: GoalCompletionReport | null;
   citationsByChunkId: Record<string, RagCitation>;
   activeModel: string;
   stepCount: number;

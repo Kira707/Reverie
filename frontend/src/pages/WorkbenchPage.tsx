@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
+import { subscribeUserEvents } from '@/api/userEvents';
 import { Composer } from '@/components/chat/Composer';
 import { MessageStream } from '@/components/chat/MessageStream';
 import { SlimHeader } from '@/components/chat/SlimHeader';
@@ -11,6 +12,7 @@ import { SystemSettingsModal } from '@/components/settings/SystemSettingsModal';
 import { GlobalSearchModal } from '@/components/sidebar/GlobalSearchModal';
 import { LeftSidebar } from '@/components/sidebar/LeftSidebar';
 import { projectSessionUiState } from '@/core/eventProjector';
+import { useAuthStore } from '@/stores/authStore';
 import { useProjectStore } from '@/stores/projectStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useUiStore } from '@/stores/uiStore';
@@ -23,6 +25,7 @@ export function WorkbenchPage() {
     projectId?: string;
     sessionId?: string;
   }>();
+  const authUserId = useAuthStore((s) => s.user?.id ?? null);
 
   const {
     mode,
@@ -65,7 +68,7 @@ export function WorkbenchPage() {
   const projected = useMemo(
     () =>
       projectSessionUiState(events, {
-        contextWindow: sessionStatus?.context.limit_tokens,
+        contextWindow: sessionStatus?.context_window ?? sessionStatus?.context.limit_tokens,
         defaultModel:
           activeSessionDetail?.model_id ||
           (typeof activeSessionDetail?.model_overrides_json?.model === 'string'
@@ -73,10 +76,13 @@ export function WorkbenchPage() {
             : undefined),
         initialGoalProgress: activeSessionDetail?.goal_progress ?? null,
         sessionStatus: isStreaming ? 'running' : activeSessionDetail?.status,
+        pendingInteraction: sessionStatus?.pending_interaction ?? null,
       }),
     [
       events,
+      sessionStatus?.context_window,
       sessionStatus?.context.limit_tokens,
+      sessionStatus?.pending_interaction,
       activeSessionDetail?.model_id,
       activeSessionDetail?.model_overrides_json,
       activeSessionDetail?.goal_progress,
@@ -86,7 +92,10 @@ export function WorkbenchPage() {
   );
 
   const edgeAuraState: EdgeAuraState = useMemo(() => {
-    if (projected.derivedStatus === 'awaiting_approval') {
+    if (
+      projected.derivedStatus === 'awaiting_approval' ||
+      projected.derivedStatus === 'awaiting_input'
+    ) {
       return 'awaiting_approval';
     }
     if (goalCompletedAuraActive) {
@@ -108,6 +117,40 @@ export function WorkbenchPage() {
       dismissErrorAura(projected.latestSeq);
     }
   };
+
+  // Channel 2: global user notification SSE (/api/events) for cross-session task_state & workspace files sync
+  useEffect(() => {
+    if (!authUserId) return;
+    const resyncAll = () => {
+      void useProjectStore.getState().fetchProjectTree();
+      const pid = useProjectStore.getState().activeProjectId;
+      if (pid) {
+        void useProjectStore.getState().fetchFiles(pid);
+      }
+      const sid = useSessionStore.getState().activeSessionId;
+      if (sid) {
+        void useSessionStore.getState().refreshSessionStatus(sid);
+      }
+    };
+
+    return subscribeUserEvents({
+      onReady: (isReconnect) => {
+        if (isReconnect) {
+          resyncAll();
+        }
+      },
+      onSessionStatusChanged: (payload) => {
+        useProjectStore.getState().applySessionStatusEvent(payload);
+        useSessionStore.getState().syncActiveSessionFromUserEvent(payload);
+      },
+      onProjectFilesChanged: (payload) => {
+        useProjectStore.getState().handleProjectFilesChanged(payload);
+      },
+      onResyncRequired: () => {
+        resyncAll();
+      },
+    });
+  }, [authUserId]);
 
   useEffect(() => {
     void (async () => {

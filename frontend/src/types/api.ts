@@ -1,17 +1,37 @@
 /**
- * Backend V2 REST & Telemetry API contract types.
- * Strictly aligned with backend/schemas/{auth,projects,sessions,extensions,eval}.py.
+ * Backend Frozen REST & Telemetry API contract types (`main@afeea86`).
+ * Strictly aligned with backend/schemas/{auth,projects,sessions,extensions,kb}.py.
  */
 
-import type { GoalProgressSnapshot, RagCitation, SessionEvent, UserAttachment } from './events';
+import type {
+  GoalProgressSnapshot,
+  InteractionQuestion,
+  RagCitation,
+  SessionEvent,
+  UserAttachment,
+} from './events';
+
+export type { InteractionQuestion };
 
 export type ExecutionMode = 'standard' | 'plan' | 'goal';
-export type SessionStatus = 'idle' | 'running' | 'awaiting_approval' | 'error';
+export type ApprovalMode = 'confirm_mutations' | 'auto_edit' | 'auto_all';
+export type SessionStatus =
+  | 'idle'
+  | 'running'
+  | 'awaiting_approval'
+  | 'awaiting_input'
+  | 'error';
 export type SessionTaskState = 'running' | 'unread' | 'idle';
 export type ProviderProtocol = 'openai' | 'anthropic';
 export type ThinkingEffort = 'off' | 'low' | 'medium' | 'high';
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type InjectionMode = 'pull' | 'auto';
+export type WebSearchProvider = 'bocha' | 'tavily' | 'searxng' | 'exa' | 'bing_cn' | 'ddg_lite';
+export type ParseStatus = 'none' | 'queued' | 'ready' | 'failed';
+export type PreviewKind = 'text' | 'markdown' | 'pdf' | 'image' | 'csv' | 'html' | 'binary';
+export type McpTransport = 'stdio' | 'sse' | 'streamable_http';
+
+export const MCP_SECRET_MASK = '••••••••';
 
 export type CitationOut = RagCitation;
 export type GoalProgressOut = GoalProgressSnapshot;
@@ -27,7 +47,8 @@ export interface UserPreferencesOut {
   auto_approve_writes: boolean;
   auto_approve_exec: boolean;
   auto_compact: boolean;
-  max_steps: number;
+  max_steps: number | null;
+  searxng_url: string | null;
 }
 
 export interface UserSettingsUpdate {
@@ -39,7 +60,22 @@ export interface UserSettingsUpdate {
   auto_approve_writes?: boolean;
   auto_approve_exec?: boolean;
   auto_compact?: boolean;
-  max_steps?: number;
+  max_steps?: number | null;
+  searxng_url?: string | null;
+  /** Write-only credentials; pass null to clear an account-level override. */
+  bocha_api_key?: string | null;
+  tavily_api_key?: string | null;
+  exa_api_key?: string | null;
+}
+
+export interface WebSearchProbeRequest {
+  provider: WebSearchProvider;
+}
+
+export interface WebSearchProbeOut {
+  provider: WebSearchProvider;
+  reachable: boolean;
+  status: string;
 }
 
 export interface ProfileUpdate {
@@ -52,7 +88,7 @@ export interface RegisterRequest {
   display_name?: string;
   email: string;
   password: string;
-  invite_code: string;
+  invite_code?: string | null;
 }
 
 export interface LoginRequest {
@@ -86,7 +122,13 @@ export interface QuotaOut {
   updated_at: string;
 }
 
-/* --- Two-Level Model Providers (backend/schemas/auth.py) --- */
+/* --- Two-Level Model Providers & 1M Capabilities (backend/schemas/auth.py) --- */
+
+export interface ModelCapabilityOverride {
+  context_window?: number | null;
+  max_output_tokens?: number | null;
+  auto_compact_soft_tokens?: number | null;
+}
 
 export interface ProviderCreate {
   name: string;
@@ -94,6 +136,7 @@ export interface ProviderCreate {
   base_url: string;
   api_key: string;
   enabled_models: string[];
+  model_capabilities?: Record<string, ModelCapabilityOverride>;
   is_active?: boolean;
 }
 
@@ -103,6 +146,7 @@ export interface ProviderUpdate {
   base_url?: string;
   api_key?: string;
   enabled_models?: string[];
+  model_capabilities?: Record<string, ModelCapabilityOverride>;
   is_active?: boolean;
 }
 
@@ -113,6 +157,7 @@ export interface ProviderOut {
   base_url: string;
   masked_key: string | null;
   enabled_models: string[];
+  model_capabilities: Record<string, ModelCapabilityOverride>;
   is_active: boolean;
   is_builtin: boolean;
   created_at: string | null;
@@ -143,7 +188,7 @@ export interface DiscoverModelsResponse {
   error: string | null;
 }
 
-/* Legacy API key types kept temporarily for transitional compilation */
+/* Legacy API key types kept for backend migration compatibility */
 export interface ApiKeyCreate {
   provider: string;
   protocol?: ProviderProtocol;
@@ -152,6 +197,7 @@ export interface ApiKeyCreate {
   api_key: string;
   default_model: string;
   enabled_models?: string[];
+  model_capabilities?: Record<string, ModelCapabilityOverride>;
   is_active?: boolean;
 }
 
@@ -162,6 +208,7 @@ export interface ApiKeyUpdate {
   api_key?: string;
   default_model?: string;
   enabled_models?: string[];
+  model_capabilities?: Record<string, ModelCapabilityOverride>;
   is_active?: boolean;
 }
 
@@ -174,12 +221,13 @@ export interface ApiKeyOut {
   masked_key: string;
   default_model: string;
   enabled_models?: string[];
+  model_capabilities?: Record<string, ModelCapabilityOverride>;
   is_active: boolean;
   created_at: string;
   updated_at: string;
 }
 
-/* --- Projects & Hierarchical File Tree (backend/schemas/projects.py) --- */
+/* --- Projects, File Tree, Inline Edit & PDF Preview (backend/schemas/projects.py) --- */
 
 export interface ProjectCreate {
   name: string;
@@ -205,6 +253,7 @@ export interface ProjectOut {
   description: string;
   is_default: boolean;
   rag_enabled: boolean;
+  files_revision: number;
   default_mode: string;
   settings_json: Record<string, unknown>;
   created_at: string;
@@ -217,6 +266,7 @@ export interface FileEntry {
   is_dir: boolean;
   size_bytes: number;
   modified_ms: number;
+  parse_status: ParseStatus;
 }
 
 export interface FileTreeNode {
@@ -225,10 +275,12 @@ export interface FileTreeNode {
   is_dir: boolean;
   size_bytes: number;
   modified_ms: number;
+  parse_status: ParseStatus;
   children: FileTreeNode[];
 }
 
 export interface FileTreeResponse {
+  files_revision: number;
   project_id: string;
   tree: FileTreeNode[];
   entries: FileEntry[];
@@ -251,16 +303,69 @@ export interface FilePreviewResponse {
   size_bytes: number;
   truncated: boolean;
   parsed_path: string | null;
+  preview_kind: PreviewKind;
+  editable: boolean;
+  etag: string;
+  inline_url: string | null;
+  parse_status: ParseStatus;
+  parse_error: string | null;
+  parsed_content: string | null;
+}
+
+export interface FileUpdateRequest {
+  path: string;
+  content: string;
+  expected_etag?: string | null;
+}
+
+export interface FileUpdateResponse {
+  path: string;
+  size_bytes: number;
+  modified_ms: number;
+  etag: string;
+  files_revision: number;
 }
 
 export interface UploadResponse {
   path: string;
   size_bytes: number;
-  parse_status: 'none' | 'queued' | 'completed' | 'failed';
+  parse_status: ParseStatus;
   parsed_path: string | null;
+  parse_error: string | null;
 }
 
-/* --- Unified Extensions (backend/schemas/extensions.py) --- */
+/* --- Project Hybrid RAG Knowledge Base (backend/schemas/kb.py) --- */
+
+export interface KBStatusResponse {
+  enabled: boolean;
+  active_generation: number;
+  docs_count: number;
+  chunks_count: number;
+}
+
+export interface KBIndexRequest {
+  mode?: 'incremental' | 'rebuild';
+}
+
+export interface KBIndexResponse {
+  project_id: string;
+  docs_indexed: number;
+  chunks_indexed: number;
+  rag_enabled: boolean;
+}
+
+export interface KBSearchRequest {
+  query: string;
+  top_k?: number;
+}
+
+export interface KBSearchResponse {
+  project_id: string;
+  query: string;
+  citations: CitationOut[];
+}
+
+/* --- Unified Extensions & 3-Transport MCP (backend/schemas/extensions.py) --- */
 
 export interface SkillExtensionCreate {
   name: string;
@@ -296,37 +401,60 @@ export interface SkillExtensionOut {
   updated_at: string | null;
 }
 
-export interface McpExtensionCreate {
-  name: string;
-  enabled?: boolean;
-  transport: 'sse' | 'stdio';
-  url?: string | null;
-  command?: string[];
-  headers?: Record<string, string>;
-  env?: Record<string, string>;
-}
+export type McpExtensionCreate =
+  | {
+      name: string;
+      enabled?: boolean;
+      transport: 'stdio';
+      command: string;
+      args?: string[];
+      cwd?: string | null;
+      env?: Record<string, string>;
+    }
+  | {
+      name: string;
+      enabled?: boolean;
+      transport: 'sse' | 'streamable_http';
+      url: string;
+      headers?: Record<string, string>;
+    };
 
 export interface McpExtensionUpdate {
   name?: string;
   enabled?: boolean;
-  transport?: 'sse' | 'stdio';
+  transport?: McpTransport;
   url?: string | null;
-  command?: string[];
-  headers?: Record<string, string>;
-  env?: Record<string, string>;
+  command?: string | null;
+  args?: string[];
+  cwd?: string | null;
+  headers?: Record<string, string | null>;
+  env?: Record<string, string | null>;
+  confirm_header_reuse?: boolean;
 }
 
 export interface McpExtensionOut {
   id: string;
   name: string;
   enabled: boolean;
-  transport: string;
+  transport: McpTransport;
   url: string | null;
-  command: string[];
+  command: string | null;
+  args: string[];
+  cwd: string | null;
   headers: Record<string, string>;
   env: Record<string, string>;
   created_at: string;
   updated_at: string;
+}
+
+export interface McpConnectionTestOut {
+  status: 'ok' | 'failed';
+  transport: McpTransport;
+  elapsed_ms: number;
+  tools: string[];
+  stage: string | null;
+  error_code: string | null;
+  message: string | null;
 }
 
 export interface PresetExtensionCreate {
@@ -430,73 +558,13 @@ export interface ExtensionsOverviewOut {
   token_estimate: ExtensionTokenEstimateOut;
 }
 
-/* Legacy runtime config & KB types retained temporarily until Step 4 cleanup */
-export interface KBIndexResponse {
-  project_id: string;
-  docs_indexed: number;
-  chunks_indexed: number;
-  rag_enabled: boolean;
-}
-export interface KBSearchRequest {
-  query: string;
-  top_k?: number;
-}
-export interface KBSearchResponse {
-  project_id: string;
-  query: string;
-  citations: CitationOut[];
-}
-export interface SkillItemOut {
-  name: string;
-  description: string;
-  mode: string;
-  triggers: string[];
-  source_path: string;
-  scripts: string[];
-  references: string[];
-}
-export interface SkillDiagnosticOut {
-  path: string;
-  line_no: number;
-  message: string;
-}
-export interface SkillsScanResponse {
-  skills: SkillItemOut[];
-  diagnostics: SkillDiagnosticOut[];
-}
-export type RuntimeConfigKind = 'character' | 'preset' | 'lorebook' | 'mcp_server';
-export interface RuntimeConfigCreate {
-  kind: RuntimeConfigKind;
-  name: string;
-  is_public?: boolean;
-  enabled?: boolean;
-  payload?: Record<string, unknown>;
-}
-export interface RuntimeConfigUpdate {
-  name?: string;
-  is_public?: boolean;
-  enabled?: boolean;
-  payload?: Record<string, unknown>;
-}
-export interface RuntimeConfigOut {
-  id: string;
-  owner_id: string;
-  kind: RuntimeConfigKind | string;
-  name: string;
-  is_public: boolean;
-  enabled: boolean;
-  payload: Record<string, unknown>;
-  created_at: string;
-  updated_at: string;
-}
-
-/* --- Sessions, Telemetry Status & Turn Trace (backend/schemas/sessions.py) --- */
+/* --- Sessions, Interactions, Telemetry Status & Turn Trace (backend/schemas/sessions.py) --- */
 
 export interface GoalContractPayload {
   objective: string;
   acceptance_criteria: string[];
-  max_steps: number;
-  max_cost_usd: number;
+  max_steps: number | null;
+  max_cost_usd: number | null;
   max_consecutive_errors: number;
 }
 
@@ -504,6 +572,7 @@ export interface SessionCreate {
   project_id?: string | null;
   title?: string;
   mode?: ExecutionMode;
+  approval_mode?: ApprovalMode;
   preset_id?: string | null;
   agent_role?: string | null;
   provider_id?: string | null;
@@ -517,6 +586,7 @@ export interface SessionUpdate {
   is_pinned?: boolean;
   has_unread?: boolean;
   mode?: ExecutionMode;
+  approval_mode?: ApprovalMode;
   preset_id?: string | null;
   provider_id?: string | null;
   model_id?: string | null;
@@ -547,7 +617,8 @@ export interface SessionOut {
   forked_at_seq: number | null;
   title: string;
   mode: string;
-  status: string;
+  approval_mode: ApprovalMode;
+  status: SessionStatus | string;
   task_state: SessionTaskState;
   is_pinned: boolean;
   has_unread: boolean;
@@ -581,6 +652,7 @@ export interface SendMessageRequest {
   content: string;
   attachments?: UserAttachment[];
   mode?: ExecutionMode;
+  approval_mode?: ApprovalMode;
   provider_id?: string;
   model_id?: string;
   thinking_effort?: ThinkingEffort;
@@ -617,6 +689,31 @@ export interface ApprovalRequest {
   reason?: string;
 }
 
+export type ResolveInteractionRequest =
+  | {
+      kind: 'approval';
+      resolution: 'approved' | 'denied';
+      payload?: { reason: string } | null;
+    }
+  | {
+      kind: 'question';
+      resolution: 'answered' | 'skipped';
+      payload?: { answers: Record<string, string | string[]> } | null;
+    };
+
+export interface PendingInteractionOut {
+  suspension_id: string;
+  kind: 'approval' | 'question';
+  call_id: string;
+  turn_id: string;
+  mode_epoch_id: string | null;
+  questions: InteractionQuestion[] | null;
+  name: string | null;
+  arguments: string | null;
+  reason: string | null;
+  effective_permission: string | null;
+}
+
 export interface RollbackResponse {
   session_id: string;
   rolled_back_user_seq: number;
@@ -651,10 +748,15 @@ export interface ContextTelemetryOut {
 export interface SessionStatusOut {
   session_id: string;
   mode: string;
+  approval_mode: ApprovalMode;
+  status: SessionStatus;
+  pending_interaction: PendingInteractionOut | null;
   task_state: SessionTaskState;
   provider_id: string | null;
   model_id: string | null;
   thinking_effort: ThinkingEffort | null;
+  context_window: number;
+  auto_compact_soft_tokens: number;
   context: ContextTelemetryOut;
   session_usage: SessionUsageSummary;
   quota: QuotaOut;
@@ -686,6 +788,8 @@ export interface TurnTraceBlockOut {
 
 export interface TurnTraceOut {
   session_id: string;
+  schema_status: 'available' | 'unavailable';
+  effective_tools: Array<Record<string, unknown>>;
   turn_index: number;
   user_seq: number;
   model_id: string;
@@ -719,6 +823,8 @@ export interface PromptBlockOut {
 
 export interface StructuredPromptViewOut {
   session_id: string;
+  schema_status: 'available' | 'unavailable';
+  effective_tools: Array<Record<string, unknown>>;
   messages: Array<Record<string, unknown>>;
   blocks: PromptBlockOut[];
   total_estimated_tokens: number;
@@ -733,155 +839,4 @@ export interface ApiErrorEnvelope {
     details?: Record<string, unknown>;
   };
   detail?: unknown;
-}
-
-/* --- Offline Eval Dashboard Types (kept for optional /eval route compatibility) --- */
-
-export interface EvalEnvStampOut {
-  mode: string;
-  model_id: string;
-  system_prompt_sha256: string;
-  tools_sha256: string;
-  corpus_sha256: string;
-  combined_hash: string;
-}
-
-export interface EvalPricingOut {
-  model_pattern: string;
-  currency: string;
-  input_per_1m_cny: number;
-  cached_input_per_1m_cny: number;
-  output_per_1m_cny: number;
-  cny_per_usd: number;
-}
-
-export interface EvalArmMetricsOut {
-  accuracy: number;
-  em_accuracy: number;
-  gold_doc_recall: number;
-  avg_steps: number;
-  avg_latency_ms: number;
-  avg_tokens: number;
-  cache_hit_rate: number;
-  avg_cost_cny: number;
-  avg_cost_usd: number;
-  total_cost_cny: number;
-  total_cost_usd: number;
-}
-
-export interface EvalBootstrapCIOut {
-  g1_mean: number;
-  g1_ci_low: number;
-  g1_ci_high: number;
-  g2_mean: number;
-  g2_ci_low: number;
-  g2_ci_high: number;
-  delta_mean: number;
-  delta_ci_low: number;
-  delta_ci_high: number;
-  p_value: number;
-  n_resamples: number;
-}
-
-export interface EvalMetricComparisonOut extends EvalBootstrapCIOut {
-  metric: string;
-  label: string;
-  unit: string;
-}
-
-export interface EvalFailureBucketOut {
-  unretrieved_gold: number;
-  reasoning_error: number;
-  step_exhausted: number;
-  total_failed: number;
-}
-
-export type EvalFailureCategory =
-  | 'none'
-  | 'unretrieved_gold'
-  | 'reasoning_error'
-  | 'step_exhausted';
-
-export type EvalOutcomeTag = 'g2_win' | 'g2_loss' | 'both_correct' | 'both_wrong';
-
-export interface EvalArmTaskSummaryOut {
-  final_answer: string;
-  em_correct: boolean;
-  judge_correct: boolean;
-  judge_reason: string;
-  correct: boolean;
-  gold_recalled: boolean;
-  gold_recall_ratio: number;
-  retrieved_doc_ids: string[];
-  failure_category: EvalFailureCategory;
-  stop_reason: string;
-  steps: number;
-  latency_ms: number;
-  prompt_tokens: number;
-  cached_tokens: number;
-  completion_tokens: number;
-  total_tokens: number;
-  cost_cny: number;
-  cost_usd: number;
-}
-
-export interface EvalTaskRowOut {
-  task_id: string;
-  query: string;
-  gold_answer: string;
-  gold_doc_ids: string[];
-  outcome_tag: EvalOutcomeTag;
-  g1: EvalArmTaskSummaryOut;
-  g2: EvalArmTaskSummaryOut;
-}
-
-export interface EvalRunListItemOut {
-  run_id: string;
-  created_at: string;
-  dataset: string;
-  model_id: string;
-  runtime_mode: string;
-  num_tasks: number;
-  num_docs: number;
-  canary_protected: boolean;
-  redacted: boolean;
-  has_trajectories: boolean;
-  env_stamp_hash: string;
-  g1_accuracy: number;
-  g2_accuracy: number;
-  accuracy_delta: number;
-  g1_gold_recall: number;
-  g2_gold_recall: number;
-  total_cost_cny: number;
-  total_cost_usd: number;
-}
-
-export interface EvalRunDetailOut {
-  run_id: string;
-  created_at: string;
-  dataset: string;
-  canary_protected: boolean;
-  redacted: boolean;
-  has_trajectories: boolean;
-  num_tasks: number;
-  num_docs: number;
-  model_id: string;
-  runtime_mode: string;
-  env_stamp: EvalEnvStampOut;
-  pricing: EvalPricingOut;
-  arms: Record<string, EvalArmMetricsOut>;
-  paired_bootstrap_accuracy: EvalBootstrapCIOut;
-  metric_comparisons: EvalMetricComparisonOut[];
-  failure_attribution: Record<string, EvalFailureBucketOut>;
-  outcome_counts: Record<string, number>;
-  tasks: EvalTaskRowOut[];
-}
-
-export interface EvalTaskTrajectoryOut {
-  run_id: string;
-  task_id: string;
-  task_summary: EvalTaskRowOut;
-  env_stamps: Record<string, EvalEnvStampOut>;
-  g1_events: SessionEvent[];
-  g2_events: SessionEvent[];
 }

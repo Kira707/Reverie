@@ -51,10 +51,15 @@ export function StatusRingPopover({ waterline }: StatusRingPopoverProps) {
 
   const ctx = sessionStatus?.context;
   const usedTokens = ctx ? ctx.used_tokens : waterline.promptTokens;
-  const limitTokens = ctx ? ctx.limit_tokens : waterline.contextWindow;
-  const ratio = ctx
-    ? Math.max(0, Math.min(1, ctx.usage_ratio))
-    : Math.max(0, Math.min(1, waterline.usageRatio));
+  const limitTokens =
+    sessionStatus?.context_window ?? (ctx ? ctx.limit_tokens : waterline.contextWindow);
+  const softCompactTokens = sessionStatus?.auto_compact_soft_tokens ?? null;
+  const ratio =
+    limitTokens > 0
+      ? Math.max(0, Math.min(1, usedTokens / limitTokens))
+      : ctx
+        ? Math.max(0, Math.min(1, ctx.usage_ratio))
+        : Math.max(0, Math.min(1, waterline.usageRatio));
   const pct = Math.round(ratio * 100);
   const cacheHitRate = ctx ? ctx.cache_hit_rate : waterline.cacheHitRate;
   const cachedTokens = ctx ? ctx.cached_tokens : waterline.cachedTokens;
@@ -127,10 +132,23 @@ export function StatusRingPopover({ waterline }: StatusRingPopoverProps) {
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
               <span style={{ color: 'var(--fg-muted)' }}>上下文占用</span>
-              <span className="tabular-nums font-medium" style={{ color: 'var(--fg-primary)' }}>
+              <span
+                data-testid="status-ring-context-usage"
+                className="tabular-nums font-medium"
+                style={{ color: 'var(--fg-primary)' }}
+              >
                 {formatCompactTokens(usedTokens)} / {formatCompactTokens(limitTokens)}
               </span>
             </div>
+
+            {softCompactTokens !== null && softCompactTokens > 0 && (
+              <div className="flex items-center justify-between">
+                <span style={{ color: 'var(--fg-muted)' }}>自动压缩阈值</span>
+                <span className="tabular-nums font-medium" style={{ color: 'var(--fg-secondary)' }}>
+                  {formatCompactTokens(softCompactTokens)}
+                </span>
+              </div>
+            )}
 
             <div className="flex items-center justify-between">
               <span style={{ color: 'var(--fg-muted)' }}>缓存命中率</span>

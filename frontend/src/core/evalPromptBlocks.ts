@@ -182,5 +182,7 @@ export function buildClientPromptView(
     total_estimated_tokens: totalEstimated,
     cached_prefix_tokens: cachedPrefix,
     context_window: contextWindow,
+    schema_status: 'unavailable',
+    effective_tools: [],
   };
 }

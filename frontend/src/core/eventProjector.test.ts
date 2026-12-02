@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionEvent } from '@/types/events';
-import { projectSessionUiState, resolveModelParamWarnings } from './eventProjector';
+import {
+  formatCompactTokens,
+  projectSessionUiState,
+  resolveModelParamWarnings,
+} from './eventProjector';
 
 function ev<T extends SessionEvent['type']>(
   seq: number,
@@ -349,5 +353,117 @@ describe('eventProjector (pure deterministic projection)', () => {
     expect(settled.derivedStatus).toBe('idle');
     expect(settled.turns[0]?.isRunning).toBe(false);
     expect(settled.turns[0]?.steps[0]?.contentStreaming).toBe(false);
+  });
+
+  it('uses 1M window for deepseek-v4.1-flash and ignores non-step llm/usage for waterline', () => {
+    const events: SessionEvent[] = [
+      ev(0, 'user/message', { content: 'Analyze long doc' }),
+      ev(1, 'llm/usage', {
+        model: 'deepseek-v4.1-flash',
+        purpose: 'step',
+        prompt_tokens: 2900,
+        completion_tokens: 400,
+        cached_tokens: 1200,
+        total_tokens: 3300,
+        cost_usd: 0.002,
+      }),
+      ev(2, 'llm/usage', {
+        model: 'deepseek-v4.1-flash',
+        purpose: 'subagent',
+        prompt_tokens: 85000,
+        completion_tokens: 600,
+        cached_tokens: 0,
+        total_tokens: 85600,
+        cost_usd: 0.05,
+      }),
+      ev(3, 'llm/usage', {
+        model: 'deepseek-v4.1-flash',
+        purpose: 'goal_report',
+        prompt_tokens: 12000,
+        completion_tokens: 300,
+        cached_tokens: 0,
+        total_tokens: 12300,
+        cost_usd: 0.01,
+      }),
+      ev(4, 'turn/end', { turn_id: 't1', stop_reason: 'stop' }),
+    ];
+
+    const state = projectSessionUiState(events);
+    expect(state.waterline.contextWindow).toBe(1_000_000);
+    expect(formatCompactTokens(state.waterline.contextWindow)).toBe('1M');
+    expect(state.waterline.promptTokens).toBe(2900);
+    expect(state.waterline.cumulativeTokens).toBe(3300 + 85600 + 12300);
+    expect(state.waterline.cumulativeCostUsd).toBeCloseTo(0.062);
+  });
+
+  it('projects interaction/question, interaction/resolved, plan/approved, goal/completion, and turn truncation', () => {
+    const waiting = projectSessionUiState([
+      ev(0, 'user/message', { content: 'Help me deploy' }),
+      ev(1, 'turn/start', { turn_id: 't1', mode: 'goal' }),
+      ev(2, 'interaction/question', {
+        suspension_id: 'susp-q1',
+        call_id: 'ask-1',
+        questions: [
+          {
+            id: 'region',
+            question: 'Which region?',
+            options: ['cn-beijing', 'us-east'],
+            multi_select: false,
+            allow_free_text: false,
+          },
+        ],
+      }),
+    ]);
+
+    expect(waiting.derivedStatus).toBe('awaiting_input');
+    expect(waiting.pendingQuestionItem?.suspensionId).toBe('susp-q1');
+
+    const resolved = projectSessionUiState([
+      ev(0, 'user/message', { content: 'Help me deploy' }),
+      ev(1, 'turn/start', { turn_id: 't1', mode: 'goal' }),
+      ev(2, 'interaction/question', {
+        suspension_id: 'susp-q1',
+        call_id: 'ask-1',
+        questions: [
+          {
+            id: 'region',
+            question: 'Which region?',
+            options: ['cn-beijing', 'us-east'],
+            multi_select: false,
+            allow_free_text: false,
+          },
+        ],
+      }),
+      ev(3, 'interaction/resolved', {
+        suspension_id: 'susp-q1',
+        call_id: 'ask-1',
+        kind: 'question',
+        resolution: 'answered',
+        request_seq: 2,
+        payload: { answers: { region: 'cn-beijing' } },
+      }),
+      ev(4, 'plan/approved', { call_id: 'p-1' }),
+      ev(5, 'goal/completion', {
+        summary: 'Deployed cleanly to cn-beijing',
+        evidence: ['healthcheck=200'],
+        report_status: 'reported',
+      }),
+      ev(6, 'turn/end', {
+        turn_id: 't1',
+        stop_reason: 'max_tokens',
+        outcome: 'completed',
+        finish_reason: 'length',
+        truncated: true,
+      }),
+    ]);
+
+    expect(resolved.derivedStatus).toBe('idle');
+    expect(resolved.pendingQuestionItem).toBeNull();
+    expect(resolved.planApproved).toBe(true);
+    expect(resolved.goalCompleted).toBe(true);
+    expect(resolved.latestGoalCompletion?.summary).toBe('Deployed cleanly to cn-beijing');
+    expect(resolved.turns[0]?.questionItems[0]?.status).toBe('answered');
+    expect(resolved.turns[0]?.truncated).toBe(true);
+    expect(resolved.turns[0]?.finishReason).toBe('length');
   });
 });

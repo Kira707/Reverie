@@ -1,22 +1,31 @@
 import { create } from 'zustand';
 import {
+  clearProjectKbApi,
   createProjectApi,
   createProjectFileOrDirApi,
   deleteProjectApi,
   deleteProjectFileApi,
+  getProjectKbStatusApi,
   getProjectTreeApi,
   indexProjectKbApi,
   listProjectFilesApi,
   renameProjectFileOrDirApi,
   searchProjectKbApi,
   updateProjectApi,
+  updateProjectFileApi,
   uploadProjectFileApi,
 } from '@/api/client';
+import type {
+  ProjectFilesChangedPayload,
+  SessionStatusChangedPayload,
+} from '@/api/userEvents';
 import type {
   CitationOut,
   FileEntry,
   FileTreeNode,
+  FileUpdateResponse,
   KBIndexResponse,
+  KBStatusResponse,
   ProjectCreate,
   ProjectOut,
   ProjectUpdate,
@@ -33,10 +42,12 @@ interface ProjectState {
   expandedProjectIds: Record<string, boolean>;
   fileTreeByProject: Record<string, FileTreeNode[]>;
   filesByProject: Record<string, FileEntry[]>;
+  filesRevisionByProject: Record<string, number>;
+  fileRefreshNonceByProject: Record<string, number>;
+  kbStatusByProject: Record<string, KBStatusResponse>;
   loading: boolean;
   error: string | null;
 
-  /* Legacy KB state retained temporarily until Step 4 cleanup */
   indexingKb: boolean;
   lastKbIndex: KBIndexResponse | null;
   kbSearching: boolean;
@@ -53,6 +64,8 @@ interface ProjectState {
   deleteProject: (projectId: string) => Promise<void>;
   upsertSessionInTree: (session: SessionOut) => void;
   removeSessionFromTree: (sessionId: string) => void;
+  applySessionStatusEvent: (payload: SessionStatusChangedPayload) => void;
+  handleProjectFilesChanged: (payload: ProjectFilesChangedPayload) => void;
 
   fetchFiles: (projectId: string) => Promise<FileEntry[]>;
   uploadFile: (
@@ -67,6 +80,12 @@ interface ProjectState {
     isDir: boolean,
     content?: string,
   ) => Promise<FileEntry>;
+  updateFileContent: (
+    projectId: string,
+    path: string,
+    content: string,
+    expectedEtag?: string | null,
+  ) => Promise<FileUpdateResponse>;
   renameFileOrDir: (
     projectId: string,
     oldPath: string,
@@ -74,7 +93,12 @@ interface ProjectState {
   ) => Promise<FileEntry>;
   deleteFile: (projectId: string, filePath: string) => Promise<void>;
 
-  indexProjectKb: (projectId: string) => Promise<KBIndexResponse>;
+  fetchKbStatus: (projectId: string) => Promise<KBStatusResponse | null>;
+  indexProjectKb: (
+    projectId: string,
+    mode?: 'incremental' | 'rebuild',
+  ) => Promise<KBIndexResponse>;
+  clearProjectKb: (projectId: string) => Promise<void>;
   searchProjectKb: (projectId: string, query: string, topK?: number) => Promise<CitationOut[]>;
   reset: () => void;
 }
@@ -93,6 +117,9 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   expandedProjectIds: {},
   fileTreeByProject: {},
   filesByProject: {},
+  filesRevisionByProject: {},
+  fileRefreshNonceByProject: {},
+  kbStatusByProject: {},
   loading: false,
   error: null,
 
@@ -120,10 +147,13 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
 
       set((s) => {
         const nextExpanded = { ...s.expandedProjectIds };
-        // Default expand projects that have sessions or are default/active
+        const nextRevs = { ...s.filesRevisionByProject };
         for (const p of tree) {
           if (nextExpanded[p.id] === undefined) {
             nextExpanded[p.id] = p.is_default || p.id === nextActive || p.sessions.length > 0;
+          }
+          if (typeof p.files_revision === 'number') {
+            nextRevs[p.id] = Math.max(nextRevs[p.id] ?? 0, p.files_revision);
           }
         }
         return {
@@ -131,6 +161,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
           projects: tree,
           activeProjectId: nextActive,
           expandedProjectIds: nextExpanded,
+          filesRevisionByProject: nextRevs,
           loading: false,
         };
       });
@@ -186,6 +217,10 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       projects: [project, ...s.projects],
       activeProjectId: project.id,
       expandedProjectIds: { ...s.expandedProjectIds, [project.id]: true },
+      filesRevisionByProject: {
+        ...s.filesRevisionByProject,
+        [project.id]: project.files_revision ?? 0,
+      },
     }));
     void get().fetchFiles(project.id);
     return project;
@@ -240,12 +275,71 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       })),
     })),
 
+  applySessionStatusEvent: (payload) => {
+    if (payload.op === 'delete') {
+      get().removeSessionFromTree(payload.session_id);
+      return;
+    }
+
+    let found = false;
+    set((s) => {
+      const nextTree = s.projectTree.map((p) => {
+        if (p.id !== payload.project_id) return p;
+        const hasSession = p.sessions.some((item) => item.id === payload.session_id);
+        if (!hasSession) return p;
+        found = true;
+        const nextSessions = p.sessions.map((item) =>
+          item.id === payload.session_id
+            ? {
+                ...item,
+                status: payload.status,
+                task_state: payload.task_state,
+                has_unread: payload.has_unread,
+                updated_at: payload.updated_at || item.updated_at,
+              }
+            : item,
+        );
+        return { ...p, sessions: sortSessionsForTree(nextSessions) };
+      });
+      return { projectTree: nextTree };
+    });
+
+    if (!found) {
+      void get().fetchProjectTree();
+    }
+  },
+
+  handleProjectFilesChanged: (payload) => {
+    const prevRev = get().filesRevisionByProject[payload.project_id] ?? -1;
+    if (payload.files_revision <= prevRev) return;
+
+    set((s) => ({
+      filesRevisionByProject: {
+        ...s.filesRevisionByProject,
+        [payload.project_id]: payload.files_revision,
+      },
+      fileRefreshNonceByProject: {
+        ...s.fileRefreshNonceByProject,
+        [payload.project_id]: (s.fileRefreshNonceByProject[payload.project_id] ?? 0) + 1,
+      },
+    }));
+
+    void get().fetchFiles(payload.project_id);
+  },
+
   fetchFiles: async (projectId) => {
     try {
       const res = await listProjectFilesApi(projectId);
       set((s) => ({
         fileTreeByProject: { ...s.fileTreeByProject, [projectId]: res.tree ?? [] },
         filesByProject: { ...s.filesByProject, [projectId]: res.entries ?? [] },
+        filesRevisionByProject:
+          typeof res.files_revision === 'number'
+            ? {
+                ...s.filesRevisionByProject,
+                [projectId]: Math.max(s.filesRevisionByProject[projectId] ?? 0, res.files_revision),
+              }
+            : s.filesRevisionByProject,
       }));
       return res.entries ?? [];
     } catch {
@@ -256,6 +350,12 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   uploadFile: async (projectId, file, awaitParse = false, relPath) => {
     const res = await uploadProjectFileApi(projectId, file, relPath, awaitParse);
     await get().fetchFiles(projectId);
+    set((s) => ({
+      fileRefreshNonceByProject: {
+        ...s.fileRefreshNonceByProject,
+        [projectId]: (s.fileRefreshNonceByProject[projectId] ?? 0) + 1,
+      },
+    }));
     return res;
   },
 
@@ -267,6 +367,22 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     });
     await get().fetchFiles(projectId);
     return created;
+  },
+
+  updateFileContent: async (projectId, path, content, expectedEtag) => {
+    const updated = await updateProjectFileApi(projectId, {
+      path,
+      content,
+      expected_etag: expectedEtag ?? undefined,
+    });
+    set((s) => ({
+      filesRevisionByProject: {
+        ...s.filesRevisionByProject,
+        [projectId]: Math.max(s.filesRevisionByProject[projectId] ?? 0, updated.files_revision),
+      },
+    }));
+    void get().fetchFiles(projectId);
+    return updated;
   },
 
   renameFileOrDir: async (projectId, oldPath, newPath) => {
@@ -285,12 +401,37 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     await get().fetchFiles(projectId);
   },
 
-  indexProjectKb: async (projectId) => {
+  fetchKbStatus: async (projectId) => {
+    try {
+      const status = await getProjectKbStatusApi(projectId);
+      set((s) => ({
+        kbStatusByProject: { ...s.kbStatusByProject, [projectId]: status },
+      }));
+      return status;
+    } catch {
+      return null;
+    }
+  },
+
+  indexProjectKb: async (projectId, mode = 'incremental') => {
     set({ indexingKb: true });
     try {
-      const res = await indexProjectKbApi(projectId);
+      const res = await indexProjectKbApi(projectId, mode);
       set({ indexingKb: false, lastKbIndex: res });
+      void get().fetchKbStatus(projectId);
       return res;
+    } catch (err) {
+      set({ indexingKb: false });
+      throw err;
+    }
+  },
+
+  clearProjectKb: async (projectId) => {
+    set({ indexingKb: true });
+    try {
+      await clearProjectKbApi(projectId);
+      set({ indexingKb: false, kbSearchResults: [] });
+      void get().fetchKbStatus(projectId);
     } catch (err) {
       set({ indexingKb: false });
       throw err;
@@ -317,6 +458,9 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       expandedProjectIds: {},
       fileTreeByProject: {},
       filesByProject: {},
+      filesRevisionByProject: {},
+      fileRefreshNonceByProject: {},
+      kbStatusByProject: {},
       loading: false,
       error: null,
       indexingKb: false,

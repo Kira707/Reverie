@@ -584,10 +584,27 @@ export function LeftSidebar({
                                 </button>
 
                                 {session.task_state === 'running' ? (
-                                  <span
-                                    title="运行中"
-                                    className="rev-task-dot-running mr-1"
-                                  />
+                                  session.status === 'awaiting_approval' ||
+                                  session.status === 'awaiting_input' ? (
+                                    <span
+                                      title={
+                                        session.status === 'awaiting_input'
+                                          ? '等待输入'
+                                          : '等待确认'
+                                      }
+                                      data-testid={`session-dot-waiting-${session.id}`}
+                                      className="mr-1 inline-block h-2 w-2 rounded-full"
+                                      style={{
+                                        backgroundColor: 'var(--accent-amber-solid)',
+                                      }}
+                                    />
+                                  ) : (
+                                    <span
+                                      title="运行中"
+                                      data-testid={`session-dot-running-${session.id}`}
+                                      className="rev-task-dot-running mr-1"
+                                    />
+                                  )
                                 ) : session.task_state === 'unread' ? (
                                   <span
                                     title="已完成（未读）"
