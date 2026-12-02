@@ -47,6 +47,7 @@ from backend.services.rag_service import (
     chunk_parsed_markdown,
 )
 from eval import scoring
+from eval.canary_guard import require_private_output
 from eval.pricing import compute_eval_cost
 from eval.scoring import (
     classify_failure,
@@ -406,32 +407,76 @@ def _aggregate_failures(task_rows: list[dict[str, Any]], arm: str) -> dict[str, 
     return counts
 
 
-def redact_summary_for_git(summary: dict[str, Any]) -> dict[str, Any]:
-    """Strip canary-protected question texts, gold answers, and model answers for Git-safe reporting."""
-    redacted = json.loads(json.dumps(summary))
+_PUBLIC_ARM_STATS = (
+    "em_correct", "judge_correct", "correct", "gold_recalled", "gold_recall_ratio",
+    "steps", "latency_ms", "prompt_tokens", "cached_tokens", "completion_tokens",
+    "total_tokens", "cost_cny", "cost_usd",
+)
+_PUBLIC_FAILURES = {"none", "unretrieved_gold", "reasoning_error", "step_exhausted"}
+_PUBLIC_STOP_REASONS = {
+    "stop", "length", "end_turn", "stop_sequence", "max_tokens", "content_filter",
+    "error", "interrupted", "max_steps", "consecutive_errors", "tool_stop",
+    "step_timeout", "turn_timeout", "quota_exceeded",
+}
+_PUBLIC_STAMP_HASHES = ("system_prompt_sha256", "tools_sha256", "corpus_sha256", "combined_hash")
+
+
+def _public_arm_summary(arm: dict[str, Any]) -> dict[str, Any]:
+    public = {k: arm[k] for k in _PUBLIC_ARM_STATS if type(arm.get(k)) in (bool, int, float)}
+    for key, allowed in (("failure_category", _PUBLIC_FAILURES), ("stop_reason", _PUBLIC_STOP_REASONS)):
+        value = arm.get(key)
+        if isinstance(value, str) and value in allowed:
+            public[key] = value
+    return public
+
+
+def _public_stamp(stamp: dict[str, Any], model_id: str) -> dict[str, Any]:
+    hashes = {
+        key: value for key in _PUBLIC_STAMP_HASHES
+        if isinstance(value := stamp.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", value)
+    }
+    return {"mode": _RUNTIME_MODE.value, "model_id": model_id, **hashes} if hashes else {}
+
+
+def redact_summary_for_git(
+    summary: dict[str, Any], *, public_run_id: str | None = None,
+) -> dict[str, Any]:
+    """Project a generated run summary into the public metrics format."""
+    redacted = {
+        key: summary[key] for key in (
+            "created_at", "dataset", "canary_protected", "num_tasks", "num_docs", "model_id",
+            "runtime_mode", "pricing", "arms", "paired_bootstrap_accuracy",
+            "metric_comparisons", "failure_attribution", "outcome_counts",
+        )
+    }
+    run_id = summary["run_id"] if public_run_id is None else public_run_id
+    if not _TASK_ID_RE.fullmatch(run_id) or ".." in run_id or run_id == ".":
+        raise ValueError("Invalid public evaluation run ID")
+    redacted["run_id"] = run_id
+    canary = summary["canary_protected"]
+    if canary:
+        if type(summary["num_docs"]) is not int:
+            raise ValueError("Invalid Canary document count")
+        redacted["dataset"] = "Tevatron/browsecomp-plus (hard-subset)"
+    redacted["env_stamp"] = _public_stamp(summary["env_stamp"], summary["model_id"])
+    redacted["arm_env_stamps"] = {
+        arm: _public_stamp(summary["arm_env_stamps"][arm], summary["model_id"])
+        for arm in ("g1", "g2") if arm in summary["arm_env_stamps"]
+    }
     redacted["redacted"] = True
     redacted["canary_compliance_note"] = (
         "All plaintext BrowseComp-Plus prompts, gold answers, and trajectories are redacted "
         "in compliance with the official Canary anti-leakage policy."
     )
-    redacted_tasks: list[dict[str, Any]] = []
-    for t in redacted.get("tasks") or []:
-        t_clean = {
-            "task_id": t["task_id"],
-            "outcome_tag": t["outcome_tag"],
-            "g1": {
-                k: v
-                for k, v in t["g1"].items()
-                if k not in ("final_answer", "judge_reason", "retrieved_doc_ids")
-            },
-            "g2": {
-                k: v
-                for k, v in t["g2"].items()
-                if k not in ("final_answer", "judge_reason", "retrieved_doc_ids")
-            },
+    redacted["tasks"] = [
+        {
+            "task_id": f"task_{index:03d}" if canary else task["task_id"],
+            "outcome_tag": classify_outcome(bool(task["g1"]["correct"]), bool(task["g2"]["correct"])),
+            "g1": _public_arm_summary(task["g1"]),
+            "g2": _public_arm_summary(task["g2"]),
         }
-        redacted_tasks.append(t_clean)
-    redacted["tasks"] = redacted_tasks
+        for index, task in enumerate(summary["tasks"], start=1)
+    ]
     return redacted
 
 
@@ -589,10 +634,35 @@ async def run_eval_ablation(
     limit: int | None = None,
     n_bootstrap: int = 10_000,
     redacted_summary_out: Path | None = None,
+    private_root: Path | None = None,
 ) -> dict[str, Any]:
     manifest_bytes = contained_path(dataset_dir, "manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
+    canary = manifest.get("canary_protected") is not False
+    run_dir = require_private_output(run_dir, private_root=private_root) if canary else run_dir.resolve()
+    dataset_dir = dataset_dir.resolve()
     workspace_root = contained_path(dataset_dir, "workspace")
+    traj_dir = contained_path(run_dir, "trajectories")
+    summary_path = contained_path(run_dir, "summary.json")
+    raw_paths = (
+        run_dir, traj_dir, summary_path, contained_path(run_dir, "run_manifest.json"),
+        contained_path(run_dir, ".run_manifest.lock"),
+    )
+    if any(path.is_relative_to(workspace_root) for path in raw_paths):
+        raise ValueError("Evaluation outputs must be outside the corpus workspace")
+
+    public_run_id = None
+    if redacted_summary_out is not None:
+        redacted_summary_out = redacted_summary_out.resolve()
+        if any(
+            redacted_summary_out.is_relative_to(root) or root.is_relative_to(redacted_summary_out)
+            for root in (run_dir, dataset_dir)
+        ):
+            raise ValueError("Redacted summary output must be separate from the raw run and dataset")
+        public_run_id = redacted_summary_out.parent.name if redacted_summary_out.name == "summary.json" else run_id
+        if not _TASK_ID_RE.fullmatch(public_run_id) or ".." in public_run_id or public_run_id == ".":
+            raise ValueError("Invalid public evaluation run ID")
+
     task_bytes = contained_path(dataset_dir, "tasks.jsonl").read_bytes()
     records = [(json.loads(line), _sha256(line)) for line in task_bytes.splitlines() if line.strip()]
     if limit is not None:
@@ -611,11 +681,8 @@ async def run_eval_ablation(
         task_digests[task_id] = digest
     tasks = [task for task, _ in records]
 
-    run_dir = run_dir.resolve()
-    if run_dir.is_relative_to(workspace_root) or (
-        redacted_summary_out is not None
-        and redacted_summary_out.resolve().is_relative_to(workspace_root)
-    ):
+    trajectory_paths = {tid: contained_path(traj_dir, f"{tid}.json") for tid in task_digests}
+    if any(path.is_relative_to(workspace_root) for path in trajectory_paths.values()):
         raise ValueError("Evaluation outputs must be outside the corpus workspace")
     registries = {arm: build_arm_registry(arm) for arm in ("g1", "g2")}
     corpus_sha256 = _corpus_sha256(workspace_root)
@@ -646,10 +713,6 @@ async def run_eval_ablation(
     }
     fingerprint = _json_sha256(experiment)
     run_manifest = {"run_id": run_id, "experiment_fingerprint": fingerprint, "experiment": experiment}
-    run_dir.mkdir(parents=True, exist_ok=True)
-    traj_dir = contained_path(run_dir, "trajectories")
-    if traj_dir.is_relative_to(workspace_root):
-        raise ValueError("Evaluation outputs must be outside the corpus workspace")
     traj_dir.mkdir(parents=True, exist_ok=True)
     checkpoints = _validate_checkpoints(run_dir, traj_dir, run_manifest, task_digests)
 
@@ -660,7 +723,7 @@ async def run_eval_ablation(
 
     async def _process_one(task: dict[str, Any]) -> None:
         tid = str(task["task_id"])
-        traj_path = contained_path(traj_dir, f"{tid}.json")
+        traj_path = trajectory_paths[tid]
         if resume and tid in checkpoints:
             cached = checkpoints[tid]
             completed_tasks[tid] = cached["task_summary"]
@@ -718,8 +781,9 @@ async def run_eval_ablation(
                 "g2_events": g2_evs,
             },
         )
+        progress_label = "" if canary else f" {tid}"
         print(
-            f"[eval] {len(completed_tasks)}/{len(tasks)} {tid} | "
+            f"[eval] {len(completed_tasks)}/{len(tasks)}{progress_label} | "
             f"g1={'OK' if g1_sum['correct'] else g1_sum['failure_category']} ({g1_sum['steps']}s) | "
             f"g2={'OK' if g2_sum['correct'] else g2_sum['failure_category']} ({g2_sum['steps']}s)",
             flush=True,
@@ -761,7 +825,7 @@ async def run_eval_ablation(
         "run_id": run_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "dataset": manifest["dataset"],
-        "canary_protected": bool(manifest.get("canary_protected", False)),
+        "canary_protected": canary,
         "redacted": False,
         "num_tasks": len(ordered_tasks),
         "num_docs": manifest["num_docs"],
@@ -789,12 +853,10 @@ async def run_eval_ablation(
         "tasks": ordered_tasks,
     }
 
-    _write_json_atomic(contained_path(run_dir, "summary.json"), summary)
+    _write_json_atomic(summary_path, summary)
     if redacted_summary_out is not None:
+        redacted_payload = redact_summary_for_git(summary, public_run_id=public_run_id)
         redacted_summary_out.parent.mkdir(parents=True, exist_ok=True)
-        redacted_payload = redact_summary_for_git(summary)
-        if redacted_summary_out.name == "summary.json":
-            redacted_payload["run_id"] = redacted_summary_out.parent.name
         _write_json_atomic(redacted_summary_out, redacted_payload)
     return summary
 

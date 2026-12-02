@@ -19,6 +19,7 @@ from urllib.parse import urljoin
 
 import httpx
 
+from ...http_errors import SSRFBlockedError
 from ...protocols import ToolContext, ToolOutput
 
 _MAX_REDIRECT_HOPS = 3
@@ -37,10 +38,6 @@ _PRIVATE_NETWORKS = tuple(
 _PLATFORM_ADDRESSES = {"168.63.129.16", "fd00:ec2::254"}
 
 DNSResolver = Callable[[str, int], Awaitable[list[str]]]
-
-
-class SSRFBlockedError(ValueError):
-    """Raised when a URL targets a forbidden scheme, private/loopback/metadata IP, or bad redirect."""
 
 
 def _validate_ip(ip_str: str, *, allow_private: bool = False) -> str:
@@ -162,7 +159,7 @@ class SSRFSafeAsyncHTTPTransport(httpx.AsyncBaseTransport):
             method=request.method,
             url=pinned_url,
             headers=headers,
-            content=request.content,
+            stream=request.stream,
             extensions=extensions,
         )
         return await self._inner.handle_async_request(pinned_request)

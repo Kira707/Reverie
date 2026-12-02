@@ -19,9 +19,9 @@ from backend.routers.deps import (
     get_current_user,
     get_db,
     get_extension_service,
-    get_http_client,
     get_quota_service,
     get_settings_dep,
+    get_user_provider_client,
     require_admin,
 )
 from backend.schemas.auth import (
@@ -168,10 +168,10 @@ async def discover_provider_models(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     quota_service: QuotaService = Depends(get_quota_service),
-    http_client: httpx.AsyncClient = Depends(get_http_client),
+    user_provider_client: httpx.AsyncClient = Depends(get_user_provider_client),
 ) -> DiscoverModelsResponse:
     return await quota_service.discover_provider_models(
-        db, user.id, payload, http_client=http_client
+        db, user.id, payload, user_provider_client=user_provider_client
     )
 
 
@@ -292,11 +292,11 @@ async def get_extension_mcp(
 @router.post("/api/extensions/mcps/{mcp_id}/test", response_model=McpConnectionTestOut)
 async def test_extension_mcp(
     mcp_id: uuid.UUID,
-    admin: User = Depends(require_admin),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     ext_service: ExtensionService = Depends(get_extension_service),
 ) -> McpConnectionTestOut:
-    return await ext_service.test_mcp(db, admin.id, mcp_id)
+    return await ext_service.test_mcp(db, user.id, mcp_id)
 
 
 @router.patch("/api/extensions/mcps/{mcp_id}", response_model=McpExtensionOut)

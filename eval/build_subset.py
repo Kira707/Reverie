@@ -12,11 +12,19 @@ import hashlib
 import json
 import os
 import random
+import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from backend.reverie_runtime.sandbox.workspace import contained_path
+from eval.canary_guard import require_private_output
 
 DEFAULT_CANARY = (
     "BENCHMARK DATA SHOULD NEVER APPEAR AS PLAIN TEXT ONLINE. "
@@ -80,6 +88,29 @@ def _safe_doc_id(raw_id: Any) -> str:
     return cleaned.strip("_") or hashlib.sha256(str(raw_id).encode()).hexdigest()[:12]
 
 
+def _write_text_atomic(path: Path, content: str) -> None:
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(content)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def _dataset_paths(output_dir: Path) -> tuple[Path, Path, Path, Path]:
+    parsed = contained_path(output_dir, "workspace/.parsed")
+    catalog = contained_path(parsed, "catalog.json")
+    return (
+        parsed, catalog, contained_path(output_dir, "tasks.jsonl"),
+        contained_path(output_dir, "manifest.json"),
+    )
+
+
 def _write_frozen_dataset(
     output_dir: Path,
     *,
@@ -89,15 +120,16 @@ def _write_frozen_dataset(
     corpus_docs: dict[str, dict[str, str]],
     canary_protected: bool,
 ) -> dict[str, Any]:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    ws_dir = output_dir / "workspace"
-    parsed_dir = ws_dir / ".parsed"
+    parsed_dir, catalog_path, tasks_path, manifest_path = _dataset_paths(output_dir)
+    targets = {
+        doc_id: contained_path(parsed_dir, f"doc_{doc_id}.md") for doc_id in sorted(corpus_docs)
+    }
     parsed_dir.mkdir(parents=True, exist_ok=True)
 
     catalog_docs: dict[str, dict[str, Any]] = {}
     corpus_hasher = hashlib.sha256()
 
-    for doc_id in sorted(corpus_docs):
+    for doc_id, target in targets.items():
         doc = corpus_docs[doc_id]
         rel_parsed = f".parsed/doc_{doc_id}.md"
         title = doc.get("title") or f"Document {doc_id}"
@@ -109,8 +141,7 @@ def _write_frozen_dataset(
         header += f"DocID: {doc_id}\n\n"
         content = header + text.strip() + "\n"
 
-        target = ws_dir / rel_parsed
-        target.write_text(content, encoding="utf-8")
+        _write_text_atomic(target, content)
         encoded = content.encode("utf-8")
         corpus_hasher.update(rel_parsed.encode("utf-8"))
         corpus_hasher.update(encoded)
@@ -125,14 +156,11 @@ def _write_frozen_dataset(
             "status": "completed",
         }
 
-    (parsed_dir / "catalog.json").write_text(
-        json.dumps({"documents": catalog_docs}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    _write_text_atomic(catalog_path, json.dumps({"documents": catalog_docs}, ensure_ascii=False, indent=2))
 
     tasks_lines = [json.dumps(t, ensure_ascii=False, sort_keys=True) for t in tasks]
     tasks_payload = "\n".join(tasks_lines) + ("\n" if tasks_lines else "")
-    (output_dir / "tasks.jsonl").write_text(tasks_payload, encoding="utf-8")
+    _write_text_atomic(tasks_path, tasks_payload)
 
     manifest = {
         "dataset": dataset_name,
@@ -144,10 +172,7 @@ def _write_frozen_dataset(
         "tasks_sha256": hashlib.sha256(tasks_payload.encode("utf-8")).hexdigest(),
         "created_at_ms": int(time.time() * 1000),
     }
-    (output_dir / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    _write_text_atomic(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2))
     return manifest
 
 
@@ -159,8 +184,11 @@ def build_browsecomp_subset(
     seed: int = 2026,
     canary: str = DEFAULT_CANARY,
     hf_token: str | None = None,
+    private_root: Path | None = None,
 ) -> dict[str, Any]:
     """Download & decrypt Tevatron/browsecomp-plus and stream background docs from browsecomp-plus-corpus."""
+    output_dir = require_private_output(output_dir, private_root=private_root)
+    _dataset_paths(output_dir)
     from datasets import load_dataset
 
     ds = load_dataset("Tevatron/browsecomp-plus", split="test", token=hf_token)

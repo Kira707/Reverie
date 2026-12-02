@@ -60,8 +60,8 @@ def get_extension_service(request: Request) -> ExtensionService:
     return request.app.state.extension_service
 
 
-def get_http_client(request: Request) -> httpx.AsyncClient:
-    return request.app.state.http_client
+def get_user_provider_client(request: Request) -> httpx.AsyncClient:
+    return request.app.state.user_provider_client
 
 
 async def get_current_user(

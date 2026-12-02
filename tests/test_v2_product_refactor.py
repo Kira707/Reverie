@@ -329,9 +329,9 @@ async def test_v2_product_refactor_full_gateway_flow(
             )
             assert invalid.status_code == 422
 
-            # Proxy model discovery using mocked app http_client
-            orig_client = app.state.http_client
-            app.state.http_client = httpx.AsyncClient(
+            # Proxy model discovery using the user-provider client dependency.
+            orig_client = app.state.user_provider_client
+            app.state.user_provider_client = httpx.AsyncClient(
                 transport=httpx.MockTransport(
                     lambda _r: httpx.Response(
                         200,
@@ -352,8 +352,8 @@ async def test_v2_product_refactor_full_gateway_flow(
                     "claude-3-7-sonnet",
                 ]
             finally:
-                await app.state.http_client.aclose()
-                app.state.http_client = orig_client
+                await app.state.user_provider_client.aclose()
+                app.state.user_provider_client = orig_client
 
             # --- 3. Quick-Start in Default Folder, Explicit Platform Model, Tri-State & Pin/Duplicate ---
             r_qs = await client.post(

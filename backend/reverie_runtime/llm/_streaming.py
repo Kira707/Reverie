@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from ..http_errors import SSRFBlockedError
 from .types import LLMError
 
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
@@ -66,7 +67,14 @@ def stream_error(error: Any) -> LLMError:
     return LLMError(str(error))
 
 
-def transport_error(exc: httpx.HTTPError | ConnectionError, *, started: bool = False) -> LLMError:
+def transport_error(
+    exc: httpx.HTTPError | ConnectionError | SSRFBlockedError, *, started: bool = False,
+) -> LLMError:
+    if isinstance(exc, SSRFBlockedError):
+        return LLMError(
+            "Model provider request blocked by outbound network policy",
+            kind="policy_blocked", semantic_output_started=started,
+        )
     transient = isinstance(
         exc, (httpx.NetworkError, httpx.RemoteProtocolError, httpx.TimeoutException, ConnectionError)
     )

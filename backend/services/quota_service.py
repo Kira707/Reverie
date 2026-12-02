@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import ipaddress
 import secrets
 import time
 import uuid
@@ -14,8 +13,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, Literal
-from urllib.parse import urlparse
 from weakref import WeakValueDictionary
 
 import httpx
@@ -98,17 +97,30 @@ def _clean_models(models: list[str] | None, fallback: str = "") -> list[str]:
 
 def _validate_provider_url(url: str) -> str:
     clean = url.strip().rstrip("/")
-    parsed = urlparse(clean)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValidationError("Invalid provider base URL; must use http:// or https://")
-    # Always block cloud metadata endpoints.
     try:
-        ip = ipaddress.ip_address(parsed.hostname)
-        if ip.is_link_local:
-            raise ValidationError("Provider URL cannot target link-local metadata addresses")
-    except ValueError:
-        pass
+        parsed = httpx.URL(clean)
+    except httpx.InvalidURL:
+        raise ValidationError("Invalid provider base URL") from None
+    if parsed.scheme not in ("http", "https") or not parsed.host or parsed.userinfo or parsed.fragment:
+        raise ValidationError("Provider base URL must use HTTP(S) without credentials or a fragment")
     return clean
+
+
+async def _scope_provider_credentials(request: httpx.Request) -> None:
+    origin = (request.url.scheme, request.url.host, request.url.port)
+    if request.extensions.setdefault("provider_origin", origin) != origin:
+        request.headers.pop("Authorization", None)
+        request.headers.pop("x-api-key", None)
+
+
+def create_user_provider_client(*, timeout: float) -> httpx.AsyncClient:
+    """Create a client for user-configured providers with no shared upstream cookies."""
+    return httpx.AsyncClient(
+        transport=SSRFSafeAsyncHTTPTransport(), trust_env=False, timeout=timeout,
+        follow_redirects=True, max_redirects=5,
+        cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
+        event_hooks={"request": [_scope_provider_credentials]},
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -593,7 +605,7 @@ class QuotaService:
         user_id: uuid.UUID,
         payload: DiscoverModelsRequest,
         *,
-        http_client: httpx.AsyncClient | None = None,
+        user_provider_client: httpx.AsyncClient | None = None,
     ) -> DiscoverModelsResponse:
         """Proxy model-list & reachability probe from backend so API keys never leak to browsers."""
         protocol: ProviderProtocol
@@ -645,15 +657,11 @@ class QuotaService:
             }
 
         started = time.monotonic()
-        owns_client = http_client is None
-        if owns_client:
-            transport = SSRFSafeAsyncHTTPTransport() if self._settings.env == "prod" else None
-            client = httpx.AsyncClient(timeout=20.0, transport=transport)
-        else:
-            client = http_client
+        owns_client = user_provider_client is None
+        client = user_provider_client or create_user_provider_client(timeout=20.0)
 
         try:
-            resp = await client.get(url, headers=headers)
+            resp = await client.get(url, headers=headers, timeout=20.0)
             latency_ms = int((time.monotonic() - started) * 1000)
             if resp.status_code >= 400:
                 return DiscoverModelsResponse(

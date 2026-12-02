@@ -149,7 +149,7 @@ async def test_mcp_routes_mask_migrate_and_enforce_policy(tmp_path, monkeypatch)
             current = outsider
             assert (await client.get(base)).json() == []
             assert (await client.get(f"{base}/{old_id}")).status_code == 404
-            assert (await client.post(f"{base}/{old_id}/test")).status_code == 403
+            assert (await client.post(f"{base}/{old_id}/test")).status_code == 404
             current = admin
             diagnostic = await client.post(f"{base}/{old_id}/test")
             assert diagnostic.status_code == 200 and diagnostic.json()["status"] == "ok", diagnostic.text

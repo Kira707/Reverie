@@ -37,7 +37,7 @@ from backend.services.extension_service import ExtensionService
 from backend.services.interactions import WAITING_STATUSES
 from backend.services.pg_event_store import PgEventStore
 from backend.services.project_service import ProjectService
-from backend.services.quota_service import QuotaService
+from backend.services.quota_service import QuotaService, create_user_provider_client
 from backend.services.rag_service import RAGService
 from backend.services.session_service import SessionService
 from backend.services.turn_manager import ModelFactory, TurnManager
@@ -65,6 +65,7 @@ def create_app(
         owns_coord = coordinator is None
         coord: CoordinationBackend = coordinator or RedisCoordinator(cfg.redis_url)
         http_client = httpx.AsyncClient(timeout=120.0)
+        user_provider_client = create_user_provider_client(timeout=120.0)
         parse_pool = ProcessPoolExecutor(max_workers=1) if enable_process_pool else None
 
         event_bus = EventBus(coord, user_queue_size=cfg.user_event_queue_size)
@@ -93,6 +94,7 @@ def create_app(
             extension_service=extension_service,
             rag_service=rag_service,
             http_client=http_client,
+            user_provider_client=user_provider_client,
             model_factory=model_factory,
             event_bus=event_bus,
         )
@@ -110,7 +112,7 @@ def create_app(
         app.state.settings = cfg
         app.state.db = db_mgr
         app.state.coordinator = coord
-        app.state.http_client = http_client
+        app.state.user_provider_client = user_provider_client
         app.state.event_store = event_store
         app.state.quota_service = quota_service
         app.state.project_service = project_service
@@ -148,6 +150,7 @@ def create_app(
             await turn_manager.shutdown()
             await project_service.shutdown()
             await event_bus.close()
+            await user_provider_client.aclose()
             await http_client.aclose()
             if parse_pool is not None:
                 parse_pool.shutdown(wait=False, cancel_futures=True)

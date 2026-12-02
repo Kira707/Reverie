@@ -173,6 +173,7 @@ class TurnManager:
         coordinator: CoordinationBackend,
         quota_service: QuotaService,
         project_service: ProjectService,
+        user_provider_client: httpx.AsyncClient,
         extension_service: ExtensionService | None = None,
         rag_service: RAGService | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -189,6 +190,7 @@ class TurnManager:
         self._extensions = extension_service or ExtensionService(settings)
         self._rag = rag_service
         self._http_client = http_client
+        self._user_provider_client = user_provider_client
         self._model_factory = model_factory or _default_model_factory
         self._heartbeat_s = heartbeat_interval_s
         self._bus = event_bus or EventBus(coordinator, user_queue_size=settings.user_event_queue_size)
@@ -206,6 +208,10 @@ class TurnManager:
 
     def workspace_dir(self, project_id: uuid.UUID):
         return self._projects.workspace_path(project_id)
+
+    def _adapter_for_credentials(self, creds: ResolvedLLMCredentials) -> ModelAdapter:
+        client = self._user_provider_client if creds.is_byok else self._http_client
+        return self._model_factory(creds, client)
 
     async def build_model_adapter(
         self,
@@ -228,7 +234,7 @@ class TurnManager:
             model_override=model_override,
             user_preferences=prefs,
         )
-        return self._model_factory(creds, self._http_client), creds
+        return self._adapter_for_credentials(creds), creds
 
     def metered_store(
         self, user_id: uuid.UUID, creds: ResolvedLLMCredentials, *,
@@ -736,7 +742,7 @@ class TurnManager:
             attach_mode_hooks(hooks, exec_mode, goal_contract=active_goal_contract)
             hooks.on_pre_execute(ApprovalPolicy(approval_mode=approval_mode))
 
-            adapter = self._model_factory(creds, self._http_client)
+            adapter = self._adapter_for_credentials(creds)
             # Only forward thinking_effort and non-routine overrides to adapter; temp/max_tokens stripped.
             param_overrides: dict[str, Any] = {}
             if eff_effort is not None:

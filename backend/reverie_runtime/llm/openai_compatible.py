@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from ..http_errors import SSRFBlockedError
 from ._streaming import http_response_error, is_json_object, stream_error, transport_error
 from .pricing import calculate_cost_usd
 from .profiles import ModelProfile, ParameterResolver, match_model_profile
@@ -280,7 +281,7 @@ class OpenAICompatibleAdapter:
             if raw_usage:
                 exc.usage = _extract_usage(raw_usage, response_model, profile)
             raise
-        except (httpx.HTTPError, ConnectionError) as exc:
+        except (httpx.HTTPError, ConnectionError, SSRFBlockedError) as exc:
             error = transport_error(exc, started=semantic_started)
             if raw_usage:
                 error.usage = _extract_usage(raw_usage, response_model, profile)
@@ -360,7 +361,7 @@ class OpenAICompatibleAdapter:
             if resp.status_code >= 400:
                 raise await http_response_error(resp)
             data = resp.json()
-        except (httpx.HTTPError, ConnectionError) as exc:
+        except (httpx.HTTPError, ConnectionError, SSRFBlockedError) as exc:
             raise transport_error(exc) from exc
         finally:
             if owns_client:
