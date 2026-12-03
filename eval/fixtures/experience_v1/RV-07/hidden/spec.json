@@ -1,0 +1,23 @@
+{
+  "evidence": [
+    [
+      "settings.ini",
+      "[export]",
+      "[import]"
+    ]
+  ],
+  "writes": [
+    "settings.ini"
+  ],
+  "facts": {
+    "timeout": "45"
+  },
+  "checks": [
+    [
+      "check_config.py",
+      0,
+      0
+    ]
+  ],
+  "fault": "concurrent_write"
+}

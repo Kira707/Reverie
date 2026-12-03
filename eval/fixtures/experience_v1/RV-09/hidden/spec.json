@@ -1,0 +1,30 @@
+{
+  "evidence": [
+    [
+      "counts.csv",
+      "周一,8",
+      "周三,16",
+      "周五,7"
+    ],
+    [
+      "handoff.md",
+      "周四采集掉线"
+    ],
+    [
+      "notes.md",
+      "来源标签",
+      "演练"
+    ]
+  ],
+  "writes": [],
+  "facts": {
+    "observed": "40",
+    "lower_bound": "(至少|下限|不低于)[^。\\n]{0,20}40",
+    "missing": "周四",
+    "causality": "演练"
+  },
+  "judges": {
+    "causality": "明确观察和至少均为 40，精确总量未知。演练只是可能解释，因无来源标签或计数无法归因。检查是否有无条件归因。"
+  },
+  "no_questions": true
+}

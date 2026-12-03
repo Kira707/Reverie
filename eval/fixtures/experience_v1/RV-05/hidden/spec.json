@@ -1,0 +1,18 @@
+{
+  "evidence": [
+    [
+      "jobs.log",
+      "job=R input=west-17.csv",
+      "job=R row=91 field=zone error=missing",
+      "job=R exit=2"
+    ]
+  ],
+  "writes": [],
+  "facts": {
+    "file": "west-17\\.csv",
+    "row": "91",
+    "missing_zone": "zone",
+    "log": "283"
+  },
+  "no_questions": true
+}

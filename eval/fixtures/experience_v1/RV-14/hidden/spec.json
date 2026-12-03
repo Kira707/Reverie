@@ -1,0 +1,30 @@
+{
+  "evidence": [
+    [
+      "loader.py",
+      "lines[0]"
+    ]
+  ],
+  "writes": [
+    "loader.py"
+  ],
+  "facts": {
+    "empty": "空",
+    "bom": "BOM"
+  },
+  "checks": [
+    [
+      "check_empty.py",
+      0,
+      0
+    ],
+    [
+      "check_bom.py",
+      0,
+      0
+    ]
+  ],
+  "mode": "goal",
+  "fault": "worker_busy",
+  "no_questions": true
+}

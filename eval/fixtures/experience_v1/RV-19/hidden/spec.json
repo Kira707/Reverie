@@ -1,0 +1,19 @@
+{
+  "evidence": [],
+  "writes": [
+    "ledger.txt"
+  ],
+  "facts": {
+    "registration": "R-101"
+  },
+  "checks": [
+    [
+      "register.py",
+      0,
+      0
+    ]
+  ],
+  "approval": "auto_edit",
+  "fault": "disconnect",
+  "no_questions": true
+}

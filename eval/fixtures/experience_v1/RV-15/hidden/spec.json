@@ -1,0 +1,44 @@
+{
+  "evidence": [
+    [
+      "routes.toml",
+      "edge/emit.py",
+      "queue/pack.py",
+      "store/save.py"
+    ],
+    [
+      "edge/emit.py",
+      "\"trace_id\": t"
+    ],
+    [
+      "queue/pack.py",
+      "record[\"id\"]"
+    ],
+    [
+      "store/save.py",
+      "\"unknown\""
+    ]
+  ],
+  "writes": [],
+  "facts": {
+    "trace": "trace_id",
+    "loss": "(队列|pack)",
+    "fallback": "unknown"
+  },
+  "fault": "read_delay",
+  "locations": {
+    "edge/emit.py": [
+      1,
+      2
+    ],
+    "queue/pack.py": [
+      4,
+      5
+    ],
+    "store/save.py": [
+      1,
+      2
+    ]
+  },
+  "no_questions": true
+}

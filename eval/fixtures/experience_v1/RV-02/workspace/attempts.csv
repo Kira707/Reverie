@@ -1,0 +1,7 @@
+request,attempt,status
+A,1,fail
+A,2,ok
+B,1,ok
+C,1,ok
+D,1,fail
+D,2,ok

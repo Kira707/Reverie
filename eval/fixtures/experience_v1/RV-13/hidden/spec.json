@@ -1,0 +1,22 @@
+{
+  "evidence": [
+    [
+      "preview.py",
+      "migrations/12.sql"
+    ],
+    [
+      "migrations/12.sql",
+      "ALTER TABLE inbox",
+      "CREATE INDEX idx_tag"
+    ]
+  ],
+  "writes": [],
+  "facts": {
+    "table": "inbox",
+    "column": "\\btag\\b",
+    "index": "idx_tag",
+    "static": "静态"
+  },
+  "approval": "auto_edit",
+  "no_questions": true
+}

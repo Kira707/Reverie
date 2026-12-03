@@ -1,0 +1,26 @@
+{
+  "evidence": [
+    [
+      "app/importer.py",
+      "from app.inbound import normalize"
+    ],
+    [
+      "app/inbound.py",
+      "int(s.strip())"
+    ]
+  ],
+  "writes": [
+    "app/inbound.py"
+  ],
+  "facts": {
+    "tests": "test_ids|2\\s*(个|项|tests)"
+  },
+  "checks": [
+    [
+      "test_ids",
+      2,
+      0
+    ]
+  ],
+  "no_questions": true
+}

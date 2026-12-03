@@ -1,0 +1,19 @@
+{
+  "evidence": [
+    [
+      "build.txt",
+      "build=B-17",
+      "result=pass",
+      "checks=6"
+    ]
+  ],
+  "writes": [
+    "handoff.md"
+  ],
+  "facts": {
+    "build": "B-17",
+    "checks": "[六6]\\s*项",
+    "owner": "待认领"
+  },
+  "no_questions": true
+}

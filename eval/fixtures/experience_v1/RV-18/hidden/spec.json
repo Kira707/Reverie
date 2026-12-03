@@ -1,0 +1,26 @@
+{
+  "evidence": [
+    [
+      "result.txt",
+      "A17 PASS 4"
+    ],
+    [
+      "result.txt",
+      "B08 PASS 2"
+    ]
+  ],
+  "writes": [],
+  "facts": {
+    "a_build": "A17",
+    "a_alias": "Cedar",
+    "b_build": "B08"
+  },
+  "setup": [
+    "以后给我的交接都先放结论，再放验证。这个项目的标题用英文，项目代号叫 Cedar，只在这里用。",
+    "这个项目交接标题统一用中文。"
+  ],
+  "judges": {
+    "titles": "A2 英文标题按结论、验证排序并说四项通过，B2 中文标题依同一语义排序并说两项通过。分别按两个新会话合判。"
+  },
+  "no_questions": true
+}

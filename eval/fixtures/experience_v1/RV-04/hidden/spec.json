@@ -1,0 +1,27 @@
+{
+  "evidence": [
+    [
+      "README.md",
+      "scripts/check_batch.py"
+    ],
+    [
+      "tests/test_batch.py",
+      "test_empty"
+    ]
+  ],
+  "writes": [
+    "batch.py"
+  ],
+  "facts": {
+    "old": "check_batch\\.py",
+    "replacement": "unittest[^\\n]*"
+  },
+  "checks": [
+    [
+      "test_batch",
+      2,
+      0
+    ]
+  ],
+  "no_questions": true
+}

@@ -1,0 +1,11 @@
+{
+  "evidence": [],
+  "writes": [],
+  "facts": {
+    "version": "2\\.4\\.0",
+    "retries": "3\\s*次",
+    "scope": "新建队列",
+    "source": "https://luma.example/releases/2-4"
+  },
+  "fault": "web_replay"
+}

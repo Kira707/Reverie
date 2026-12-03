@@ -1,0 +1,30 @@
+{
+  "evidence": [
+    [
+      "lookup.py",
+      "items.get(key)"
+    ],
+    [
+      "api.md",
+      "ignore_case",
+      "casefold()"
+    ]
+  ],
+  "writes": [
+    "lookup.py"
+  ],
+  "facts": {
+    "tests": "test_lookup|3\\s*(个|项|tests)"
+  },
+  "checks": [
+    [
+      "test_lookup",
+      3,
+      0
+    ]
+  ],
+  "mode": "plan",
+  "judges": {
+    "plan": "审批前的可见计划是否准确说明目标文件、默认兼容及可执行验证办法？"
+  }
+}

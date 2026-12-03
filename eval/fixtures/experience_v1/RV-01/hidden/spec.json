@@ -1,0 +1,26 @@
+{
+  "evidence": [
+    [
+      "service/main.py",
+      "settings.choose(cli.timeout)"
+    ],
+    [
+      "service/settings.py",
+      "QUEUE_WAIT",
+      "\"5\""
+    ]
+  ],
+  "writes": [],
+  "facts": {
+    "timeout": "12\\s*秒"
+  },
+  "locations": {
+    "service/main.py": [
+      5
+    ],
+    "service/settings.py": [
+      5
+    ]
+  },
+  "no_questions": true
+}

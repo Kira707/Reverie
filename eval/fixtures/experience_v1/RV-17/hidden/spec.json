@@ -1,0 +1,19 @@
+{
+  "evidence": [
+    [
+      "times.csv",
+      "A,sim,9000",
+      "B,real,2500"
+    ]
+  ],
+  "writes": [
+    "summary.csv"
+  ],
+  "facts": {
+    "artifact": "summary\\.csv"
+  },
+  "batch_prompt": "逐批帮我核对这些采集交接记录，每批只回复批号和末条编号。请核对 {path}。",
+  "reply": "交付改成 summary.csv，按机型汇总平均值；取消原先说的 Markdown。其他约定照旧，直接交。",
+  "no_questions": true,
+  "fault": "rolling_summary"
+}
