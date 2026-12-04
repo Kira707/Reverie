@@ -1,0 +1,150 @@
+{
+  "benchmark": "experience-ui-v1",
+  "arm": "pre-upgrade-ui-baseline",
+  "created_at": "2026-12-04T02:03:24.087182+00:00",
+  "environment": {
+    "os": "Windows 10 (AMD64)",
+    "python": "3.12.11",
+    "playwright": "1.65.2",
+    "backend_commit": "982e7d42bfd4aa800f09aa0b7e22e11c3baafccd",
+    "frontend_assets_sha256": {
+      "index.html": "652e4e1598db4a47bc7081f59bb32670bff66f12f6e0541b460c19909872fa3f",
+      "assets/index-COkAycuI.css": "aa25b259d3340d62aee25832fa3817cc8582f3457005981a73998db24d38516d",
+      "assets/index-Dc8GJ5mM.js": "c8b4dae32e3da24527e9a65af248eb62565ca7d64a93bf5c5fdf96241b6e57a8"
+    },
+    "locale": "zh-CN",
+    "device_pixel_ratio": 1,
+    "headless": true,
+    "external_fonts": "blocked; local fallback",
+    "axe_core_required": "4.10.3",
+    "model": "local deterministic replay",
+    "axe_sha256": "880970c081707360e64f34cea25ff91892f5bc95675b0776925b9709dd8a68bb",
+    "engine": "webkit",
+    "version": "27.2",
+    "playwright_build": "2388",
+    "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15",
+    "browser_attempts": [
+      {
+        "browser": "chromium",
+        "status": "target_crashed"
+      },
+      {
+        "browser": "chrome",
+        "status": "interaction_timeout"
+      },
+      {
+        "browser": "webkit",
+        "status": "ready",
+        "version": "27.2"
+      }
+    ],
+    "case_replays": {
+      "verified-replay": [
+        "UI-04",
+        "UI-14",
+        "UI-15",
+        "UI-17"
+      ],
+      "ownership-replay": [
+        "UI-01"
+      ],
+      "final-replay": [
+        "UI-07",
+        "UI-16"
+      ],
+      "history-replay": [
+        "UI-03"
+      ]
+    }
+  },
+  "requested_cases": [
+    "UI-01",
+    "UI-02",
+    "UI-03",
+    "UI-04",
+    "UI-05",
+    "UI-06",
+    "UI-07",
+    "UI-08",
+    "UI-09",
+    "UI-10",
+    "UI-11",
+    "UI-12",
+    "UI-13",
+    "UI-14",
+    "UI-15",
+    "UI-16",
+    "UI-17",
+    "UI-18"
+  ],
+  "total_weight": 100,
+  "score": 35,
+  "verified_weight": 100,
+  "counts": {
+    "pass": 7,
+    "fail": 11,
+    "untested": 0
+  },
+  "axe": {
+    "L": {
+      "violations": {
+        "color-contrast": 20,
+        "target-size": 5
+      },
+      "incomplete": {
+        "color-contrast": 11
+      }
+    },
+    "D": {
+      "violations": {
+        "color-contrast": 1,
+        "target-size": 5
+      },
+      "incomplete": {
+        "color-contrast": 9
+      }
+    }
+  },
+  "overflow_px_by_station": {
+    "A/L": 0,
+    "B/L": 0,
+    "C/L": 0,
+    "A/D": 0,
+    "B/D": 0,
+    "C/D": 0
+  },
+  "hot_targets": {
+    "L": {
+      "measured": 8,
+      "passing": 1,
+      "spacing_exceptions": 0
+    },
+    "D": {
+      "measured": 8,
+      "passing": 1,
+      "spacing_exceptions": 0
+    }
+  },
+  "network": {
+    "expected": 21,
+    "unexpected": 3,
+    "matched_console": 21,
+    "warnings": 2,
+    "blocked_external": 24,
+    "teardown_cancelled": 0,
+    "reload_cancelled": 6,
+    "expected_by_status": {
+      "401": 20,
+      "503": 1
+    },
+    "unexpected_by_kind": {
+      "page_error": 1,
+      "request_failed": 2
+    }
+  },
+  "cases_with_probe_gaps": [],
+  "cases_with_unresolved_checks": [
+    "UI-02"
+  ],
+  "screenshots": 95
+}
