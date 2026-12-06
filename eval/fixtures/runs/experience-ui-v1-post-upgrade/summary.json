@@ -1,16 +1,16 @@
 {
   "benchmark": "experience-ui-v1",
   "arm": "post-upgrade-ui",
-  "created_at": "2026-12-06T16:56:28.126818+00:00",
+  "created_at": "2026-12-06T22:32:08.442126+00:00",
   "environment": {
     "os": "Windows 10 (AMD64)",
     "python": "3.12.11",
     "playwright": "1.65.2",
-    "backend_commit": "3c795df93c4d0af512231b1c6d6d64faf141db26",
+    "backend_commit": "6a9c6983d5365e11ee23eba8460e08769e2537f7",
     "frontend_assets_sha256": {
-      "index.html": "6137c16dd6ac12266f1ddb0127de465e2f3d1327c06500082b36c0def14f57ca",
+      "index.html": "8eabfbe465bd4e1a4ef0fa9a7ccd881dd5aa21bab9cd8923554ce73002203974",
       "assets/index-BumWxyez.css": "855886fdd773eb33d33cec7e93b452ce1cd0e5c84a84020b92fad5184b3ff5a1",
-      "assets/index-C4FvuyCL.js": "cac94d6eb0b26217d46ca141280242cdc342c69ac42271e97363e516a2bc7cc6"
+      "assets/index-DKmJAqM3.js": "d97a570b0ebf9e4e6abce7d69d3704edfc3d2bda16c44468a2278d1c6e2b0240"
     },
     "locale": "zh-CN",
     "device_pixel_ratio": 1,
@@ -91,19 +91,16 @@
   },
   "network": {
     "expected": 1,
-    "unexpected": 3,
+    "unexpected": 0,
     "matched_console": 1,
     "warnings": 2,
     "blocked_external": 24,
     "teardown_cancelled": 0,
-    "reload_cancelled": 7,
+    "reload_cancelled": 3,
     "expected_by_status": {
       "503": 1
     },
-    "unexpected_by_kind": {
-      "page_error": 2,
-      "request_failed": 1
-    }
+    "unexpected_by_kind": {}
   },
   "cases_with_probe_gaps": [],
   "cases_with_unresolved_checks": [],
