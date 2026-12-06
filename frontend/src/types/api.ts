@@ -278,6 +278,7 @@ export interface FileTreeNode {
   size_bytes: number;
   modified_ms: number;
   parse_status: ParseStatus;
+  is_example?: boolean;
   children: FileTreeNode[];
 }
 

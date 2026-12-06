@@ -8,6 +8,7 @@ the model-visible ``content`` payload.
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_left
 import codecs
 import difflib
 import fnmatch
@@ -16,17 +17,22 @@ import json
 import os
 import re
 import shutil
+import threading
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 from ...protocols import ToolContext, ToolOutput
 from ...sandbox.process import run_process
 from ...sandbox.workspace import (
-    PathContainmentError, WorkspaceQuotaManager, contained_path, open_contained_file,
+    PathContainmentError, WorkspaceQuotaManager, contained_path, finish_workspace_operation, open_contained_file,
     run_workspace_operation, workspace_relative_path,
 )
 
 _DEFAULT_READ_WINDOW = 250
+_EDIT_MATCH_HINTS = 5
+_DISPLAY_LINE_PREFIX = re.compile(r"^[ \t]*\d+ \| ?", re.MULTILINE)
+_FILE_NEWLINE = re.compile(r"\r\n|\r|\n")
 _READ_CHUNK_BYTES = 64 * 1024
 _READ_OUTPUT_BYTES = 64 * 1024
 _READ_LINE_BYTES = 16 * 1024
@@ -38,12 +44,13 @@ _SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv"})
 
 def _unified_diff(rel_path: str, before: str, after: str) -> str:
     lines = difflib.unified_diff(
-        before.splitlines(keepends=True),
-        after.splitlines(keepends=True),
+        _normalize_newlines(before).splitlines(keepends=True),
+        _normalize_newlines(after).splitlines(keepends=True),
         fromfile=f"a/{rel_path}",
         tofile=f"b/{rel_path}",
     )
-    return "".join(lines)
+    return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                   for line in lines)
 
 
 def _parsed_original(root: Path, rel: str) -> str | None:
@@ -63,8 +70,23 @@ def _parsed_original(root: Path, rel: str) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+async def _run_cancellable_read(function, *args, **kwargs):
+    stop = threading.Event()
+    operation = asyncio.create_task(asyncio.to_thread(function, *args, stop=stop, **kwargs))
+    try:
+        return await asyncio.shield(operation)
+    except asyncio.CancelledError:
+        stop.set()
+        try:
+            await finish_workspace_operation(operation)
+        except Exception:
+            # Cancellation owns the outcome, including errors from a read already unwinding.
+            pass
+        raise
+
+
 def _scan_read_lines(
-    root: Path, rel: str, start: int, end: int, *, track_pages: bool = False,
+    root: Path, rel: str, start: int, end: int, *, stop: threading.Event, track_pages: bool = False,
 ) -> tuple[int, list[str], tuple[int, int] | None]:
     decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(), True)
     rows: list[str] = []
@@ -121,7 +143,7 @@ def _scan_read_lines(
     with open_contained_file(root, rel) as source:
         if os.fstat(source.fileno()).st_size == 0:
             return 0, [], None
-        while True:
+        while not stop.is_set():
             raw = source.read(_READ_CHUNK_BYTES)
             text = decoder.decode(raw, final=not raw)
             offset = 0
@@ -137,44 +159,86 @@ def _scan_read_lines(
     return line_number - 1, rows, pages
 
 
+def _directory_rows(
+    root: Path, directory: Path, start: int, end: int, *, stop: threading.Event,
+) -> tuple[int, list[str]]:
+    entries = []
+    for child in directory.iterdir():
+        if stop.is_set():
+            break
+        try:
+            safe_child = contained_path(root, child.relative_to(root).as_posix())
+        except (OSError, PathContainmentError):
+            continue
+        if safe_child.is_dir():
+            entries.append((child.name, "dir"))
+        elif safe_child.is_file():
+            entries.append((child.name, "file"))
+    entries.sort(key=lambda entry: (entry[0].casefold(), entry[0]))
+    return len(entries), [
+        f"{index:>5} | {kind:<4} {name}"
+        for index, (name, kind) in enumerate(entries[start - 1:end], start)
+    ]
+
+
 async def tool_read(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     rel = workspace_relative_path(args["path"]).as_posix()
-    start = max(1, int(args.get("start_line") or 1))
-    explicit_end = args.get("end_line")
-    end = start + _DEFAULT_READ_WINDOW - 1 if explicit_end is None else int(explicit_end)
-    if end < start:
-        raise ValueError(f"end_line ({end}) must be >= start_line ({start})")
+    start = args.get("start_line", 1)
+    end = args.get("end_line", start + _DEFAULT_READ_WINDOW - 1)
+    path = contained_path(ctx.workspace_root, rel)
+    directory = path.is_dir()
 
     parsed = rel.casefold().startswith(".parsed/") and rel.casefold().endswith(".md")
-    original = await asyncio.to_thread(_parsed_original, ctx.workspace_root, rel) if parsed else None
+    original = await run_workspace_operation(_parsed_original, ctx.workspace_root, rel) if parsed else None
     source: dict[str, Any] = {"source_kind": "document" if parsed else "workspace", "path": rel}
     if parsed:
         source["parsed_path"] = rel
     if original:
         source["original_path"] = original
-    total, numbered, pages = await asyncio.to_thread(
-        _scan_read_lines, ctx.workspace_root, rel, start, end,
-        track_pages=bool(original and original.casefold().endswith(".pdf")),
-    )
+    pages = None
+    if directory:
+        # Bound each listing page before the L3 preview is applied.
+        total, numbered = await _run_cancellable_read(
+            _directory_rows, ctx.workspace_root.resolve(), path, start, min(end, start + 249),
+        )
+    else:
+        total, numbered, pages = await _run_cancellable_read(
+            _scan_read_lines, ctx.workspace_root, rel, start, end,
+            track_pages=bool(original and original.casefold().endswith(".pdf")),
+        )
+    unit = "entries" if directory else "lines"
     if total == 0:
-        return ToolOutput(content=f"[{rel}] (empty file, 0 lines)", source=source)
+        empty = "directory" if directory else "file"
+        return ToolOutput(content=f"[{rel}] (empty {empty}, 0 {unit})", source=source)
 
     if start > total:
         return ToolOutput(
-            content=f"[{rel}] start_line={start} exceeds total lines ({total}).",
-            is_error=True,
-            source=source,
+            content=f"[READ_RANGE] {rel}: start_line={start} exceeds total {unit} ({total}).",
+            is_error=True, error_kind="invalid_arguments", source=source,
         )
 
     end = start + len(numbered) - 1
     source.update(start_line=start, end_line=end)
+    if directory:
+        source["directory"] = True
     if pages:
         source.update(start_page=pages[0], end_page=pages[1])
-    header = f"[{rel} | lines {start}-{end} of {total}]"
-    footer = ""
     if end < total:
-        footer = f"\n... ({total - end} more lines; call read with start_line={end + 1} to continue)"
-    return ToolOutput(content=f"{header}\n" + "\n".join(numbered) + footer, source=source)
+        source["next_start_line"] = end + 1
+    return ToolOutput(
+        content=format_read_page(rel, unit, start, end, total, numbered),
+        source=source, read_total_lines=total,
+    )
+
+
+def format_read_page(path: str, unit: str, start: int, end: int, total: int, rows: list[str]) -> str:
+    parts = [f"[{path} | {unit} {start}-{end} of {total}]", *rows]
+    if end < total:
+        parts.append(f"... ({total - end} more {unit}; call read with next_start_line={end + 1} "
+                     f"as start_line={end + 1} to continue)")
+    if unit == "lines" and end < total:
+        parts.append("For edit.old_text, copy the text without the displayed line-number prefixes.")
+    return "\n".join(parts)
 
 
 async def tool_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
@@ -206,53 +270,143 @@ async def tool_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     )
 
 
+def _normalize_newlines(text: str) -> str:
+    return _FILE_NEWLINE.sub("\n", text)
+
+
+def _edit_hint(before: str, old_text: str) -> str:
+    cleaned = _DISPLAY_LINE_PREFIX.sub("", old_text)
+    expected = [" ".join(line.split()) for line in cleaned.split("\n")]
+    if not any(expected):
+        return ""
+    lines = before.split("\n")
+    first = expected[0]
+    best_line = None
+    best_score = 0.75
+    for index, line in enumerate(lines):
+        candidate = " ".join(line.split())
+        if candidate == first and first:
+            best_line = index + 1
+            break
+        if index < 5000 and min(len(candidate), len(first)) >= 5:
+            matcher = difflib.SequenceMatcher(None, first[:160], candidate[:160])
+            ratio = matcher.ratio() if matcher.quick_ratio() > best_score else 0.0
+            if ratio > best_score:
+                best_score, best_line = ratio, index + 1
+    if best_line is None:
+        return ""
+    lo, hi = max(1, best_line - 2), min(len(lines), best_line + 2)
+    preview = "\n".join(f"{n:>5} | {lines[n - 1][:160]}" for n in range(lo, hi + 1))
+    return f"\nPossible line window {lo}-{hi}; verify with read before retrying:\n{preview}"
+
+
+def _edit_proposal(root: Path, rel: str, args: dict[str, Any]) -> tuple[ToolOutput, str | None]:
+    old = _normalize_newlines(args["old_text"])
+    new = _normalize_newlines(args["new_text"])
+    if old == new:
+        return ToolOutput(content=f"[EDIT_NO_CHANGE] {rel}: old_text equals new_text after newline normalization. File was not written."), None
+    with io.TextIOWrapper(open_contained_file(root, rel), encoding="utf-8", newline="") as stream:
+        before = stream.read()
+    normalized = _normalize_newlines(before)
+    occurrences = normalized.count(old)
+    if not occurrences:
+        return ToolOutput(
+            content=f"[EDIT_NOT_FOUND] {rel}: old_text was not found. File was not written. "
+                    "Check indentation, whitespace, and accidentally copied line-number prefixes."
+                    + _edit_hint(normalized, old),
+            is_error=True, error_kind="edit_not_found",
+        ), None
+
+    matches = re.finditer(re.escape(old), normalized)
+    if occurrences > 1 and not args.get("replace_all", False):
+        starts = [str(normalized.count("\n", 0, match.start()) + 1)
+                  for match in islice(matches, _EDIT_MATCH_HINTS)]
+        return ToolOutput(
+            content=f"[EDIT_AMBIGUOUS] {rel}: old_text matched {occurrences} times. File was not written. "
+                    f"Exact start lines: {', '.join(starts)}. "
+                    "Read the relevant window and add unique context, or use replace_all=true if intended.",
+            is_error=True, error_kind="edit_ambiguous",
+        ), None
+
+    # Translate normalized offsets back to the original text, leaving untouched bytes intact.
+    crlf_positions = [match.start() - index for index, match in enumerate(re.finditer(r"\r\n", before))]
+    default_newline = next((match[0] for match in _FILE_NEWLINE.finditer(before)), "\n")
+    parts = []
+    offset = 0
+    for match in matches:
+        start = match.start() + bisect_left(crlf_positions, match.start())
+        end = match.end() + bisect_left(crlf_positions, match.end())
+        endings = iter(_FILE_NEWLINE.findall(before[start:end]))
+        fallback = _FILE_NEWLINE.search(before, end)
+        newline = fallback[0] if fallback else default_newline
+        parts.extend((before[offset:start], re.sub(r"\n", lambda _: next(endings, newline), new)))
+        offset = end
+    parts.append(before[offset:])
+    after = "".join(parts)
+    return ToolOutput(
+        content=f"Edited {rel}: replaced {occurrences} occurrence(s).",
+        ui_diff=_unified_diff(rel, before, after),
+    ), after
+
+
 async def tool_edit(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     rel = workspace_relative_path(args["path"]).as_posix()
-
-    old_text = str(args["old_text"])
-    new_text = str(args["new_text"])
-    replace_all = bool(args.get("replace_all", False))
-    if not old_text:
-        raise ValueError("old_text must not be empty")
-
     ws = WorkspaceQuotaManager(ctx.workspace_root, ctx.max_workspace_bytes)
 
     def edit() -> ToolOutput:
         with ws.transaction():
-            with io.TextIOWrapper(open_contained_file(ws.root, rel), encoding="utf-8") as stream:
-                before = stream.read()
-            occurrences = before.count(old_text)
-            if occurrences == 0:
-                return ToolOutput(
-                    content=f"Edit failed: old_text not found in {args['path']}. Read the file first to verify exact text.",
-                    is_error=True,
-                )
-            if occurrences > 1 and not replace_all:
-                return ToolOutput(
-                    content=(
-                        f"Edit failed: old_text matched {occurrences} times in {args['path']}. "
-                        "Provide more surrounding context or set replace_all=true."
-                    ),
-                    is_error=True,
-                )
-            count = occurrences if replace_all else 1
-            after = before.replace(old_text, new_text, count)
-            ws.write_bytes(rel, after.encode("utf-8"))
-        return ToolOutput(
-            content=f"Edited {rel}: replaced {count} occurrence(s).",
-            ui_diff=_unified_diff(rel, before, after),
-        )
+            output, after = _edit_proposal(ws.root, rel, args)
+            if after is not None:
+                ws.write_bytes(rel, after.encode("utf-8"))
+            return output
 
     async with ws.async_transaction():
         return await run_workspace_operation(edit)
 
 
-def _glob_sync(root: Path, base: Path, pattern: str) -> tuple[list[str], bool]:
+async def preview_mutation(name: str, args: dict[str, Any], ctx: ToolContext) -> tuple[ToolOutput | None, dict]:
+    rel = workspace_relative_path(args["path"]).as_posix()
+
+    def preview() -> tuple[ToolOutput | None, dict]:
+        try:
+            if name == "edit":
+                output, after = _edit_proposal(ctx.workspace_root, rel, args)
+                if after is None:
+                    return output, {}
+                diff = output.ui_diff or ""
+                return None, {"preview_diff": diff} if 0 < len(diff) <= 8192 else {}
+            limit = 4096
+            with io.TextIOWrapper(open_contained_file(ctx.workspace_root, rel), encoding="utf-8", newline="") as stream:
+                before = stream.read(limit + 1)
+            preview = {"previous_content": before[:limit], "previous_truncated": len(before) > limit}
+            if len(before) <= limit and len(args["content"]) <= limit:
+                preview["preview_diff"] = _unified_diff(rel, before, args["content"])
+            return None, preview
+        except FileNotFoundError:
+            if name == "write":
+                return None, {"previous_content": None}
+            return ToolOutput(
+                content=f"[PATH_NOT_FOUND] edit.path: {rel!r}. File was not written. "
+                        "Read the parent directory or use glob to locate the file.",
+                is_error=True, error_kind="path_not_found",
+            ), {}
+        except (OSError, ValueError) as exc:
+            return ToolOutput(
+                content=f"[INVALID_ARGUMENTS] {name}.path: {exc}. File was not written.",
+                is_error=True, error_kind="invalid_arguments",
+            ), {}
+
+    return await run_workspace_operation(preview)
+
+
+def _glob_sync(root: Path, base: Path, pattern: str, *, stop: threading.Event) -> tuple[list[str], bool]:
     matches: list[str] = []
     if not base.exists():
         return matches, False
 
     for candidate in base.glob(pattern):
+        if stop.is_set():
+            break
         if candidate.is_dir():
             continue
         try:
@@ -278,7 +432,7 @@ async def tool_glob(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         raise FileNotFoundError(f"Directory not found: {base_dir}")
     pattern = str(args["pattern"])
 
-    matches, truncated = await asyncio.to_thread(
+    matches, truncated = await _run_cancellable_read(
         _glob_sync, ctx.workspace_root.resolve(), base, pattern
     )
     if not matches:
@@ -289,145 +443,139 @@ async def tool_glob(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     return ToolOutput(content=body)
 
 
-def _python_grep_sync(
-    root: Path,
-    search_target: Path,
-    pattern: str,
-    file_glob: str | None,
-    context_lines: int,
-    max_matches: int,
-) -> tuple[list[str], bool]:
+def _python_grep_rows(
+    root: Path, target: Path, pattern: str, file_glob: str | None,
+    context_lines: int, limit: int,
+) -> list[tuple[str, int, str, bool]]:
     regex = re.compile(pattern)
-    results: list[str] = []
-    match_count = 0
-    truncated = False
-
-    def _scan_file(fp: Path) -> None:
-        nonlocal match_count, truncated
-        if truncated:
-            return
-        rel = fp.relative_to(root).as_posix()
-        if file_glob and not (fnmatch.fnmatch(fp.name, file_glob) or fnmatch.fnmatch(rel, file_glob)):
-            return
+    files = [target] if target.is_file() else []
+    if not files:
+        for parent, directories, names in os.walk(target, followlinks=False):
+            directories[:] = [name for name in directories if name not in _SKIP_DIRS]
+            files.extend(Path(parent) / name for name in names)
+    rows = []
+    count = 0
+    for file in sorted(files, key=lambda path: path.relative_to(root).as_posix()):
+        rel = file.relative_to(root).as_posix()
+        if file_glob and not (fnmatch.fnmatchcase(file.name, file_glob) or fnmatch.fnmatchcase(rel, file_glob)):
+            continue
         try:
             with io.TextIOWrapper(open_contained_file(root, rel), encoding="utf-8") as stream:
                 text = stream.read()
         except (OSError, ValueError):
-            return
-
-        lines = text.splitlines()
-        for idx, line in enumerate(lines):
+            continue
+        if "\0" in text:
+            continue
+        lines = text.split("\n")
+        if lines[-1] == "":
+            lines.pop()
+        matches = set()
+        visible = set()
+        for index, line in enumerate(lines):
             if regex.search(line):
-                match_count += 1
-                if match_count > max_matches:
-                    truncated = True
-                    return
-                lo = max(0, idx - context_lines)
-                hi = min(len(lines) - 1, idx + context_lines)
-                for cur in range(lo, hi + 1):
-                    sep = ":" if cur == idx else "-"
-                    results.append(f"{rel}{sep}{cur + 1}{sep}{lines[cur]}")
-                if context_lines > 0:
-                    results.append("--")
-
-    if search_target.is_file():
-        _scan_file(search_target)
-        return results, truncated
-
-    file_list: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(search_target, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
-        for name in sorted(filenames):
-            file_list.append(Path(dirpath) / name)
-
-    for fp in file_list:
-        _scan_file(fp)
-        if truncated:
+                matches.add(index)
+                visible.update(range(max(0, index - context_lines), min(len(lines), index + context_lines + 1)))
+                count += 1
+                if count > limit:
+                    break
+        rows.extend((rel, index + 1, lines[index], index in matches) for index in sorted(visible))
+        if count > limit:
             break
-    return results, truncated
+    return rows
+
+
+def _format_grep(
+    rows: list[tuple[str, int, str, bool]], pattern: str, limit: int, context_lines: int,
+    *, capture_truncated: bool = False,
+) -> ToolOutput:
+    groups: dict[str, list[tuple[int, str, bool]]] = {}
+    count = 0
+    truncated = capture_truncated
+    for path, line, value, matched in rows:
+        if matched:
+            count += 1
+            if count > limit:
+                truncated = True
+                break
+        groups.setdefault(path, []).append((line, value, matched))
+
+    count = min(count, limit)
+    groups = {path: group for path, group in groups.items() if any(row[2] for row in group)}
+    parts = [f"{count} matching line(s) in {len(groups)} file(s)."] if count else [
+        f"No matches for pattern '{pattern}'." if not truncated else "No complete matches captured."
+    ]
+    for path, group in groups.items():
+        starts = {line for line, _, matched in group if matched}
+        if not starts:
+            continue
+        parts.append(f"\n{path} ({len(starts)} match(es))")
+        last = None
+        for line, value, matched in group:
+            if not matched and not any(n in starts for n in range(line - context_lines, line + context_lines + 1)):
+                continue
+            if last is not None and line > last + 1:
+                parts.append("   ?")
+            parts.append(f"{line:>5}{':' if matched else '-'} {value}")
+            last = line
+    if truncated:
+        parts.append(f"... (showing up to {limit} matching lines; narrow path, glob, or pattern to see more.)")
+    return ToolOutput(content="\n".join(parts))
 
 
 async def tool_grep(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     root = ctx.workspace_root.resolve()
-    search_rel = str(args.get("path") or ".")
+    search_rel = args.get("path", ".")
     target = root / workspace_relative_path(search_rel).as_posix()
     if contained_path(root, search_rel) != target:
         raise PathContainmentError("Search path contains a symlink")
     if not target.exists():
-        raise FileNotFoundError(f"Path not found: {search_rel}")
+        raise FileNotFoundError(search_rel)
 
-    pattern = str(args["pattern"])
+    pattern = args["pattern"]
+    literal = args.get("fixed_strings", False)
     file_glob = args.get("glob")
-    context_lines = max(0, min(5, int(args.get("context_lines") or 0)))
-    max_matches = max(1, min(200, int(args.get("max_matches") or 80)))
-
-    # Validate regex upfront for deterministic error messages.
-    try:
-        re.compile(pattern)
-    except re.error as exc:
-        raise ValueError(f"Invalid regular expression: {exc}") from exc
+    context_lines = args.get("context_lines", 0)
+    limit = args.get("max_matches", 80)
 
     rg_bin = shutil.which("rg")
     if rg_bin:
-        rel_target = target.relative_to(root).as_posix() or "."
         argv = [
-            rg_bin,
-            "--line-number",
-            "--no-heading",
-            "--color=never",
-            "--path-separator=/",
-            "--hidden",
-            "--glob=!.git/**",
-            "--glob=!node_modules/**",
-            "--glob=!__pycache__/**",
-            "--glob=!.venv/**",
+            rg_bin, "--json", "--sort=path", "--hidden", "--no-ignore", "--crlf",
+            *(f"--glob=!**/{name}/**" for name in sorted(_SKIP_DIRS)),
+            f"--max-count={limit + 1}",
         ]
-        if context_lines > 0:
+        if literal:
+            argv.append("--fixed-strings")
+        if context_lines:
             argv.append(f"-C{context_lines}")
         if file_glob:
-            argv.extend(["--glob", str(file_glob)])
-        argv.extend(["--", pattern, rel_target])
+            argv.extend(["--glob", file_glob])
+        argv.extend(["--", pattern, target.relative_to(root).as_posix()])
 
         async with WorkspaceQuotaManager(root).async_transaction():
             if contained_path(root, search_rel) != target:
                 raise PathContainmentError("Search path contains a symlink")
-            exit_code, stdout, stderr, _ = await run_process(
-                argv, cwd=root, stdin=asyncio.subprocess.DEVNULL,
-            )
+            exit_code, stdout, _, _ = await run_process(argv, cwd=root, stdin=asyncio.subprocess.DEVNULL)
         if exit_code in (0, 1):
-            if stdout.omitted:
-                # Preserve the original first-match ordering and avoid parsing a cut line.
-                prefix = stdout.head
-                preview = prefix[:prefix.rfind(b"\n")] if b"\n" in prefix else prefix
-                text = preview.decode("utf-8", errors="replace")
-            else:
-                text = stdout.text()
-            raw_lines = [
-                line[2:] if line.startswith("./") else line for line in text.splitlines()
-            ]
-            truncated = len(raw_lines) > max_matches
-            lines = raw_lines[:max_matches]
-            if not lines:
-                return ToolOutput(content=f"No matches for pattern '{pattern}'.")
-            out = "\n".join(lines)
-            if truncated:
-                out += f"\n... (truncated to {max_matches} lines)"
-            if stdout.omitted:
-                out += "\n... (search output exceeded the capture limit)"
-            return ToolOutput(content=out)
-        err = stderr.text().strip()
-        if err:
-            return ToolOutput(content=f"grep failed: {err}", is_error=True)
+            captured = stdout.head.rpartition(b"\n")[0] if stdout.omitted else (stdout.head + stdout.tail)
+            rows = []
+            for raw in captured.splitlines():
+                message = json.loads(raw)
+                if message["type"] not in {"match", "context"}:
+                    continue
+                data = message["data"]
+                path = data["path"].get("text")
+                line = data["lines"].get("text")
+                if path is not None and line is not None:
+                    rows.append((Path(path).as_posix().replace("\\", "/"), data["line_number"],
+                                 line.rstrip("\r\n"), message["type"] == "match"))
+            return _format_grep(rows, pattern, limit, context_lines, capture_truncated=bool(stdout.omitted))
 
-    lines, truncated = await asyncio.to_thread(
-        _python_grep_sync, root, target, pattern, file_glob, context_lines, max_matches
+    rows = await run_workspace_operation(
+        _python_grep_rows, root, target, re.escape(pattern) if literal else pattern, file_glob,
+        context_lines, limit,
     )
-    if not lines:
-        return ToolOutput(content=f"No matches for pattern '{pattern}'.")
-    out = "\n".join(lines)
-    if truncated:
-        out += f"\n... (truncated to {max_matches} matches)"
-    return ToolOutput(content=out)
+    return _format_grep(rows, pattern, limit, context_lines)
 
 
 HANDLERS = {

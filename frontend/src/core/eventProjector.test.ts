@@ -105,8 +105,21 @@ describe('eventProjector (pure deterministic projection)', () => {
     expect(resumed.pendingApprovalCallId).toBeNull();
     const call = resumed.turns[0]?.steps[0]?.toolCalls[0];
     expect(call?.status).toBe('success');
-    expect(call?.durationMs).toBe(250);
+    expect(call?.durationMs).toBeNull();
     expect(call?.resultContent).toBe('# Paper');
+
+    const confirmed = projectSessionUiState([
+      ...base,
+      ev(5, 'interaction/resolved', {
+        call_id: 'c1', suspension_id: 'approval-1', kind: 'approval', request_seq: 4, resolution: 'approved',
+      }, 6050),
+      ev(6, 'tool/result', {
+        tool_call_id: 'c1', name: 'read', content: '# Paper', is_error: false, execution_ms: 23,
+      }, 6100),
+    ]);
+    const timed = confirmed.turns[0]?.steps[0]?.toolCalls[0];
+    expect(timed?.approvalWaitMs).toBe(4000);
+    expect(timed?.durationMs).toBe(23);
   });
 
   it('hides rolled-back turns from chat stream while preserving them in annotatedEvents', () => {

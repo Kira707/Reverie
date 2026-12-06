@@ -2,30 +2,44 @@
   "name": "switch_mode",
   "permission": "read",
   "stops_turn": false,
-  "description": "Switch into Plan mode for work requiring review, or Goal mode for work requiring verified acceptance criteria. Leaving Plan mode requires the user's approval of the plan in the current mode epoch.",
+  "description": "Enter Plan mode for user review or Goal mode for a verifiable objective. Give the reason for the switch and include acceptance criteria when they are known.",
   "parameters": {
     "type": "object",
     "properties": {
       "target_mode": {
         "type": "string",
-        "enum": ["plan", "goal"],
+        "enum": [
+          "plan",
+          "goal"
+        ],
         "description": "Target execution mode to activate."
       },
       "reason": {
         "type": "string",
-        "description": "Concise explanation of why the task benefits from switching into this mode."
+        "description": "Concise explanation of why the task benefits from switching into this mode.",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "objective": {
         "type": "string",
-        "description": "Optional explicit objective when switching into goal mode."
+        "description": "Optional explicit objective when switching into goal mode.",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "acceptance_criteria": {
         "type": "array",
-        "items": {"type": "string"},
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
         "description": "Optional measurable verification checklist when switching into goal mode."
       }
     },
-    "required": ["target_mode", "reason"],
+    "required": [
+      "target_mode",
+      "reason"
+    ],
     "additionalProperties": false
   }
 }

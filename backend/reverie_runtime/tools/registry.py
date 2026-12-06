@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..protocols import ToolContext, ToolOutput
-from ..sandbox.workspace import PathContainmentError
+from ..sandbox.workspace import PathContainmentError, contained_path, workspace_relative_path
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], Awaitable[ToolOutput]]
 
@@ -78,45 +80,125 @@ def parse_arguments(raw_arguments: str) -> dict[str, Any]:
     return parsed
 
 
-def _validate_basic_schema(spec: ToolSpec, args: dict[str, Any]) -> None:
-    schema = spec.parameters or {}
-    props = schema.get("properties") or {}
-    required = schema.get("required") or []
+def _validate_schema(schema: dict[str, Any], value: Any, field: str) -> None:
+    if not isinstance(schema, dict):
+        return
+    types = {
+        "string": str, "boolean": bool, "integer": int,
+        "number": (int, float), "object": dict, "array": list, "null": type(None),
+    }
+    expected = schema.get("type")
+    if isinstance(expected, str) and expected in types and (
+        not isinstance(value, types[expected])
+        or (expected in {"integer", "number"} and isinstance(value, bool))
+    ):
+        raise ToolArgumentError(f"{field}: expected {expected}.")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ToolArgumentError(f"{field}: expected a finite number.")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ToolArgumentError(f"{field}: choose one of {schema['enum']}.")
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        for key in schema.get("required", ()):
+            if key not in value or value[key] is None:
+                raise ToolArgumentError(f"Missing required argument: {field}.{key}.")
+        for key, item in value.items():
+            if key in properties:
+                _validate_schema(properties[key], item, f"{field}.{key}")
+            elif schema.get("additionalProperties") is False:
+                raise ToolArgumentError(f"{field}.{key}: unexpected field.")
+        alternatives = schema.get("oneOf", ())
+        if alternatives and all(set(choice) == {"required"} for choice in alternatives):
+            required = [choice["required"] for choice in alternatives]
+            if sum(all(key in value for key in keys) for keys in required) != 1:
+                fields = " or ".join(", ".join(keys) for keys in required)
+                raise ToolArgumentError(f"{field}: supply exactly one of {fields}.")
+    if isinstance(value, (str, list)):
+        suffix = "Length" if isinstance(value, str) else "Items"
+        minimum, maximum = schema.get("min" + suffix), schema.get("max" + suffix)
+        if minimum is not None and len(value) < minimum:
+            raise ToolArgumentError(f"{field}: minimum {suffix.lower()} is {minimum}.")
+        if maximum is not None and len(value) > maximum:
+            raise ToolArgumentError(f"{field}: maximum {suffix.lower()} is {maximum}.")
+    if isinstance(value, str) and "pattern" in schema and not re.search(schema["pattern"], value):
+        raise ToolArgumentError(f"{field}: enter a non-blank value.")
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _validate_schema(schema.get("items", {}), item, f"{field}[{index}]")
+    if expected in ("integer", "number"):
+        if "minimum" in schema and value < schema["minimum"]:
+            raise ToolArgumentError(f"{field}: minimum is {schema['minimum']}.")
+        if "maximum" in schema and value > schema["maximum"]:
+            raise ToolArgumentError(f"{field}: maximum is {schema['maximum']}.")
 
-    missing = [key for key in required if key not in args or args[key] is None]
-    if missing:
-        raise ToolArgumentError(f"Missing required argument(s) for '{spec.name}': {', '.join(missing)}")
 
-    if schema.get("additionalProperties") is False:
-        extra = [key for key in args if key not in props]
-        if extra:
-            raise ToolArgumentError(
-                f"Unexpected argument(s) for '{spec.name}': {', '.join(sorted(extra))}"
-            )
+def _validate_builtin(name: str, args: dict[str, Any], ctx: ToolContext) -> None:
+    runtime = ctx.metadata.get("runtime_context")
+    mode = getattr(runtime, "execution_mode", None)
+    required_mode = {"submit_plan": "plan", "complete_goal": "goal"}.get(name)
+    if required_mode and mode is not None and mode != required_mode:
+        raise ToolArgumentError(f"{name}.mode: {name} requires {required_mode.title()} mode.")
+    path_field = {"read": "path", "write": "path", "edit": "path", "glob": "base_dir",
+                  "grep": "path", "run_command": "cwd"}.get(name)
+    if path_field:
+        raw_path = args.get(path_field, ".")
+        try:
+            if name in {"write", "edit"} and not workspace_relative_path(raw_path).parts:
+                raise ValueError("Choose a file path within the workspace.")
+            path = contained_path(ctx.workspace_root, raw_path)
+            if name == "run_command" and not path.is_dir():
+                raise ValueError("Choose an existing workspace directory.")
+            if name in {"write", "edit"} and path.is_dir():
+                raise ValueError("Choose a file path instead of a directory.")
+            if name == "write":
+                for parent in path.parents:
+                    if parent == ctx.workspace_root.resolve():
+                        break
+                    if parent.exists() and not parent.is_dir():
+                        raise ValueError("A parent component is a file. Choose another path.")
+        except PathContainmentError as exc:
+            raise ToolArgumentError(f"{name}.{path_field}: Security error: {exc}") from exc
+        except (OSError, ValueError) as exc:
+            raise ToolArgumentError(f"{name}.{path_field}: {exc}") from exc
+    if name == "read" and "end_line" in args and args["end_line"] < args.get("start_line", 1):
+        raise ToolArgumentError(
+            f"read.end_line: end_line ({args['end_line']}) must be >= start_line ({args.get('start_line', 1)})."
+        )
+    if name == "run_command":
+        from ..sandbox.worker_client import validate_sandbox_argv, validate_sandbox_command
 
-    for key, val in args.items():
-        if val is None or key not in props:
-            continue
-        prop_schema = props[key]
-        expected = prop_schema.get("type")
-        if expected == "string" and not isinstance(val, str):
-            raise ToolArgumentError(f"Argument '{key}' must be a string")
-        elif expected == "integer" and (isinstance(val, bool) or not isinstance(val, int)):
-            raise ToolArgumentError(f"Argument '{key}' must be an integer")
-        elif expected == "number" and (isinstance(val, bool) or not isinstance(val, (int, float))):
-            raise ToolArgumentError(f"Argument '{key}' must be a number")
-        elif expected == "boolean" and not isinstance(val, bool):
-            raise ToolArgumentError(f"Argument '{key}' must be a boolean")
-        elif expected == "object" and not isinstance(val, dict):
-            raise ToolArgumentError(f"Argument '{key}' must be an object")
-        elif expected == "array":
-            if not isinstance(val, list):
-                raise ToolArgumentError(f"Argument '{key}' must be an array")
-            item_type = (prop_schema.get("items") or {}).get("type")
-            if item_type == "string" and not all(isinstance(x, str) for x in val):
-                raise ToolArgumentError(f"Argument '{key}' elements must all be strings")
-            elif item_type == "object" and not all(isinstance(x, dict) for x in val):
-                raise ToolArgumentError(f"Argument '{key}' elements must all be objects")
+        field = "command" if "command" in args else "argv"
+        validator = validate_sandbox_command if field == "command" else validate_sandbox_argv
+        try:
+            validator(args[field])
+        except ValueError as exc:
+            raise ToolArgumentError(f"run_command.{field}: {exc}") from exc
+    if name == "glob":
+        try:
+            workspace_relative_path(args["pattern"])
+        except PathContainmentError as exc:
+            raise ToolArgumentError(f"glob.pattern: {exc}") from exc
+    if name == "grep":
+        pattern = args["pattern"]
+        if any(char in pattern for char in ("\r", "\n")):
+            raise ToolArgumentError("grep.pattern: search for a single-line pattern.")
+        if not args.get("fixed_strings"):
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ToolArgumentError(f"grep.pattern: {exc}. Use fixed_strings=true for literal text.") from exc
+    if name == "ask_user":
+        ids = set()
+        for index, question in enumerate(args["questions"]):
+            field = f"ask_user.questions[{index}]"
+            if question["id"] in ids:
+                raise ToolArgumentError(f"{field}.id: choose a unique question ID.")
+            ids.add(question["id"])
+            options = question.get("options", [])
+            if len(set(options)) != len(options):
+                raise ToolArgumentError(f"{field}.options: provide distinct choices.")
+            if not options and (question.get("multi_select") or not question.get("allow_free_text", True)):
+                raise ToolArgumentError(f"{field}.options: add choices or allow a single free-text answer.")
 
 
 class ToolRegistry:
@@ -181,29 +263,66 @@ class ToolRegistry:
         canonical = json.dumps(self.schemas(), ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
-    async def execute(
-        self, name: str, raw_arguments: str, tool_ctx: ToolContext
-    ) -> ToolOutput:
+    def is_parallel_read(self, name: str) -> bool:
+        spec = self._specs.get(name)
+        return bool(spec and spec.module in {"builtin", "builtin.fs"} and spec.permission == "read"
+                    and not spec.stops_turn and name in {"read", "glob"})
+
+    def _prepare(
+        self, name: str, raw_arguments: str, tool_ctx: ToolContext,
+    ) -> tuple[dict[str, Any], ToolOutput | None]:
         spec = self._specs.get(name)
         if spec is None:
-            return ToolOutput(content=f"Error: unknown tool '{name}'", is_error=True)
-
+            return {}, ToolOutput(content=f"[UNKNOWN_TOOL] Choose a registered tool instead of '{name}'.",
+                                  is_error=True, error_kind="unknown_tool")
         try:
             args = parse_arguments(raw_arguments)
-            _validate_basic_schema(spec, args)
+            _validate_schema(spec.parameters, args, name)
+            if spec.module in {"builtin", "builtin.fs"}:
+                _validate_builtin(name, args, tool_ctx)
         except ToolArgumentError as exc:
             if name == "run_command":
                 from .builtin.sandbox_exec import command_failure
 
-                return command_failure(tool_ctx, "invalid_arguments", str(exc))
-            return ToolOutput(content=f"Argument error: {exc}", is_error=True)
+                return {}, command_failure(tool_ctx, "invalid_arguments", str(exc))
+            return {}, ToolOutput(content=f"[INVALID_ARGUMENTS] {exc}", is_error=True,
+                                  error_kind="invalid_arguments")
+        return args, None
+
+    def preflight(self, name: str, raw_arguments: str, tool_ctx: ToolContext) -> ToolOutput | None:
+        return self._prepare(name, raw_arguments, tool_ctx)[1]
+
+    async def approval_preview(
+        self, name: str, raw_arguments: str, tool_ctx: ToolContext,
+    ) -> tuple[ToolOutput | None, dict[str, Any]]:
+        spec = self._specs.get(name)
+        if not spec or spec.module not in {"builtin", "builtin.fs"} or name not in {"edit", "write"}:
+            return None, {}
+        from .builtin.fs import preview_mutation
+
+        args, error = self._prepare(name, raw_arguments, tool_ctx)
+        return (error, {}) if error is not None else await preview_mutation(name, args, tool_ctx)
+
+    async def execute(
+        self, name: str, raw_arguments: str, tool_ctx: ToolContext
+    ) -> ToolOutput:
+        args, error = self._prepare(name, raw_arguments, tool_ctx)
+        if error is not None:
+            return error
+        spec = self._specs[name]
 
         handler = self._handlers[name]
         try:
             output = await handler(args, tool_ctx)
         except PathContainmentError as exc:
             return ToolOutput(content=f"Security error: {exc}", is_error=True)
-        except (FileNotFoundError, IsADirectoryError, NotADirectoryError, UnicodeDecodeError, ValueError) as exc:
+        except (FileNotFoundError, NotADirectoryError):
+            path = args.get("path", args.get("base_dir", "."))
+            return ToolOutput(
+                content=f"[PATH_NOT_FOUND] {name}: {path!r}. Read its parent directory or use glob to locate the current path.",
+                is_error=True, error_kind="path_not_found",
+            )
+        except (IsADirectoryError, UnicodeDecodeError, ValueError) as exc:
             return ToolOutput(content=f"Tool '{name}' failed: {exc}", is_error=True)
         except OSError as exc:
             return ToolOutput(content=f"Filesystem error in '{name}': {exc}", is_error=True)

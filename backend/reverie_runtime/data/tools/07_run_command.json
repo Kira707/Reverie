@@ -1,6 +1,6 @@
 {
   "name": "run_command",
-  "description": "Execute a command in the project sandbox. Prefer command with the shell syntax from the project command environment. Supply exactly one of command or argv. Verified read-only commands can run without approval.",
+  "description": "Run one command in the project sandbox. Supply exactly one of command (active shell syntax) or argv (literal arguments). cwd must be an existing workspace-relative directory. Use read, glob, or grep for routine file inspection.",
   "permission": "exec",
   "stops_turn": false,
   "parameters": {
@@ -9,7 +9,8 @@
       "command": {
         "type": "string",
         "minLength": 1,
-        "description": "A command in the active shell (PowerShell on Windows, POSIX sh on Linux)."
+        "description": "A command in the active shell (PowerShell on Windows, POSIX sh on Linux).",
+        "pattern": "\\S"
       },
       "argv": {
         "type": "array",
@@ -21,7 +22,9 @@
       },
       "cwd": {
         "type": "string",
-        "description": "Optional relative working directory within the project workspace (default: '.')."
+        "description": "Optional relative working directory within the project workspace (default: '.').",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "timeout_s": {
         "type": "integer",
@@ -31,8 +34,16 @@
       }
     },
     "oneOf": [
-      {"required": ["command"]},
-      {"required": ["argv"]}
+      {
+        "required": [
+          "command"
+        ]
+      },
+      {
+        "required": [
+          "argv"
+        ]
+      }
     ],
     "additionalProperties": false
   }

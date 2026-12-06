@@ -1,6 +1,6 @@
 {
   "name": "edit",
-  "description": "Replace an exact text segment in an existing workspace file. Fails deterministically if old_text is missing or matches multiple locations when replace_all is false.",
+  "description": "Replace an exact text segment in a workspace file while preserving its line endings. Read the target window first and omit display line numbers. Use surrounding context to disambiguate repeated text, or set replace_all only when every occurrence should change.",
   "permission": "write",
   "stops_turn": false,
   "parameters": {
@@ -8,11 +8,14 @@
     "properties": {
       "path": {
         "type": "string",
-        "description": "Relative path within the project workspace."
+        "description": "Relative path within the project workspace.",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "old_text": {
         "type": "string",
-        "description": "Exact existing substring to replace."
+        "description": "Exact existing text, without the line-number prefixes displayed by read.",
+        "minLength": 1
       },
       "new_text": {
         "type": "string",
@@ -23,7 +26,11 @@
         "description": "Replace all occurrences instead of requiring a unique match (default: false)."
       }
     },
-    "required": ["path", "old_text", "new_text"],
+    "required": [
+      "path",
+      "old_text",
+      "new_text"
+    ],
     "additionalProperties": false
   }
 }

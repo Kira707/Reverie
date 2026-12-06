@@ -73,9 +73,35 @@
   backdrop-filter: blur(20px);
 }
 
+.rev-inspector-tree > aside {
+  width: var(--workspace-tree-width);
+}
+
 @container workbench-inspector (max-width: 449px) {
-  .rev-inspector-tree,
-  .rev-inspector-tree-toggle {
+  .rev-workspace-split {
+    flex-direction: column;
+  }
+
+  .rev-workspace-toolbar {
+    padding-inline: 10px;
+  }
+
+  .rev-breadcrumb-ancestor,
+  .rev-workspace-action-label {
+    display: none;
+  }
+
+  .rev-inspector-tree {
+    height: clamp(134px, 32%, 230px);
+    flex-direction: column;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .rev-inspector-tree > aside {
+    width: 100%;
+  }
+
+  .rev-inspector-tree-divider {
     display: none;
   }
 }
@@ -433,7 +459,8 @@
 }
 
 .rev-markdown table {
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
   margin: 0.75em 0;
   font-size: 13px;
@@ -441,6 +468,9 @@
 
 .rev-markdown th,
 .rev-markdown td {
+  min-width: 10ch;
+  max-width: 36ch;
+  overflow-wrap: anywhere;
   border-bottom: 1px solid var(--border-subtle);
   padding: 7px 10px;
   text-align: left;

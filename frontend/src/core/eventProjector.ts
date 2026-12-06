@@ -259,18 +259,18 @@ export function parsePlanProposal(rawArgs: string): ParsedPlanProposal | null {
   }
 }
 
-export function summarizeToolArgs(toolName: string, rawArgs: string): string {
+export function summarizeToolArgs(rawArgs: string): string {
   const trimmed = rawArgs.trim();
-  if (!trimmed || trimmed === '{}') return toolName;
+  if (!trimmed || trimmed === '{}') return '';
 
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      return `${toolName}  ${trimmed.slice(0, 96)}`;
+      return trimmed.slice(0, 96);
     }
     if (Array.isArray(parsed.argv) && parsed.argv.length > 0) {
       const cmd = parsed.argv.map((x) => String(x)).join(' ');
-      return `${toolName}  ${cmd.length > 72 ? `${cmd.slice(0, 72)}…` : cmd}`;
+      return cmd;
     }
     const preferredKeys = [
       'title',
@@ -298,9 +298,9 @@ export function summarizeToolArgs(toolName: string, rawArgs: string): string {
         parts.push(`${k}=${rendered.slice(0, 40)}`);
       }
     }
-    return `${toolName}  ${parts.join('  ')}`;
+    return parts.join('  ');
   } catch {
-    return `${toolName}  ${trimmed.slice(0, 96)}`;
+    return trimmed.slice(0, 96);
   }
 }
 
@@ -677,9 +677,12 @@ export function projectSessionUiState(
           callSeq: ev.seq,
           name: toolName,
           argumentsRaw: argsRaw,
-          summary: summarizeToolArgs(toolName, argsRaw),
+          summary: summarizeToolArgs(argsRaw),
           permissionBadge: inferToolPermission(toolName),
           status: 'running',
+          readWave: ev.data.read_wave_size && ev.data.batch_seq !== undefined
+            ? { key: `${ev.data.batch_seq}:${ev.data.read_wave_start}`, size: ev.data.read_wave_size }
+            : undefined,
           startedAtMs: ev.time_ms,
           endedAtMs: null,
           durationMs: null,
@@ -722,7 +725,7 @@ export function projectSessionUiState(
             callSeq: ev.seq,
             name: toolName,
             argumentsRaw: argsRaw,
-            summary: summarizeToolArgs(toolName, argsRaw),
+            summary: summarizeToolArgs(argsRaw),
             permissionBadge: inferToolPermission(toolName),
             status: 'awaiting_approval',
             startedAtMs: ev.time_ms,
@@ -757,6 +760,10 @@ export function projectSessionUiState(
             item.planProposal = parsePlanProposal(item.argumentsRaw);
           }
         }
+        item.approvalRequestedAtMs = ev.time_ms;
+        item.previousContent = ev.data.previous_content;
+        item.previousTruncated = ev.data.previous_truncated;
+        item.previewDiff = ev.data.preview_diff;
         if (suspensionId) {
           toolBySuspensionId.set(suspensionId, item);
         }
@@ -835,11 +842,14 @@ export function projectSessionUiState(
           ) {
             toolItem.resolutionStatus = resolution;
           }
-          if (
-            toolItem.status === 'awaiting_approval' &&
-            (resolution === 'denied' || resolution === 'cancelled' || resolution === 'superseded')
-          ) {
-            toolItem.status = 'error';
+          if (toolItem.approvalRequestedAtMs !== undefined) {
+            toolItem.approvalWaitMs = Math.max(0, ev.time_ms - toolItem.approvalRequestedAtMs);
+          }
+          if (toolItem.status === 'awaiting_approval') {
+            if (resolution === 'approved') toolItem.status = 'running';
+            if (resolution === 'denied' || resolution === 'cancelled' || resolution === 'superseded') {
+              toolItem.status = 'error';
+            }
           }
         }
         break;
@@ -927,12 +937,12 @@ export function projectSessionUiState(
             callSeq: ev.seq,
             name: ev.data.name || 'tool',
             argumentsRaw: '{}',
-            summary: ev.data.name || 'tool',
+            summary: '',
             permissionBadge: inferToolPermission(ev.data.name || 'tool'),
             status: ev.data.is_error ? 'error' : 'success',
             startedAtMs: ev.time_ms,
             endedAtMs: ev.time_ms,
-            durationMs: 0,
+            durationMs: ev.data.execution_ms ?? null,
             resultContent,
             isError: Boolean(ev.data.is_error),
             artifacts: Array.isArray(ev.data.artifacts) ? ev.data.artifacts : [],
@@ -956,7 +966,16 @@ export function projectSessionUiState(
         } else {
           item.status = ev.data.is_error ? 'error' : 'success';
           item.endedAtMs = ev.time_ms;
-          item.durationMs = Math.max(0, ev.time_ms - item.startedAtMs);
+          item.durationMs = ev.data.execution_ms !== undefined ? ev.data.execution_ms : (
+            item.resolutionStatus === 'denied' || item.resolutionStatus === 'cancelled' ||
+            item.resolutionStatus === 'superseded' || ev.data.error_kind === 'not_executed'
+              ? null
+              : item.approvalRequestedAtMs === undefined
+                ? Math.max(0, ev.time_ms - item.startedAtMs)
+                : item.approvalWaitMs === undefined
+                  ? null
+                  : Math.max(0, ev.time_ms - item.approvalRequestedAtMs - item.approvalWaitMs)
+          );
           item.resultContent = resultContent;
           item.isError = Boolean(ev.data.is_error);
           item.artifacts = Array.isArray(ev.data.artifacts) ? ev.data.artifacts : [];
@@ -1101,6 +1120,17 @@ export function projectSessionUiState(
           currentTurn.outcome = lastTurnOutcome;
           currentTurn.finishReason = ev.data.finish_reason ?? null;
           currentTurn.truncated = Boolean(ev.data.truncated);
+          if (lastTurnStoppedReason === 'interrupted' || lastTurnStoppedReason.endsWith('_timeout')) {
+            for (const step of currentTurn.steps) {
+              for (const item of step.toolCalls) {
+                if (item.status === 'running') {
+                  item.status = 'error';
+                  item.isError = true;
+                  item.resultContent = '工具执行已中断。';
+                }
+              }
+            }
+          }
         }
         break;
       }

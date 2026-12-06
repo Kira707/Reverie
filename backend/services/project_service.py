@@ -56,6 +56,7 @@ from backend.services.workspace_files import (
 
 _logger = logging.getLogger(__name__)
 _TRASH_NAME = re.compile(r"\.trash_([a-f0-9]{32})_[a-f0-9]{32}")
+_DEMO_PAPER_PATH = "papers/reverie_architecture_paper.md"
 _PENDING_PARSE = frozenset({"queued", "parsing"})
 
 _DEMO_PAPER_MD = """# Reverie: Event-Sourced Agent Runtime with Cache-Aware Projection
@@ -301,7 +302,7 @@ class ProjectService:
         ws = self.workspace_dir(project_id)
         parsed_dir = contained_path(ws, ".parsed")
         parsed_dir.mkdir(parents=True, exist_ok=True)
-        paper_path = contained_path(ws, "papers/reverie_architecture_paper.md")
+        paper_path = contained_path(ws, _DEMO_PAPER_PATH)
         paper_path.parent.mkdir(parents=True, exist_ok=True)
         paper_path.write_text(_DEMO_PAPER_MD, encoding="utf-8")
 
@@ -309,8 +310,8 @@ class ProjectService:
         parsed_md.write_text(_DEMO_PAPER_MD, encoding="utf-8")
         catalog = {
             "documents": {
-                "papers/reverie_architecture_paper.md": {
-                    "source_path": "papers/reverie_architecture_paper.md",
+                _DEMO_PAPER_PATH: {
+                    "source_path": _DEMO_PAPER_PATH,
                     "parsed_path": ".parsed/reverie_architecture_paper.md",
                     "source_bytes": len(_DEMO_PAPER_MD.encode("utf-8")),
                     "markdown_chars": len(_DEMO_PAPER_MD),
@@ -572,6 +573,11 @@ class ProjectService:
         root = self.workspace_path(project_id)
         await self.recover_pending_parses(project_id)
 
+        example_digests = {
+            hashlib.sha256(content.encode("utf-8")).hexdigest()
+            for content in (_DEMO_PAPER_MD, _DEMO_PAPER_MD.replace("\n", "\r\n"))
+        }
+
         def _build_node(
             directory: Path, catalog: dict[str, dict[str, Any]],
         ) -> tuple[list[FileTreeNode], list[FileEntry]]:
@@ -622,9 +628,11 @@ class ProjectService:
                 st = fp.stat()
                 mod_ms = int(st.st_mtime * 1000)
                 status: ParseStatus = "none"
-                if rel in catalog or fp.suffix.lower() in PARSABLE_EXTENSIONS:
+                is_example = False
+                if rel == _DEMO_PAPER_PATH or rel in catalog or fp.suffix.lower() in PARSABLE_EXTENSIONS:
                     try:
                         version = inspect_file(root, rel)
+                        is_example = rel == _DEMO_PAPER_PATH and version.sha256 in example_digests
                         status, _, _ = companion_state(root, rel, version, catalog)
                     except (OSError, ValueError):
                         continue
@@ -636,6 +644,7 @@ class ProjectService:
                         size_bytes=st.st_size,
                         modified_ms=mod_ms,
                         parse_status=status,
+                        is_example=is_example,
                         children=[],
                     )
                 )

@@ -1,6 +1,6 @@
 {
   "name": "complete_goal",
-  "description": "Declare that the active Goal Mode objective and all acceptance criteria have been verified and completed, then report the verified result to the user.",
+  "description": "In Goal mode, report completion once the objective and acceptance criteria have been verified. Include concrete validation evidence.",
   "permission": "read",
   "stops_turn": false,
   "parameters": {
@@ -8,18 +8,25 @@
     "properties": {
       "summary": {
         "type": "string",
-        "description": "Concise summary of the achieved goal and final result."
+        "description": "Concise summary of the achieved goal and final result.",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "evidence": {
         "type": "array",
         "minItems": 1,
         "items": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
         },
         "description": "Concrete verification evidence (file paths, test results, artifacts, or cited lines)."
       }
     },
-    "required": ["summary", "evidence"],
+    "required": [
+      "summary",
+      "evidence"
+    ],
     "additionalProperties": false
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "subagent",
-  "description": "Delegate a focused sub-task to an isolated child agent sharing the same project workspace. Bounded by depth=1, spawn quota, step cap, wall-clock timeout, and StrictApprovalPolicy.",
+  "description": "Delegate a focused task with a concrete deliverable to an isolated child context. The child shares workspace files and runs with a bounded step budget and no interactive approvals.",
   "permission": "read",
   "stops_turn": false,
   "parameters": {
@@ -8,11 +8,15 @@
     "properties": {
       "agent_role": {
         "type": "string",
-        "description": "Short role name for the child agent (e.g., 'researcher', 'reviewer', 'analyst')."
+        "description": "Short role name for the child agent (e.g., 'researcher', 'reviewer', 'analyst').",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "task": {
         "type": "string",
-        "description": "Clear, self-contained task specification and expected deliverable."
+        "description": "Clear, self-contained task specification and expected deliverable.",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "max_steps": {
         "type": "integer",
@@ -21,7 +25,10 @@
         "description": "Maximum reasoning steps for this subagent (default: 6, capped by parent policy)."
       }
     },
-    "required": ["agent_role", "task"],
+    "required": [
+      "agent_role",
+      "task"
+    ],
     "additionalProperties": false
   }
 }

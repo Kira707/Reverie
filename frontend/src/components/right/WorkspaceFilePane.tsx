@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   Check,
   ChevronDown,
@@ -67,6 +67,14 @@ function parseDelimitedRows(content: string, delimiter: string): string[][] {
     .map((line) => line.split(delimiter).map((c) => c.trim().replace(/^"|"$/g, '')));
 }
 
+const GENERATED_DIRECTORIES = new Set(['.parsed', '.artifacts']);
+
+function hasUserFiles(nodes: FileTreeNode[]): boolean {
+  return nodes.some((node) => node.is_dir
+    ? !GENERATED_DIRECTORIES.has(node.path) && hasUserFiles(node.children)
+    : !node.is_example);
+}
+
 /**
  * Split-Pane Workspace File Viewer strictly aligned with Reference Image 3:
  * - Secondary breadcrumb & single-file action bar (Project > dir > file | ⋮ / Refresh / Toggle Right Tree)
@@ -108,14 +116,29 @@ export function WorkspaceFilePane({
     () => (projectId ? (fileTreeByProject[projectId] ?? []) : []),
     [projectId, fileTreeByProject],
   );
+  const emptyWorkspace = Boolean(projectId && fileTreeByProject[projectId] && !hasUserFiles(fileTree));
   const fileRefreshNonce = projectId ? (fileRefreshNonceByProject[projectId] ?? 0) : 0;
 
   const [treeWidth, setTreeWidth] = useState(235);
   const [draggingSplit, setDraggingSplit] = useState(false);
 
-  const [preview, setPreview] = useState<FilePreviewResponse | null>(null);
-  const [loadingPreview, setLoadingPreview] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewState, setPreviewState] = useState<{
+    projectId: string;
+    path: string;
+    requestId: number;
+    data?: FilePreviewResponse;
+    error?: string;
+  } | null>(null);
+  const nextRequestId = useRef(0);
+  const activePreview = useRef<{ projectId: string | null; path: string | null }>({
+    projectId, path: activeFilePath,
+  });
+  const currentPreview = previewState?.projectId === projectId && previewState?.path === activeFilePath
+    ? previewState
+    : null;
+  const preview = currentPreview?.data ?? null;
+  const previewError = currentPreview?.error ?? null;
+  const loadingPreview = Boolean(projectId && activeFilePath && !preview && !previewError);
   const [mdMode, setMdMode] = useState<'rendered' | 'source'>('source');
   const [isEditing, setIsEditing] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
@@ -139,6 +162,7 @@ export function WorkspaceFilePane({
   const moreRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const fileUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadDirectoryRef = useRef('');
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -150,43 +174,40 @@ export function WorkspaceFilePane({
     return () => window.removeEventListener('mousedown', onDocClick);
   }, []);
 
-  const loadPreview = useCallback(
-    async (pid: string, path: string, full = false) => {
-      if (isImagePath(path)) {
-        setPreview({
-          path,
-          content: '',
-          size_bytes: 0,
-          truncated: false,
-          preview_kind: 'image',
-          editable: false,
-          etag: '',
-          inline_url: getProjectFileRawUrl(pid, path),
-          parsed_path: null,
-          parse_status: 'none',
-          parse_error: null,
-          parsed_content: null,
-        });
-        setPreviewError(null);
+  const loadPreview = useCallback(async (pid: string, path: string, full = false) => {
+    if (activePreview.current.projectId !== pid || activePreview.current.path !== path) return;
+    const requestId = ++nextRequestId.current;
+    const identity = { projectId: pid, path, requestId };
+    const isCurrent = () => (
+      requestId === nextRequestId.current &&
+      activePreview.current.projectId === pid && activePreview.current.path === path
+    );
+    setPreviewState(identity);
+    try {
+      const data: FilePreviewResponse = isImagePath(path) ? {
+        path,
+        content: '',
+        size_bytes: 0,
+        truncated: false,
+        preview_kind: 'image',
+        editable: false,
+        etag: '',
+        inline_url: getProjectFileRawUrl(pid, path),
+        parsed_path: null,
+        parse_status: 'none',
+        parse_error: null,
+        parsed_content: null,
+      } : await previewProjectFileApi(pid, path, full);
+      if (isCurrent()) {
+        setPreviewState({ ...identity, data });
         setExternalUpdateDetected(false);
-        setLoadingPreview(false);
-        return;
       }
-      setLoadingPreview(true);
-      setPreviewError(null);
-      try {
-        const res = await previewProjectFileApi(pid, path, full);
-        setPreview(res);
-        setExternalUpdateDetected(false);
-      } catch (err) {
-        setPreview(null);
-        setPreviewError(err instanceof Error ? err.message : '读取文件失败');
-      } finally {
-        setLoadingPreview(false);
+    } catch (err) {
+      if (isCurrent()) {
+        setPreviewState({ ...identity, error: err instanceof Error ? err.message : '读取文件失败' });
       }
-    },
-    [],
-  );
+    }
+  }, []);
 
   // Reset selected upload folder & editing mode when switching projects
   useEffect(() => {
@@ -197,17 +218,19 @@ export function WorkspaceFilePane({
     setExternalUpdateDetected(false);
   }, [projectId]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    activePreview.current = { projectId, path: activeFilePath };
     setIsEditing(false);
     setEditorDirty(false);
     setExternalUpdateDetected(false);
-    if (!projectId || !activeFilePath) {
-      setPreview(null);
-      setPreviewError(null);
-      return;
+    if (projectId && activeFilePath) {
+      setMdMode(isMarkdownPath(activeFilePath) ? 'rendered' : 'source');
+      void loadPreview(projectId, activeFilePath);
     }
-    setMdMode(isMarkdownPath(activeFilePath) ? 'rendered' : 'source');
-    void loadPreview(projectId, activeFilePath);
+    return () => {
+      nextRequestId.current++;
+      activePreview.current = { projectId: null, path: null };
+    };
   }, [projectId, activeFilePath, loadPreview]);
 
   // Real-time refresh of open file preview when backend broadcasts project.files_changed (USR-18)
@@ -473,6 +496,9 @@ export function WorkspaceFilePane({
                   openFileTab(node.path, undefined, undefined, projectId);
                 }
               }}
+              title={node.path}
+              aria-label={node.path}
+              data-path-hint={node.path}
               className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
             >
               <FileTypeIcon name={node.name} isDir={node.is_dir} isOpen={isExpanded} size={15} />
@@ -501,7 +527,6 @@ export function WorkspaceFilePane({
                     color: 'var(--fg-primary)',
                     fontWeight: isSelected ? 500 : 400,
                   }}
-                  title={node.path}
                 >
                   {node.name}
                 </span>
@@ -549,16 +574,32 @@ export function WorkspaceFilePane({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <input
+        ref={fileUploadInputRef}
+        data-testid="workspace-file-upload-input"
+        type="file"
+        multiple
+        className="hidden"
+        onChange={async (e) => {
+          const files = Array.from(e.currentTarget.files ?? []);
+          e.currentTarget.value = '';
+          await uploadFilesToDir(files, uploadDirectoryRef.current);
+        }}
+      />
       {/* Secondary Breadcrumb & Single-File Action Bar (Reference Image 3) */}
       <div
-        className="flex h-[40px] shrink-0 items-center justify-between gap-2 px-4"
+        className="rev-workspace-toolbar flex h-[40px] shrink-0 items-center justify-between gap-2 px-4"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderBottom: '1px solid var(--border-subtle)',
         }}
       >
-        <div className="flex min-w-0 items-center gap-1.5 text-[13px]">
-          <span className="shrink-0" style={{ color: 'var(--fg-secondary)' }}>
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-[13px]">
+          <span
+            className={`max-w-[40%] truncate ${activeFilePath ? 'rev-breadcrumb-ancestor' : ''}`}
+            title={projectName}
+            style={{ color: 'var(--fg-secondary)' }}
+          >
             {projectName}
           </span>
           {breadcrumbSegments.length === 0 ? (
@@ -570,22 +611,38 @@ export function WorkspaceFilePane({
             breadcrumbSegments.map((seg, idx) => {
               const isLast = idx === breadcrumbSegments.length - 1;
               return (
-                <span key={`${seg}-${idx}`} className="flex min-w-0 items-center gap-1.5">
+                <span
+                  key={`${seg}-${idx}`}
+                  className={`flex min-w-0 items-center gap-1.5 ${isLast ? '' : 'rev-breadcrumb-ancestor'}`}
+                >
                   <ChevronRight
                     size={13}
-                    className="shrink-0"
+                    className="rev-breadcrumb-ancestor shrink-0"
                     style={{ color: 'var(--fg-placeholder)' }}
                   />
                   {isLast ? (
                     <span
-                      className="flex min-w-0 items-center gap-1.5 font-medium"
+                      tabIndex={0}
+                      role="note"
+                      title={activeFilePath ?? undefined}
+                      aria-label={activeFilePath ?? undefined}
+                      data-path-hint={activeFilePath}
+                      className="flex min-w-0 items-center gap-1.5 rounded font-medium"
                       style={{ color: 'var(--fg-primary)' }}
                     >
                       <FileTypeIcon name={seg} size={14} />
                       <span className="truncate">{seg}</span>
                     </span>
                   ) : (
-                    <span className="truncate" style={{ color: 'var(--fg-secondary)' }}>
+                    <span
+                      tabIndex={0}
+                      role="note"
+                      title={breadcrumbSegments.slice(0, idx + 1).join('/')}
+                      aria-label={breadcrumbSegments.slice(0, idx + 1).join('/')}
+                      data-path-hint={breadcrumbSegments.slice(0, idx + 1).join('/')}
+                      className="truncate rounded"
+                      style={{ color: 'var(--fg-secondary)' }}
+                    >
                       {seg}
                     </span>
                   )}
@@ -615,7 +672,7 @@ export function WorkspaceFilePane({
               }}
             >
               <Pencil size={12} />
-              <span>{isEditing ? '编辑中' : '编辑'}</span>
+              <span className="rev-workspace-action-label">{isEditing ? '编辑中' : '编辑'}</span>
             </button>
           )}
 
@@ -649,7 +706,7 @@ export function WorkspaceFilePane({
               style={{ color: 'var(--fg-secondary)' }}
             >
               {mdMode === 'rendered' ? <Code2 size={13} /> : <Eye size={13} />}
-              <span>{mdMode === 'rendered' ? '源码' : '预览'}</span>
+              <span className="rev-workspace-action-label">{mdMode === 'rendered' ? '源码' : '预览'}</span>
             </button>
           )}
 
@@ -743,7 +800,7 @@ export function WorkspaceFilePane({
       {/* Left Content Viewer + Hairline Splitter + Right Workspace Tree (Reference Image 3) */}
       <div
         ref={splitContainerRef}
-        className={`flex min-h-0 flex-1 overflow-hidden ${draggingSplit ? 'select-none' : ''}`}
+        className={`rev-workspace-split flex min-h-0 flex-1 overflow-hidden ${draggingSplit ? 'select-none' : ''}`}
       >
         {/* Left: Virtualized Code / Inline Editor / Dual PDF / Markdown / Image / Table / Binary Reader */}
         <div
@@ -752,12 +809,32 @@ export function WorkspaceFilePane({
         >
           {!activeFilePath ? (
             <div className="flex h-full flex-col items-center justify-center px-6 text-center">
-              <p className="text-[13.5px]" style={{ color: 'var(--fg-muted)' }}>
-                从右侧工作区选择文件即可阅读内容
-              </p>
-              <p className="mt-1 text-[12px]" style={{ color: 'var(--fg-placeholder)' }}>
-                支持按目录拖拽上传、原位编辑、PDF 原件/解析对照与万行虚拟滚动
-              </p>
+              {emptyWorkspace ? (
+                <>
+                  <p className="text-[13.5px]" style={{ color: 'var(--fg-secondary)' }}>
+                    工作区还没有文件
+                  </p>
+                  <button
+                    type="button"
+                    title="上传至根目录"
+                    onClick={() => {
+                      uploadDirectoryRef.current = '';
+                      fileUploadInputRef.current?.click();
+                    }}
+                    className="mt-3 inline-flex min-h-10 items-center gap-2 rounded-lg
+                      border border-[var(--border-card)] bg-[var(--bg-surface)] px-3 text-[13px]
+                      font-medium transition-colors hover:bg-[var(--hover-wash-strong)]"
+                    style={{ color: 'var(--fg-primary)' }}
+                  >
+                    <Upload size={14} aria-hidden="true" />
+                    上传第一个文件
+                  </button>
+                </>
+              ) : (
+                <p className="text-[13.5px]" style={{ color: 'var(--fg-muted)' }}>
+                  从右侧工作区选择文件即可阅读内容
+                </p>
+              )}
             </div>
           ) : loadingPreview ? (
             <div
@@ -782,17 +859,11 @@ export function WorkspaceFilePane({
                 await loadPreview(projectId, activeFilePath, full);
               }}
               onSaved={(updated, nextContent) => {
-                setPreview((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        content: nextContent,
-                        etag: updated.etag,
-                        size_bytes: updated.size_bytes,
-                        truncated: false,
-                      }
-                    : prev,
-                );
+                if (!currentPreview || nextRequestId.current !== currentPreview.requestId) return;
+                setPreviewState((prev) => prev?.requestId === currentPreview.requestId && prev.data
+                  ? { ...prev, data: { ...prev.data, content: nextContent, etag: updated.etag,
+                      size_bytes: updated.size_bytes, truncated: false } }
+                  : prev);
                 setExternalUpdateDetected(false);
                 showToast('文件已保存', 'success');
               }}
@@ -940,10 +1011,13 @@ export function WorkspaceFilePane({
 
         {/* Hairline Draggable Vertical Divider + Right Workspace File Tree */}
         {rightFileTreeOpen && (
-          <div className="rev-inspector-tree flex min-h-0 shrink-0">
+          <div
+            className="rev-inspector-tree flex min-h-0 shrink-0"
+            style={{ '--workspace-tree-width': `${treeWidth}px` } as CSSProperties}
+          >
             <div
               onPointerDown={startSplitResize}
-              className="w-[4px] shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent-cobalt-border)]"
+              className="rev-inspector-tree-divider w-[4px] shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent-cobalt-border)]"
               style={{ borderLeft: '1px solid var(--border-subtle)' }}
               title="拖拽调节文件树宽度"
             />
@@ -958,7 +1032,6 @@ export function WorkspaceFilePane({
               onDrop={(e) => void handleDropFiles(e)}
               className="flex h-full shrink-0 flex-col overflow-hidden"
               style={{
-                width: `${treeWidth}px`,
                 backgroundColor: dragOverTree ? 'var(--accent-cobalt-soft)' : 'var(--bg-surface)',
               }}
             >
@@ -970,18 +1043,6 @@ export function WorkspaceFilePane({
                 </div>
 
                 <div className="flex items-center gap-0.5">
-                  <input
-                    ref={fileUploadInputRef}
-                    data-testid="workspace-file-upload-input"
-                    type="file"
-                    multiple
-                    className="hidden"
-                    onChange={async (e) => {
-                      const files = Array.from(e.target.files ?? []);
-                      e.target.value = '';
-                      await uploadFilesToDir(files, selectedDirPath);
-                    }}
-                  />
                   <button
                     type="button"
                     onClick={() => {
@@ -1009,8 +1070,11 @@ export function WorkspaceFilePane({
                   <button
                     type="button"
                     data-testid="workspace-upload-btn"
-                    onClick={() => fileUploadInputRef.current?.click()}
-                    title={selectedDirPath ? `上传至 ${selectedDirPath}/` : '上传至根目录'}
+                    onClick={() => {
+                      uploadDirectoryRef.current = selectedDirPath;
+                      fileUploadInputRef.current?.click();
+                    }}
+                    title={selectedDirPath ? `上传至 ${selectedDirPath}/` : emptyWorkspace ? '上传文件' : '上传至根目录'}
                     className="flex size-[26px] shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
                     style={{ color: selectedDirPath ? 'var(--accent-cobalt-solid)' : 'var(--fg-muted)' }}
                   >

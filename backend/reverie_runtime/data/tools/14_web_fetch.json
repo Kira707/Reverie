@@ -1,6 +1,6 @@
 {
   "name": "web_fetch",
-  "description": "Fetch a public HTTP/HTTPS web page safely (with anti-DNS-rebinding SSRF IP pinning and hop-by-hop redirect validation) and extract clean Markdown text.",
+  "description": "Retrieve readable Markdown from a public HTTP or HTTPS page. Use a focused max_chars limit when only a small excerpt is needed.",
   "permission": "read",
   "stops_turn": false,
   "parameters": {
@@ -8,7 +8,9 @@
     "properties": {
       "url": {
         "type": "string",
-        "description": "Public http:// or https:// URL to fetch."
+        "description": "Public http:// or https:// URL to fetch.",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "max_chars": {
         "type": "integer",
@@ -17,7 +19,9 @@
         "description": "Maximum characters of extracted text to return (default: 12000)."
       }
     },
-    "required": ["url"],
+    "required": [
+      "url"
+    ],
     "additionalProperties": false
   }
 }

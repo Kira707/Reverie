@@ -1,6 +1,6 @@
 {
   "name": "web_search",
-  "description": "Search the public web via Tavily, SearXNG, or DuckDuckGo and return ranked titles, URLs, and snippets.",
+  "description": "Search the public web for ranked source links and snippets. Fetch promising pages to verify claims against their source text.",
   "permission": "read",
   "stops_turn": false,
   "parameters": {
@@ -8,7 +8,9 @@
     "properties": {
       "query": {
         "type": "string",
-        "description": "Search query string."
+        "description": "Search query string.",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "max_results": {
         "type": "integer",
@@ -17,7 +19,9 @@
         "description": "Maximum number of search results to return (default: 5)."
       }
     },
-    "required": ["query"],
+    "required": [
+      "query"
+    ],
     "additionalProperties": false
   }
 }

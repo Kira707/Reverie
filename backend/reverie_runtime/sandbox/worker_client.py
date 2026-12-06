@@ -215,6 +215,7 @@ class SandboxWorkerClient:
                         duration_ms=int(data.get("duration_ms", 0)),
                         error_kind=data.get("error_kind"),
                         cancelled=bool(data.get("cancelled", False)),
+                        output_omitted_bytes=int(data.get("output_omitted_bytes", 0)),
                     )
             except (asyncio.CancelledError, TimeoutError):
                 await cancel_remote()
@@ -343,6 +344,7 @@ class LocalRestrictedSandbox:
                     )
                 return ExecResult(
                     exit_code, stdout.text(windows=os.name == "nt"), stderr.text(windows=os.name == "nt"),
+                    output_omitted_bytes=stdout.omitted + stderr.omitted,
                     timed_out=timed_out, duration_ms=int((time.monotonic() - start) * 1000),
                     error_kind="executable_not_found" if shell and exit_code == 127 else None,
                 )

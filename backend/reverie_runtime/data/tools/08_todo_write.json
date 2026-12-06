@@ -1,6 +1,6 @@
 {
   "name": "todo_write",
-  "description": "Update the structured task checklist for the current session to track multi-step progress.",
+  "description": "Replace the session checklist with the current ordered list of tasks and statuses. Pass an empty list to clear it.",
   "permission": "read",
   "stops_turn": false,
   "parameters": {
@@ -9,12 +9,38 @@
       "items": {
         "type": "array",
         "items": {
-          "type": "object"
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            },
+            "content": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "in_progress",
+                "completed"
+              ]
+            }
+          },
+          "required": [
+            "content"
+          ],
+          "additionalProperties": false
         },
-        "description": "Ordered list of task objects, each containing id, content, and status ('pending'|'in_progress'|'completed')."
+        "description": "Ordered tasks with content, an optional id, and optional status (defaults to pending)."
       }
     },
-    "required": ["items"],
+    "required": [
+      "items"
+    ],
     "additionalProperties": false
   }
 }

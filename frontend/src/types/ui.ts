@@ -82,6 +82,12 @@ export interface ToolCallItem {
   citations: RagCitation[];
   source?: ToolSource;
   approvalReason: string | null;
+  approvalRequestedAtMs?: number;
+  approvalWaitMs?: number;
+  previousContent?: string | null;
+  previousTruncated?: boolean;
+  previewDiff?: string;
+  readWave?: { key: string; size: number };
   approvalPermission: string | null;
   resolutionStatus: string | null;
   childSessionId: string | null;

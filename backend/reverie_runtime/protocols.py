@@ -26,6 +26,7 @@ class ExecResult:
     duration_ms: int = 0
     error_kind: str | None = None
     cancelled: bool = False
+    output_omitted_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +73,11 @@ class ToolOutput:
     ui_diff: str | None = None
     citations: list[dict[str, Any]] = field(default_factory=list)
     source: dict[str, Any] = field(default_factory=dict)
+    error_kind: str | None = None
+    inline_preview: str | None = None
+    output_omitted_bytes: int = 0
+    archive_slot: tuple[int, int] | None = None
+    read_total_lines: int | None = None
 
 
 @dataclass(slots=True)

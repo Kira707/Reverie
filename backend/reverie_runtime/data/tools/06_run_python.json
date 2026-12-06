@@ -1,6 +1,6 @@
 {
   "name": "run_python",
-  "description": "Execute Python code inside the isolated project sandbox. Save generated charts or tables (PNG, SVG, CSV, JSON, HTML) into the '.artifacts/' directory so they are automatically attached as previewable artifacts.",
+  "description": "Pass Python source directly for in-memory computation in the isolated sandbox. Write requested charts or tables to .artifacts/ for preview. Do not create unrequested helper scripts in the user workspace.",
   "permission": "exec",
   "stops_turn": false,
   "parameters": {
@@ -8,7 +8,9 @@
     "properties": {
       "code": {
         "type": "string",
-        "description": "Python 3 source code to execute inside the project workspace."
+        "description": "Python 3 source code to execute inside the project workspace.",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "timeout_s": {
         "type": "integer",
@@ -17,7 +19,9 @@
         "description": "Execution timeout in seconds (default: 20, max: 30)."
       }
     },
-    "required": ["code"],
+    "required": [
+      "code"
+    ],
     "additionalProperties": false
   }
 }

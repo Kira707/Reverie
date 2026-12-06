@@ -60,6 +60,8 @@ export interface ToolSource extends ToolSourceLocation {
   tool?: string;
   path?: string;
   original_path?: string;
+  next_start_line?: number;
+  directory?: boolean;
   start_page?: number;
   end_page?: number;
   locations?: ToolSourceLocation[];
@@ -271,6 +273,9 @@ export type ToolCallEvent = SessionEventBase<
     tool_call_id: string;
     name: string;
     arguments: string;
+    batch_seq?: number;
+    read_wave_start?: number;
+    read_wave_size?: number;
   }
 >;
 
@@ -287,6 +292,9 @@ export type ToolApprovalEvent = SessionEventBase<
     reason?: string | null;
     permission?: string;
     effective_permission?: string;
+    previous_content?: string | null;
+    previous_truncated?: boolean;
+    preview_diff?: string;
   }
 >;
 
@@ -297,6 +305,8 @@ export type ToolResultEvent = SessionEventBase<
     name: string;
     content: string;
     is_error: boolean;
+    execution_ms?: number | null;
+    error_kind?: string;
     artifacts?: ToolArtifact[];
     stops_turn?: boolean;
     ui_diff?: string;

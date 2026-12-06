@@ -1,6 +1,6 @@
 {
   "name": "read",
-  "description": "Read a UTF-8 text file inside the project workspace with 1-based line numbers. Use start_line and end_line to paginate large files or inspect parsed documents under .parsed/.",
+  "description": "Read UTF-8 text with numbered lines, or list the immediate children of a workspace directory. Follow next_start_line to continue a page. Copy text without display line numbers into edit.old_text.",
   "permission": "read",
   "stops_turn": false,
   "parameters": {
@@ -8,20 +8,24 @@
     "properties": {
       "path": {
         "type": "string",
-        "description": "Relative path within the project workspace."
+        "description": "Relative path within the project workspace.",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "start_line": {
         "type": "integer",
         "minimum": 1,
-        "description": "Optional 1-based starting line number (default: 1)."
+        "description": "First 1-based line or directory entry. Use next_start_line from the previous page."
       },
       "end_line": {
         "type": "integer",
         "minimum": 1,
-        "description": "Optional 1-based inclusive ending line number (default: start_line + 249)."
+        "description": "Last inclusive 1-based line or directory entry. Defaults to start_line + 249."
       }
     },
-    "required": ["path"],
+    "required": [
+      "path"
+    ],
     "additionalProperties": false
   }
 }

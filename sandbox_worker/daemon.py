@@ -227,6 +227,7 @@ async def execute_request(
             )
         return _result(
             execution_id, exit_code=exit_code, stdout=stdout.text(), stderr=stderr.text(),
+            output_omitted_bytes=stdout.omitted + stderr.omitted,
             timed_out=timed_out, duration_ms=int((time.monotonic() - start) * 1000),
             error_kind="executable_not_found" if "command" in payload and exit_code == 127 else None,
         )

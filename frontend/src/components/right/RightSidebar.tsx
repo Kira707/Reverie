@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   FolderOpen,
   Layers,
@@ -55,6 +56,7 @@ export function RightSidebar({
   );
   const activeRightTabId = activeRightTabIdByProject[scope] ?? null;
 
+  const [pathHint, setPathHint] = useState<{ value: string; top: number; scope: string } | null>(null);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dropIndicator, setDropIndicator] = useState<{
     index: number;
@@ -116,9 +118,28 @@ export function RightSidebar({
     <div
       data-testid="right-sidebar"
       data-project-scope={scope}
+      onFocus={(event) => {
+        const target = (event.target as HTMLElement).closest<HTMLElement>('[data-path-hint]');
+        if (!target?.dataset.pathHint || !target.matches(':focus-visible')) return;
+        setPathHint({ value: target.dataset.pathHint, top: target.getBoundingClientRect().bottom, scope });
+      }}
+      onBlur={() => setPathHint(null)}
+      onScrollCapture={() => setPathHint(null)}
       className="flex h-full flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--bg-surface)' }}
     >
+      {pathHint?.scope === scope && createPortal(
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed right-3 z-[100] max-w-[min(32rem,calc(100vw-24px))]
+            rounded-lg border border-[var(--border-card)] bg-[var(--bg-surface)] px-3 py-2
+            font-mono text-[12px] text-[var(--fg-primary)] [overflow-wrap:anywhere]"
+          style={{ top: Math.min(pathHint.top + 5, window.innerHeight - 90), boxShadow: 'var(--shadow-card)' }}
+        >
+          {pathHint.value}
+        </div>,
+        document.body,
+      )}
       {/* Dynamic Multi-Tab Strip */}
       <div
         className="flex h-[44px] shrink-0 items-center justify-between gap-2 px-2.5"
@@ -192,6 +213,9 @@ export function RightSidebar({
                     type="button"
                     draggable={false}
                     onClick={() => setActiveRightTab(tab.id, scope)}
+                    title={tab.filePath}
+                    aria-label={tab.filePath}
+                    data-path-hint={tab.filePath}
                     className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                   >
                     {tab.kind === 'file' ? (

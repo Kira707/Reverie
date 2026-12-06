@@ -102,7 +102,7 @@ async def test_doom_loop_canonicalizes_arguments_and_warns_before_stopping(tmp_p
     )))
     events = [event async for event in run_turn(ctx, "read")]
     results = [event.data for event in events if event.type == TOOL_RESULT]
-    assert [result.get("error_kind") for result in results] == [None, None, "doom_loop", "doom_loop"]
+    assert [result.get("error_kind") for result in results] == ["invalid_arguments", "invalid_arguments", "doom_loop", "doom_loop"]
     assert events[-1].data["outcome"] == "blocked"
     assert events[-1].data["stop_reason"] == "doom_loop"
 

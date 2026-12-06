@@ -1,6 +1,6 @@
 {
   "name": "kb_search",
-  "description": "Perform Hybrid RAG search (dense vector + full-text RRF fusion + reranking) over the project's indexed knowledge base. Returns passages tagged with [ref:chunk_id | doc | page | lines] for grounded citations.",
+  "description": "Search indexed project documents for ranked passages. Use returned references to cite the source, page, or line range that supports your answer.",
   "permission": "read",
   "stops_turn": false,
   "parameters": {
@@ -8,7 +8,9 @@
     "properties": {
       "query": {
         "type": "string",
-        "description": "Natural-language search query or technical keywords."
+        "description": "Natural-language search query or technical keywords.",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "top_k": {
         "type": "integer",
@@ -17,7 +19,9 @@
         "description": "Number of ranked passages to retrieve (default: 6)."
       }
     },
-    "required": ["query"],
+    "required": [
+      "query"
+    ],
     "additionalProperties": false
   }
 }

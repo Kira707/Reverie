@@ -178,39 +178,70 @@ async def _execute(
             return result, artifacts
 
 
-def _format_exec_output(res: ExecResult, artifacts: list[dict[str, Any]]) -> str:
-    parts = [f"[exit_code={res.exit_code} | duration_ms={res.duration_ms} | timed_out={res.timed_out}]"]
-    if res.stdout.strip():
-        parts.append(f"STDOUT:\n{res.stdout.rstrip()}")
-    if res.stderr.strip():
-        parts.append(f"STDERR:\n{res.stderr.rstrip()}")
+def _head_tail(text: str, budget: int, *, tail_weight: int = 2) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= budget:
+        return text
+    head = budget // (1 + tail_weight)
+    tail = budget - head
+    return (encoded[:head].decode("utf-8", "ignore") + "\n? [preview clipped] ?\n"
+            + encoded[-tail:].decode("utf-8", "ignore"))
+
+
+def _format_exec_output(res: ExecResult, artifacts: list[dict[str, Any]]) -> ToolOutput:
+    error = (
+        "cancelled" if res.cancelled else "timed_out" if res.timed_out else
+        res.error_kind or ("nonzero_exit" if res.exit_code != 0 else None)
+    )
+    header = f"[exit_code={res.exit_code} | duration_ms={res.duration_ms} | timed_out={res.timed_out}]"
+    parts = [header]
+    preview = [header]
+    streams = [("STDOUT", res.stdout), ("STDERR", res.stderr)]
+    if error:
+        streams.reverse()
+    for name, value in streams:
+        value = value.rstrip()
+        if value:
+            parts.append(f"{name}:\n{value}")
+            budget = 3000 if error and (name == "STDERR" or not res.stderr.strip()) else 500
+            preview.append(f"{name}:\n{_head_tail(value, budget)}")
     if artifacts:
         art_lines = "\n".join(f"- {a['path']} ({a['size_bytes']} bytes)" for a in artifacts)
         parts.append(f"ARTIFACTS:\n{art_lines}")
     if len(parts) == 1:
         parts.append("(no output)")
-    return "\n\n".join(parts)
+    if error == "worker_busy":
+        hint = "The worker is busy. Retry once it is available or do an independent read first."
+        parts.append(hint)
+        preview.append(hint)
+    return ToolOutput(
+        content="\n\n".join(parts), is_error=error is not None, error_kind=error,
+        artifacts=artifacts, inline_preview="\n\n".join(preview),
+        output_omitted_bytes=res.output_omitted_bytes,
+    )
 
 
 async def tool_run_python(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     if ctx.sandbox is None:
-        return ToolOutput(content="Sandbox is not configured for this runtime context.", is_error=True)
-    timeout_s = max(1, min(30, int(args.get("timeout_s") or 20)))
+        return command_failure(ctx, "sandbox_unavailable", "Sandbox is not configured.")
     try:
-        res, artifacts = await _execute(ctx, "exec_python", str(args["code"]), ".", timeout_s)
+        res, artifacts = await _execute(ctx, "exec_python", args["code"], ".", args.get("timeout_s", 20))
     except WorkspaceQuotaError as exc:
-        return ToolOutput(content=str(exc), is_error=True)
-    if res.cancelled:
-        return ToolOutput(content="Sandbox execution cancelled.", is_error=True)
-    return ToolOutput(
-        content=_format_exec_output(res, artifacts), is_error=res.exit_code != 0 or res.timed_out,
-        artifacts=artifacts,
-    )
+        return command_failure(ctx, "workspace_quota", str(exc))
+    except (OSError, RuntimeError) as exc:
+        return _sandbox_failure(ctx, exc)
+    return _format_exec_output(res, artifacts)
 
 
 def command_failure(ctx: ToolContext, kind: str, detail: str) -> ToolOutput:
     environment = getattr(ctx.sandbox, "command_environment", "OS / Shell unavailable")
-    return ToolOutput(content=f"[{kind} | {environment}]\n{detail}", is_error=True)
+    return ToolOutput(content=f"[{kind} | {environment}]\n{detail}", is_error=True, error_kind=kind)
+
+
+def _sandbox_failure(ctx: ToolContext, exc: Exception) -> ToolOutput:
+    if isinstance(exc, BlockingIOError) or "worker busy" in str(exc).casefold():
+        return command_failure(ctx, "worker_busy", "The worker is busy. Retry once it is available.")
+    return command_failure(ctx, "sandbox_error", "Sandbox execution could not be completed.")
 
 
 async def tool_run_command(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
@@ -242,18 +273,16 @@ async def tool_run_command(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
         return command_failure(ctx, "executable_not_found", "Executable or shell is unavailable.")
     except ValueError as exc:
         return command_failure(ctx, "invalid_arguments", str(exc))
-    except (OSError, RuntimeError):
-        return command_failure(ctx, "sandbox_error", "Sandbox execution could not be completed.")
-    content = _format_exec_output(res, artifacts)
-    if res.cancelled:
-        return command_failure(ctx, "cancelled", content)
-    if res.timed_out:
-        return command_failure(ctx, "timed_out", content)
-    if res.error_kind or res.exit_code != 0:
-        output = command_failure(ctx, res.error_kind or "nonzero_exit", content)
-        output.artifacts = artifacts
-        return output
-    return ToolOutput(content=content, artifacts=artifacts)
+    except (OSError, RuntimeError) as exc:
+        return _sandbox_failure(ctx, exc)
+    output = _format_exec_output(res, artifacts)
+    if output.error_kind:
+        environment = getattr(ctx.sandbox, "command_environment", "OS / Shell unavailable")
+        prefix = f"[{output.error_kind} | {environment}]\n"
+        output.content = prefix + output.content
+        if output.inline_preview:
+            output.inline_preview = prefix + output.inline_preview
+    return output
 
 
 HANDLERS = {

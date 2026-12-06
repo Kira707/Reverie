@@ -243,6 +243,106 @@ async def _suspend(
     ])
 
 
+_READ_WAVE_LIMIT = 3
+
+
+def _make_tool_context(ctx: RuntimeContext, call: LLMToolCall) -> ToolContext:
+    return ToolContext(
+        session_id=ctx.session_id, project_id=ctx.project_id, workspace_root=ctx.workspace_root,
+        call_id=call.id, sandbox=ctx.sandbox, retriever=ctx.retriever,
+        metadata={**ctx.metadata, "runtime_context": ctx}, interrupt=ctx.interrupt,
+        max_workspace_bytes=ctx.max_workspace_bytes,
+    )
+
+
+@dataclass(slots=True)
+class _Admission:
+    context: ToolContext
+    permission: str
+    decision: ExecutionDecision
+    error: ToolOutput | None
+
+
+async def _admit_tool(ctx: RuntimeContext, hooks: HookBus, call: LLMToolCall) -> _Admission:
+    from ..tools.approval import absolute_command_denial, effective_tool_permission
+
+    tool_ctx = _make_tool_context(ctx, call)
+    permission = ctx.tools.get_permission(call.name)
+    preflight = getattr(ctx.tools, "preflight", None)
+    error = preflight(call.name, call.arguments, tool_ctx) if preflight else None
+    if call.name == "switch_mode":
+        try:
+            target = parse_arguments(call.arguments).get("target_mode")
+        except ToolArgumentError:
+            target = None
+        if isinstance(target, str) and (error is None or target == "standard"):
+            denial = await model_mode_switch_denial(
+                ctx, ctx.execution_mode, target, ctx.metadata.get("mode_epoch_id"),
+            )
+            if denial:
+                error = ToolOutput(
+                    content=f"[MODE_SWITCH_DENIED] switch_mode.target_mode: {denial}",
+                    is_error=True, error_kind="mode_switch_denied",
+                )
+    decision = ExecutionDecision()
+    if error is None:
+        denial = absolute_command_denial(ctx, call)
+        if call.name == "submit_plan" and ctx.execution_mode != "plan":
+            denial = ExecutionDecision(action="deny", reason="submit_plan requires Plan mode.")
+        permission = effective_tool_permission(ctx, call, permission)
+        decision = denial or await hooks.emit_pre_execute(ctx, call, permission)
+    return _Admission(tool_ctx, permission, decision, error)
+
+
+async def _timed_tool(
+    ctx: RuntimeContext, call: LLMToolCall, tool_ctx: ToolContext,
+) -> tuple[ToolOutput | None, int]:
+    start = time.monotonic()
+    output = await _invoke_tool(ctx, call, tool_ctx)
+    return output, round((time.monotonic() - start) * 1000)
+
+
+async def _read_wave(
+    ctx: RuntimeContext, calls: list[LLMToolCall], wave: list[int], admitted: dict[int, _Admission],
+) -> AsyncIterator[tuple[int, ToolOutput | None, int]]:
+    tasks = {
+        index: asyncio.create_task(_timed_tool(ctx, calls[index], admitted.pop(index).context))
+        for index in wave
+    }
+    try:
+        for index, task in tasks.items():
+            output, duration_ms = await task
+            yield index, output, duration_ms
+    finally:
+        # Deadlines, interruption, and discarded streams all wait for read cleanup.
+        for task in tasks.values():
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+
+async def _post_tool(
+    ctx: RuntimeContext, hooks: HookBus, call: LLMToolCall, output: ToolOutput, binding: _CallBinding,
+) -> ToolOutput:
+    output.archive_slot = (binding.batch_seq, binding.call_index)
+    return await hooks.emit_post_tool(ctx, call, output)
+
+
+def _tool_result(
+    ctx: RuntimeContext, call: LLMToolCall, output: ToolOutput,
+    fingerprint: str | None, execution_ms: int | None,
+) -> dict[str, Any]:
+    result = make_tool_result_data(
+        tool_call_id=call.id, name=call.name, content=output.content, is_error=output.is_error,
+        artifacts=output.artifacts, stops_turn=output.stops_turn, ui_diff=output.ui_diff,
+        citations=output.citations or None, source=tool_source(call.name, output.source),
+    )
+    result.update(_epoch_fields(ctx), fingerprint=fingerprint, execution_ms=execution_ms)
+    if output.error_kind:
+        result["error_kind"] = output.error_kind
+    return result
+
+
 async def _execute_tool_calls(
     ctx: RuntimeContext,
     hooks: HookBus,
@@ -254,8 +354,6 @@ async def _execute_tool_calls(
     approval: _CallBinding | None = None,
 ) -> AsyncIterator[tuple[str, Any]]:
     """Execute a sequence of tool calls, yielding ('event', ev) or terminal ('status', state)."""
-    from ..tools.approval import absolute_command_denial, effective_tool_permission
-
     validate_tool_call_ids(call.id for call in calls)
     log = _turn_events(await read_context(ctx.store, ctx.session_id, truncate=False), ctx.metadata["turn_id"])
     previous = None
@@ -265,7 +363,12 @@ async def _execute_tool_calls(
             repeats = repeats + 1 if previous == fingerprint else 1
             previous = fingerprint
 
+    admitted: dict[int, _Admission] = {}
+    settled_through = start_index - 1
+    parallel_read = getattr(ctx.tools, "is_parallel_read", lambda _: False)
     for index in range(start_index, len(calls)):
+        if index <= settled_through:
+            continue
         call = calls[index]
         if await _is_interrupted(ctx):
             yield ("status", "interrupted")
@@ -278,25 +381,78 @@ async def _execute_tool_calls(
             if not authorized:
                 raise ValueError("Approval no longer matches the suspended tool call")
             approval = None
-        if not authorized:
-            ev_call = await _append_yield(
-                ctx,
-                TOOL_CALL,
-                {
-                    "tool_call_id": call.id,
-                    "name": call.name,
-                    "arguments": call.arguments,
-                    **_epoch_fields(ctx),
-                },
-            )
-            yield ("event", ev_call)
 
-        decision = absolute_command_denial(ctx, call)
-        if call.name == "submit_plan" and ctx.execution_mode != "plan":
-            decision = ExecutionDecision(action="deny", reason="submit_plan requires Plan mode.")
-        if decision is None:
-            permission = effective_tool_permission(ctx, call, ctx.tools.get_permission(call.name))
-            decision = await hooks.emit_pre_execute(ctx, call, permission)
+        if not authorized and parallel_read(call.name):
+            wave: list[int] = []
+            digests: dict[int, str] = {}
+            last, streak = previous, repeats
+            for slot in range(index, min(index + _READ_WAVE_LIMIT, len(calls))):
+                candidate = calls[slot]
+                if not parallel_read(candidate.name) or await _is_interrupted(ctx):
+                    break
+                digest = _tool_fingerprint(candidate)
+                streak = streak + 1 if digest == last else 1
+                if digest is None or streak >= 3:
+                    break
+                admission = admitted.get(slot)
+                if admission is None:
+                    admission = admitted[slot] = await _admit_tool(ctx, hooks, candidate)
+                if admission.error is not None or admission.decision.action != "allow":
+                    break
+                wave.append(slot)
+                digests[slot] = digest
+                last = digest
+            if len(wave) > 1:
+                entries = [
+                    (TOOL_CALL, {
+                        **_epoch_fields(ctx), "tool_call_id": calls[slot].id,
+                        "name": calls[slot].name, "arguments": calls[slot].arguments,
+                        "read_wave_start": index, "read_wave_size": len(wave), "batch_seq": batch_seq,
+                    })
+                    for slot in wave
+                ]
+                for event in await ctx.store.append_many(ctx.session_id, entries):
+                    yield ("event", event)
+                if await _is_interrupted(ctx):
+                    yield ("status", "interrupted")
+                    return
+                status = None
+                async with aclosing(_read_wave(ctx, calls, wave, admitted)) as readings:
+                    async for slot, raw_output, execution_ms in readings:
+                        if raw_output is None or await _is_interrupted(ctx):
+                            status = "interrupted"
+                            break
+                        readonly = calls[slot]
+                        digest = digests[slot]
+                        slot_binding = _CallBinding(batch_seq, step, slot, readonly.id, digest)
+                        output = await _post_tool(ctx, hooks, readonly, raw_output, slot_binding)
+                        if await _is_interrupted(ctx):
+                            status = "interrupted"
+                            break
+                        repeats = repeats + 1 if digest == previous else 1
+                        previous = digest
+                        result = _tool_result(ctx, readonly, output, digest, execution_ms)
+                        yield ("event", await _append_yield(ctx, TOOL_RESULT, result))
+                        if output.stops_turn:
+                            status = "stops_turn"
+                            break
+                if status:
+                    yield ("event", await _append_step_end(ctx, step, stopped=True))
+                    yield ("status", status)
+                    return
+                settled_through = wave[-1]
+                continue
+
+        if not authorized:
+            yield ("event", await _append_yield(ctx, TOOL_CALL, {
+                "tool_call_id": call.id, "name": call.name, "arguments": call.arguments, **_epoch_fields(ctx),
+            }))
+
+        admission = admitted.pop(index, None) or await _admit_tool(ctx, hooks, call)
+        tool_ctx, permission, decision = admission.context, admission.permission, admission.decision
+        if await _is_interrupted(ctx):
+            yield ("status", "interrupted")
+            return
         if decision.action == "deny":
             ev_res = await _append_yield(
                 ctx,
@@ -310,26 +466,6 @@ async def _execute_tool_calls(
             )
             yield ("event", ev_res)
             continue
-
-        if not authorized and call.name != "ask_user" and (
-            decision.action == "ask" or call.name == "submit_plan"
-        ):
-            if fingerprint is None:
-                yield ("event", await _append_yield(ctx, *_not_executed(
-                    call, ctx, "Invalid JSON arguments cannot be approved. Correct the arguments and retry.",
-                )))
-                continue
-            for event in await _suspend(ctx, binding, TOOL_APPROVAL, {
-                "tool_call_id": call.id,
-                "name": call.name,
-                "arguments": call.arguments,
-                "reason": decision.reason or "The submitted plan requires approval",
-                "permission": permission,
-                "effective_permission": permission,
-            }):
-                yield ("event", event)
-            yield ("status", "awaiting_approval")
-            return
 
         if fingerprint is not None:
             repeats = repeats + 1 if fingerprint == previous else 1
@@ -354,18 +490,41 @@ async def _execute_tool_calls(
                 return
             continue
 
-        tool_ctx = ToolContext(
-            session_id=ctx.session_id,
-            project_id=ctx.project_id,
-            workspace_root=ctx.workspace_root,
-            call_id=call.id,
-            sandbox=ctx.sandbox,
-            retriever=ctx.retriever,
-            metadata={**ctx.metadata, "runtime_context": ctx},
-            interrupt=ctx.interrupt,
-            max_workspace_bytes=ctx.max_workspace_bytes,
-        )
-        raw_output = await _invoke_tool(ctx, call, tool_ctx)
+        preview_error = None
+        if admission.error is None and not authorized and call.name != "ask_user" and (
+            decision.action == "ask" or call.name == "submit_plan"
+        ):
+            if fingerprint is None:
+                yield ("event", await _append_yield(ctx, *_not_executed(
+                    call, ctx, "Invalid JSON arguments cannot be approved. Correct the arguments and retry.",
+                )))
+                continue
+            get_preview = getattr(ctx.tools, "approval_preview", None)
+            preview_error, preview = (
+                await get_preview(call.name, call.arguments, tool_ctx) if get_preview else (None, {})
+            )
+            if await _is_interrupted(ctx):
+                yield ("status", "interrupted")
+                return
+            if preview_error is None:
+                for event in await _suspend(ctx, binding, TOOL_APPROVAL, {
+                    "tool_call_id": call.id,
+                    "name": call.name,
+                    "arguments": call.arguments,
+                    "reason": decision.reason or "The submitted plan requires approval",
+                    "permission": permission,
+                    "effective_permission": permission,
+                    **preview,
+                }):
+                    yield ("event", event)
+                yield ("status", "awaiting_approval")
+                return
+
+        execution_ms = None
+        if preview_error is not None or admission.error is not None:
+            raw_output = preview_error or admission.error
+        else:
+            raw_output, execution_ms = await _timed_tool(ctx, call, tool_ctx)
         interrupted = raw_output is None or (ctx.interrupt is not None and ctx.interrupt.is_set())
         questions = tool_ctx.metadata.get("interaction_questions") if call.name == "ask_user" else None
         if questions and not interrupted and raw_output is not None and not raw_output.is_error:
@@ -376,7 +535,10 @@ async def _execute_tool_calls(
         if raw_output is None or (interrupted and not raw_output.is_error):
             output = ToolOutput(content="Tool execution interrupted.", is_error=True)
         else:
-            output = await hooks.emit_post_tool(ctx, call, raw_output)
+            output = await _post_tool(ctx, hooks, call, raw_output, binding)
+        if parallel_read(call.name) and await _is_interrupted(ctx):
+            yield ("status", "interrupted")
+            return
         pending_switch = tool_ctx.metadata.get("pending_mode_switch") if call.name == "switch_mode" else None
         if output.is_error or interrupted:
             pending_switch = None
@@ -390,18 +552,7 @@ async def _execute_tool_calls(
                 output = ToolOutput(content=denial, is_error=True)
                 pending_switch = None
                 switch_denied = True
-        result = make_tool_result_data(
-            tool_call_id=call.id,
-            name=call.name,
-            content=output.content,
-            is_error=output.is_error,
-            artifacts=output.artifacts,
-            stops_turn=output.stops_turn,
-            ui_diff=output.ui_diff,
-            citations=output.citations or None,
-            source=tool_source(call.name, output.source),
-        )
-        result.update(_epoch_fields(ctx), fingerprint=fingerprint)
+        result = _tool_result(ctx, call, output, fingerprint, execution_ms)
         if switch_denied:
             result["error_kind"] = "mode_switch_denied"
         entries = [(TOOL_RESULT, result)]
@@ -865,15 +1016,19 @@ async def _finish_batch(
         # Give the model a chance to act on the doom-loop warning.
         yield await _append_step_end(ctx, step, stopped=False, failed_batch=None)
         return
-    async for event in _record_step_outcome(ctx, turn_id, step, log, failed=failed):
+    recovery_kinds = {"invalid_arguments", "path_not_found", "edit_not_found", "edit_ambiguous", "worker_busy"}
+    recoverable = failed and all(ev.data.get("error_kind") in recovery_kinds for ev in results)
+    async for event in _record_step_outcome(ctx, turn_id, step, log, failed=failed, recoverable=recoverable):
         yield event
 
 
 async def _record_step_outcome(
-    ctx: RuntimeContext, turn_id: str, step: int, log: list[SessionEvent], *, failed: bool,
+    ctx: RuntimeContext, turn_id: str, step: int, log: list[SessionEvent], *, failed: bool, recoverable: bool = False,
 ) -> AsyncIterator[SessionEvent]:
     contract = ctx.metadata.get("goal_contract")
     limit = contract.max_consecutive_errors if isinstance(contract, GoalContract) else 3
+    if recoverable and not isinstance(contract, GoalContract):
+        limit += 2
     streak = 1 if failed else 0
     if failed:
         for ev in reversed(log):
@@ -1181,13 +1336,14 @@ async def _run_steps(
 
         if final_result.tool_calls:
             batch_status = "completed"
-            async for kind, payload in _execute_tool_calls(
+            async with aclosing(_execute_tool_calls(
                 ctx, hooks, step, final_result.tool_calls, batch_seq=committed[-2].seq,
-            ):
-                if kind == "event":
-                    yield payload
-                else:
-                    batch_status = payload
+            )) as batch:
+                async for kind, payload in batch:
+                    if kind == "event":
+                        yield payload
+                    else:
+                        batch_status = payload
 
             terminal = batch_status != "completed"
             async for event in _finish_batch(ctx, turn_id, step, batch_status):
@@ -1673,13 +1829,14 @@ async def _resume_turn(
             start_index = len(calls)
 
     batch_status = "completed"
-    async for kind, payload in _execute_tool_calls(
+    async with aclosing(_execute_tool_calls(
         ctx, hooks, step, calls, batch_seq=binding.batch_seq, start_index=start_index, approval=approval,
-    ):
-        if kind == "event":
-            yield payload
-        else:
-            batch_status = payload
+    )) as batch:
+        async for kind, payload in batch:
+            if kind == "event":
+                yield payload
+            else:
+                batch_status = payload
 
     terminal = batch_status != "completed"
     async for event in _finish_batch(ctx, turn_id, step, batch_status):

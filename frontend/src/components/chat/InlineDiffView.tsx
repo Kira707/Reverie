@@ -3,13 +3,14 @@ import { parseUnifiedDiff } from '@/core/parsers';
 
 interface InlineDiffViewProps {
   uiDiff: string;
+  preview?: boolean;
 }
 
 /**
  * In-place Unified Diff view for write/edit tools (§4.3 #3).
  * Surface --bg-tonal-0, 44px sticky line-number gutter, emerald/coral gradient bands + 2px left edge.
  */
-export function InlineDiffView({ uiDiff }: InlineDiffViewProps) {
+export function InlineDiffView({ uiDiff, preview = false }: InlineDiffViewProps) {
   const parsed = useMemo(() => parseUnifiedDiff(uiDiff), [uiDiff]);
 
   return (
@@ -29,7 +30,7 @@ export function InlineDiffView({ uiDiff }: InlineDiffViewProps) {
         }}
       >
         <span className="font-mono font-medium" style={{ color: 'var(--fg-muted)' }}>
-          Unified Diff
+          {preview ? '旧值 → 新值' : 'Unified Diff'}
         </span>
         <div className="tabular-nums flex items-center gap-2 font-mono">
           <span style={{ color: 'var(--fg-emerald)' }}>+{parsed.added}</span>
@@ -37,9 +38,10 @@ export function InlineDiffView({ uiDiff }: InlineDiffViewProps) {
         </div>
       </div>
 
-      <div className="rev-scroll max-h-[340px] overflow-auto">
+      <div className={`rev-scroll overflow-auto ${preview ? "max-h-28" : "max-h-[340px]"}`}>
         <div className="font-mono-code min-w-full w-max">
           {parsed.lines.map((line, idx) => {
+            if (preview && (line.kind === 'header' || line.kind === 'hunk')) return null;
             if (line.kind === 'header') {
               return (
                 <div

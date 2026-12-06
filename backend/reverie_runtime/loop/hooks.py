@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import re
+import hashlib
+import json
+from uuid import uuid4
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -138,56 +140,71 @@ class HookBus:
 def make_l3_artifact_offload_hook(
     *, max_bytes: int = 8192, preview_bytes: int = 1024
 ) -> PostToolHook:
-    """L3 compaction hook: spill single tool outputs >8KB into ``.artifacts/tool_{call_id}.txt``."""
+    """Archive oversized observations and keep a useful inline continuation point."""
 
     async def _offload(ctx: RuntimeContext, call: LLMToolCall, output: ToolOutput) -> ToolOutput:
+        from ..tools.builtin.fs import format_read_page
+
         if call.name == "load_skill":
             return output
         encoded = output.content.encode("utf-8")
         if len(encoded) <= max_bytes:
             return output
 
-        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", call.id)[:64] or "call"
-        rel_path = f".artifacts/tool_{safe_id}.txt"
+        identity = [ctx.session_id, ctx.metadata.get("turn_id"), output.archive_slot, call.id]
+        if output.archive_slot is None:
+            identity.append(uuid4().hex)
+        digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()
+        rel_path = f".artifacts/tool_{digest}.txt"
+        source = dict(output.source)
+        archive_line = 1
+        if call.name == "read" and output.read_total_lines is not None:
+            rows = output.content.split("\n")[1:1 + source["end_line"] - source["start_line"] + 1]
+            selected = []
+            remaining = preview_bytes
+            for row in rows:
+                size = len(row.encode("utf-8")) + 1
+                if size > remaining:
+                    if not selected:
+                        selected.append(row.encode("utf-8")[:remaining].decode("utf-8", "ignore")
+                                        + " ... [line preview clipped]")
+                    break
+                selected.append(row)
+                remaining -= size
+            start = source["start_line"]
+            end = start + len(selected) - 1
+            first_row_clipped = bool(selected and selected[0] != rows[0])
+            archive_line = 2 if first_row_clipped else min(len(rows) + 1, len(selected) + 2)
+            unit = "entries" if source.get("directory") else "lines"
+            preview = format_read_page(source["path"], unit, start, end, output.read_total_lines, selected)
+            source["end_line"] = end
+            if end < output.source["end_line"]:
+                source.pop("end_page", None)
+            if end < output.read_total_lines:
+                source["next_start_line"] = end + 1
+        else:
+            preview = output.inline_preview
+            if preview is None:
+                preview = encoded[:preview_bytes].decode("utf-8", errors="ignore")
         quota = WorkspaceQuotaManager(ctx.workspace_root, ctx.max_workspace_bytes)
         try:
             async with quota.async_transaction():
                 await run_workspace_operation(quota.write_bytes, rel_path, encoded)
         except WorkspaceQuotaError:
-            return ToolOutput(
-                content=(
-                    f"{encoded[:preview_bytes].decode('utf-8', errors='ignore')}\n\n"
-                    f"[Output truncated: project disk quota prevented saving {len(encoded)} bytes.]"
-                ),
-                is_error=output.is_error,
-                artifacts=output.artifacts,
-                stops_turn=output.stops_turn,
-                ui_diff=output.ui_diff,
-                citations=output.citations,
-                source=output.source,
-            )
-        preview = encoded[:preview_bytes].decode("utf-8", errors="ignore")
-        new_content = (
-            f"{preview}\n\n"
-            f"[Output truncated: {len(encoded)} bytes exceeded {max_bytes}B inline limit. "
-            f"Full output saved to '{rel_path}'; use `read` or `grep` on that file if needed.]"
+            return replace(output, source=source, content=(
+                f"{preview}\n\n[Output truncated: project disk quota prevented archiving "
+                f"{len(encoded)} bytes; no archive was saved.]"
+            ))
+        scope = "Full output" if not output.output_omitted_bytes else (
+            f"Captured output (the worker omitted {output.output_omitted_bytes} bytes)"
         )
-        artifacts = list(output.artifacts)
-        artifacts.append(
-            {
-                "kind": "tool_output",
-                "path": rel_path,
-                "size_bytes": len(encoded),
-            }
-        )
-        return ToolOutput(
-            content=new_content,
-            is_error=output.is_error,
-            artifacts=artifacts,
-            stops_turn=output.stops_turn,
-            ui_diff=output.ui_diff,
-            citations=list(output.citations),
-            source=output.source,
+        return replace(
+            output, source=source,
+            content=f"{preview}\n\n[{scope} saved to '{rel_path}'. "
+                    f"Read the archive from start_line={archive_line} to continue.]",
+            artifacts=[*output.artifacts, {
+                "kind": "tool_output", "path": rel_path, "size_bytes": len(encoded),
+            }],
         )
 
     return _offload

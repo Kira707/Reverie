@@ -105,8 +105,10 @@ async def test_grep_limits_output_from_ripgrep(tmp_path):
     (tmp_path / "matches.txt").write_bytes(b"match first\n" + b"match other\n" * 40_000)
     ctx = ToolContext("s", "p", tmp_path, "grep")
     result = await asyncio.wait_for(tool_grep({"pattern": "match", "max_matches": 2}, ctx), timeout=4)
-    assert result.content.startswith("matches.txt:1:match first\nmatches.txt:2:match other")
-    assert "search output exceeded the capture limit" in result.content
+    assert "2 matching line(s) in 1 file(s)" in result.content
+    assert "matches.txt (2 match(es))\n    1: match first\n    2: match other" in result.content
+    assert "narrow path, glob, or pattern" in result.content
+    assert "    3:" not in result.content
 
 
 @pytest.mark.parametrize("mode", ["local", "remote", "disconnect"])

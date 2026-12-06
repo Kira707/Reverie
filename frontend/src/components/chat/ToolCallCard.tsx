@@ -45,6 +45,7 @@ export function ToolCallCard({
   const hasDiff = Boolean(item.uiDiff);
   const [expanded, setExpanded] = useState(hasDiff);
   const durationLabel = formatDurationMs(item.durationMs);
+  const approvalWaitLabel = formatDurationMs(item.approvalWaitMs ?? null);
 
   useEffect(() => {
     if (toolCollapseEpoch > 0) {
@@ -52,10 +53,8 @@ export function ToolCallCard({
     }
   }, [toolCollapseEpoch]);
 
-  const diffStats = useMemo(
-    () => (item.uiDiff ? parseUnifiedDiff(item.uiDiff) : null),
-    [item.uiDiff],
-  );
+  const diff = item.uiDiff ?? (item.status === 'running' ? item.previewDiff : undefined);
+  const diffStats = useMemo(() => (diff ? parseUnifiedDiff(diff) : null), [diff]);
 
   const firstArtifactPath =
     item.artifacts.find((a) => typeof a.path === 'string' && a.path)?.path ?? null;
@@ -74,6 +73,8 @@ export function ToolCallCard({
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          title={item.summary || undefined}
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
           <span style={{ color: 'var(--fg-muted)' }}>
@@ -91,13 +92,16 @@ export function ToolCallCard({
             className="min-w-0 flex-1 truncate text-[12px]"
             style={{ color: 'var(--fg-muted)' }}
           >
-            {item.summary !== item.name ? item.summary : ''}
+            {item.summary}
           </span>
 
           {item.source && <SourceBadge source={item.source} />}
 
           {diffStats && (diffStats.added > 0 || diffStats.removed > 0) && (
-            <span className="tabular-nums flex shrink-0 items-center gap-1 font-mono text-[11px]">
+            <span
+              className="tabular-nums flex shrink-0 items-center gap-1 font-mono text-[11px]"
+              title={item.uiDiff ? '实际变更行数' : '预计变更行数'}
+            >
               <span style={{ color: 'var(--fg-emerald)' }}>+{diffStats.added}</span>
               <span style={{ color: 'var(--fg-coral)' }}>-{diffStats.removed}</span>
             </span>
@@ -120,7 +124,7 @@ export function ToolCallCard({
               className="tabular-nums shrink-0 text-[11.5px]"
               style={{ color: 'var(--fg-muted)' }}
             >
-              {durationLabel}
+              执行 {durationLabel}
             </span>
           )}
 
@@ -176,6 +180,11 @@ export function ToolCallCard({
       {/* Expanded Details */}
       {expanded && (
         <div className="space-y-2.5 px-3.5 pb-3 pt-1 text-[12px]">
+          {approvalWaitLabel && (
+            <div className="tabular-nums" style={{ color: 'var(--fg-muted)' }}>
+              等待审批 {approvalWaitLabel}
+            </div>
+          )}
           {(item.subagentAgent || item.subagentSteps !== null) && (
             <div
               className="flex flex-wrap items-center gap-3 text-[11.5px]"

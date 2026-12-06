@@ -1,6 +1,6 @@
 {
   "name": "load_skill",
-  "description": "Read the instructions and resource index of an available skill package, or read a page of a listed resource directly from that package.",
+  "description": "Load a skill named in the skills catalogue. Use its resource index and line pagination to read a specific supporting resource when needed.",
   "permission": "read",
   "stops_turn": false,
   "parameters": {
@@ -8,12 +8,15 @@
     "properties": {
       "name": {
         "type": "string",
-        "description": "Exact skill name from the L1 skills catalogue."
+        "description": "Exact skill name from the L1 skills catalogue.",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "resource_path": {
         "type": "string",
         "minLength": 1,
-        "description": "Relative path from the skill's resource index, such as scripts/profile_csv.py."
+        "description": "Relative path from the skill's resource index, such as scripts/profile_csv.py.",
+        "pattern": "\\S"
       },
       "start_line": {
         "type": "integer",
@@ -27,7 +30,9 @@
         "description": "Maximum resource lines per page. Defaults to 200."
       }
     },
-    "required": ["name"],
+    "required": [
+      "name"
+    ],
     "additionalProperties": false
   }
 }

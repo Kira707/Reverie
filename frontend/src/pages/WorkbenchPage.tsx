@@ -301,6 +301,7 @@ export function WorkbenchPage() {
             />
 
             <MessageStream
+              key={activeSessionId ?? activeProject?.id ?? 'welcome'}
               project={activeProject}
               hasActiveSession={Boolean(activeSessionId)}
               streamItems={projected.streamItems}

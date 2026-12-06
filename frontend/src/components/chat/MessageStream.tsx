@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -31,7 +31,22 @@ import { ToolCallCard } from './ToolCallCard';
 import { UserBubble } from './UserBubble';
 import { WelcomeView } from './WelcomeView';
 
-const STICKY_BOTTOM_THRESHOLD_PX = 80;
+const STICKY_BOTTOM_THRESHOLD_PX = 32;
+const READING_BLOCKS = '.rev-markdown > *, [data-testid="tool-call-card"], [data-testid="hitl-approval-card"]';
+
+type ReadingAnchor = { turnSeq: string; block: number; offset: number };
+
+function readAnchor(viewport: HTMLDivElement): ReadingAnchor | null {
+  const edge = viewport.getBoundingClientRect().top;
+  const turn = [...viewport.querySelectorAll<HTMLElement>('[data-turn-seq]')].find(
+    (node) => node.getBoundingClientRect().bottom > edge,
+  );
+  if (!turn?.dataset.turnSeq) return null;
+  const blocks = [...turn.querySelectorAll<HTMLElement>(READING_BLOCKS)];
+  const block = blocks.findIndex((node) => node.getBoundingClientRect().bottom > edge);
+  const target = blocks[block] ?? turn;
+  return { turnSeq: turn.dataset.turnSeq, block, offset: target.getBoundingClientRect().top - edge };
+}
 const MAX_RENDERED_TURNS = 60;
 const MAX_RENDERED_CARDS = 120;
 
@@ -363,7 +378,24 @@ export function TurnView({
 
               {step.toolCalls.length > 0 && (
                 <div className="space-y-1">
-                  {step.toolCalls.map((tc) => {
+                  {step.toolCalls.map((tc, index) => {
+                    const wave = tc.readWave;
+                    if (wave && step.toolCalls[index - 1]?.readWave?.key !== wave.key) {
+                      const batch = step.toolCalls.filter((item) => item.readWave?.key === wave.key);
+                      const completed = batch.filter((item) => item.status !== 'running').length;
+                      return (
+                        <Fragment key={tc.id}>
+                          {turn.isRunning && completed < wave.size && (
+                            <div role="status" className="flex items-center gap-1.5 px-2 py-0.5 text-[11.5px]"
+                              style={{ color: 'var(--fg-secondary)' }}>
+                              <Loader2 size={12} className="animate-rev-spin" aria-hidden="true" />
+                              并行读取 <span className="tabular-nums">{completed}/{wave.size}</span>
+                            </div>
+                          )}
+                          <ToolCallCard item={tc} onOpenFilePreview={onOpenFilePreview} />
+                        </Fragment>
+                      );
+                    }
                     if (
                       tc.name === 'submit_plan' &&
                       tc.planProposal &&
@@ -594,6 +626,10 @@ export function MessageStream({
 }: MessageStreamProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const readingAnchorRef = useRef<ReadingAnchor | null>(null);
+  const lastTopRef = useRef(0);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const [pinnedTurnSeq, setPinnedTurnSeq] = useState<string | null>(null);
   const [showJumpButton, setShowJumpButton] = useState(false);
   const [windowStartOffset, setWindowStartOffset] = useState(0);
   const [activeTurnSeq, setActiveTurnSeq] = useState<number | null>(null);
@@ -643,11 +679,17 @@ export function MessageStream({
       startIdx = i;
     }
 
+    if (pinnedTurnSeq !== null) {
+      const pinnedIndex = streamItems.findIndex(
+        (item) => item.kind === 'turn' && String(item.turn.userSeq) === pinnedTurnSeq,
+      );
+      if (pinnedIndex >= 0) startIdx = Math.min(startIdx, pinnedIndex);
+    }
     return {
       visibleItems: streamItems.slice(startIdx),
       hiddenItemCount: startIdx,
     };
-  }, [streamItems, windowStartOffset]);
+  }, [streamItems, windowStartOffset, pinnedTurnSeq]);
 
   useEffect(() => {
     setWindowStartOffset(0);
@@ -659,23 +701,59 @@ export function MessageStream({
     };
   }, []);
 
+  const captureScroll = useCallback((el: HTMLDivElement) => {
+    lastTopRef.current = el.scrollTop;
+    const sticky = el.scrollHeight - el.scrollTop - el.clientHeight <= STICKY_BOTTOM_THRESHOLD_PX;
+    if (sticky && stickToBottomRef.current) return;
+    if (sticky) {
+      readingAnchorRef.current = null;
+      setPinnedTurnSeq(null);
+    } else {
+      const anchor = readAnchor(el);
+      readingAnchorRef.current = anchor;
+      if (stickToBottomRef.current) setPinnedTurnSeq(anchor?.turnSeq ?? null);
+    }
+    stickToBottomRef.current = sticky;
+    setShowJumpButton(!sticky);
+  }, []);
+
   const handleScroll = useCallback(() => {
     const el = viewportRef.current;
-    if (!el) return;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const sticky = distFromBottom < STICKY_BOTTOM_THRESHOLD_PX;
-    stickToBottomRef.current = sticky;
-    setShowJumpButton(!sticky && streamItems.length > 0);
-  }, [streamItems.length]);
+    if (el && Math.abs(el.scrollTop - lastTopRef.current) > 0.5) captureScroll(el);
+  }, [captureScroll]);
 
-  useEffect(() => {
+  const settleViewport = useCallback(() => {
     const el = viewportRef.current;
-    if (!el || !stickToBottomRef.current) return;
-    const raf = window.requestAnimationFrame(() => {
+    if (!el || !contentRef.current) return;
+    // A user/programmatic scroll can precede its native scroll event.
+    if (Math.abs(el.scrollTop - lastTopRef.current) > 0.5) captureScroll(el);
+    if (stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [visibleItems, isStreaming]);
+    } else if (readingAnchorRef.current) {
+      const { turnSeq, block, offset } = readingAnchorRef.current;
+      const turn = el.querySelector<HTMLElement>(`[data-turn-seq="${turnSeq}"]`);
+      const target = block < 0 ? turn : turn?.querySelectorAll<HTMLElement>(READING_BLOCKS)[block];
+      if (target) {
+        const drift = target.getBoundingClientRect().top - el.getBoundingClientRect().top - offset;
+        if (Math.abs(drift) > 0.5) el.scrollTop += drift;
+      }
+    }
+    lastTopRef.current = el.scrollTop;
+  }, [captureScroll]);
+
+  useLayoutEffect(() => {
+    settleViewport();
+  }, [visibleItems, isStreaming, settleViewport]);
+
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    const content = contentRef.current;
+    if (!viewport || !content || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(settleViewport);
+    observer.observe(viewport);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [visibleItems.length === 0, settleViewport]);
 
   useEffect(() => {
     const root = viewportRef.current;
@@ -706,8 +784,11 @@ export function MessageStream({
     const el = viewportRef.current;
     if (!el) return;
     stickToBottomRef.current = true;
+    readingAnchorRef.current = null;
+    setPinnedTurnSeq(null);
     setShowJumpButton(false);
-    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    el.scrollTop = el.scrollHeight;
+    lastTopRef.current = el.scrollTop;
   };
 
   const handleJumpToTurn = useCallback((userSeq: number) => {
@@ -716,8 +797,8 @@ export function MessageStream({
     setActiveTurnSeq(userSeq);
     const target = el.querySelector<HTMLElement>(`[data-turn-seq="${userSeq}"]`);
     if (target) {
-      stickToBottomRef.current = false;
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      el.scrollTop += target.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      captureScroll(el);
       setPulsingTurnSeq(userSeq);
       if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current);
       pulseTimerRef.current = setTimeout(() => setPulsingTurnSeq(null), 620);
@@ -727,10 +808,13 @@ export function MessageStream({
         const revealed = viewportRef.current?.querySelector<HTMLElement>(
           `[data-turn-seq="${userSeq}"]`,
         );
-        revealed?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (revealed) {
+          el.scrollTop += revealed.getBoundingClientRect().top - el.getBoundingClientRect().top;
+          captureScroll(el);
+        }
       });
     }
-  }, []);
+  }, [captureScroll]);
 
   const showWelcome = !loadingSession && visibleItems.length === 0;
 
@@ -779,9 +863,9 @@ export function MessageStream({
           ref={viewportRef}
           data-chat-scroll="true"
           onScroll={handleScroll}
-          className="rev-scroll flex-1 overflow-y-auto px-5 pb-6 pt-4 sm:pl-7"
+          className="rev-scroll flex-1 overflow-y-auto px-5 pb-6 pt-4 [overflow-anchor:none] sm:pl-7"
         >
-          <div className="mx-auto w-full max-w-[760px]">
+          <div ref={contentRef} className="mx-auto w-full min-w-0 max-w-[760px]">
             {loadingSession ? (
               <div
                 className="flex items-center justify-center gap-2 py-20 text-[13.5px]"

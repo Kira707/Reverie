@@ -123,7 +123,12 @@ export function SafeMarkdown({
         <td>{hydrateRagRefs(children, citationsByChunkId, onJumpToCitation)}</td>
       ),
       table: ({ children }) => (
-        <div className="rev-scroll my-2.5 w-full overflow-x-auto">
+        <div
+          className="rev-scroll rev-markdown-table my-2.5 w-full max-w-full overflow-x-auto"
+          role="region"
+          aria-label="表格（可横向滚动）"
+          tabIndex={0}
+        >
           <table>{children}</table>
         </div>
       ),

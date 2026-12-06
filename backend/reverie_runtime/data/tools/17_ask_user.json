@@ -1,7 +1,7 @@
 {
   "name": "ask_user",
   "permission": "read",
-  "description": "Pause the turn to ask the user for information or a choice. Options are strings. Omit options for a free-text question.",
+  "description": "Pause for a user decision or missing fact. Supply unique question IDs, brief question text, and distinct choices or a free-text input.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -11,18 +11,42 @@
         "items": {
           "type": "object",
           "properties": {
-            "id": {"type": "string", "minLength": 1},
-            "question": {"type": "string", "minLength": 1},
-            "options": {"type": "array", "items": {"type": "string", "minLength": 1}},
-            "multi_select": {"type": "boolean"},
-            "allow_free_text": {"type": "boolean"}
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            },
+            "question": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              }
+            },
+            "multi_select": {
+              "type": "boolean"
+            },
+            "allow_free_text": {
+              "type": "boolean"
+            }
           },
-          "required": ["id", "question"],
+          "required": [
+            "id",
+            "question"
+          ],
           "additionalProperties": false
         }
       }
     },
-    "required": ["questions"],
+    "required": [
+      "questions"
+    ],
     "additionalProperties": false
   }
 }

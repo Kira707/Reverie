@@ -61,6 +61,7 @@ class FileTreeNode(BaseModel):
     size_bytes: int = 0
     modified_ms: int = 0
     parse_status: ParseStatus = "none"
+    is_example: bool = False
     children: list[FileTreeNode] = Field(default_factory=list)
 
 
