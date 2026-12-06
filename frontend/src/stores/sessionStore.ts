@@ -429,6 +429,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
         return;
       }
 
+      const modeAtStart = useUiStore.getState().mode;
       set({
         activeSessionId: sessionId,
         ...(get().activeSessionId !== sessionId ? {
@@ -458,7 +459,9 @@ export const useSessionStore = create<SessionState>((set, get) => {
         if (get().activeSessionId !== sessionId) return;
 
         const mode = (detail.mode as ExecutionMode) || 'standard';
-        useUiStore.getState().setMode(mode);
+        if (useUiStore.getState().mode === modeAtStart) {
+          useUiStore.getState().setMode(mode);
+        }
         useProjectStore.getState().selectProject(detail.project_id);
 
         const defaults = resolveDefaultSelection();
