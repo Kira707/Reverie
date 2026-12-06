@@ -22,8 +22,8 @@ from backend.reverie_runtime.sandbox import worker_client
 from backend.reverie_runtime.sandbox.workspace import contained_path
 from backend.reverie_runtime.tools import ToolRegistry
 
-MODEL = "deepseek-v4.1-flash"
-ENDPOINT = "https://ark.cn-beijing.volces.com/api/coding/v3"
+MODEL = "deepseek-flash"
+ENDPOINT = "https://api.deepseek.com"
 CONTEXT_WINDOW = 23000
 SOFT_TOKENS = 8300
 TARGET_TOKENS = 6300

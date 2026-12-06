@@ -52,7 +52,7 @@ def compute_eval_cost(
     uncached = max(0, prompt_tokens - cached)
     completion = max(0, completion_tokens)
 
-    if "deepseek-v4.1-flash" in model_id.lower():
+    if "deepseek-v4.1-flash" in model_id.lower() or "deepseek-flash" in model_id.lower():
         rate = DEEPSEEK_V41_FLASH_RATE
         cost_cny = (
             (uncached / 1_000_000.0) * rate.input_per_1m_cny
