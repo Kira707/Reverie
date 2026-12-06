@@ -70,6 +70,7 @@ interface UiState {
   themePreference: ThemePreference;
   theme: ThemeMode;
   mode: ExecutionMode;
+  modeRevision: number;
   wordWrap: boolean;
 
   leftWidth: number;
@@ -111,6 +112,7 @@ interface UiState {
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setMode: (mode: ExecutionMode) => void;
+  syncMode: (mode: ExecutionMode) => void;
   setWordWrap: (wrap: boolean) => void;
   toggleWordWrap: () => void;
 
@@ -221,6 +223,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   themePreference: initialPref,
   theme: initialEffective,
   mode: 'standard',
+  modeRevision: 0,
   wordWrap: readInitialWordWrap(),
 
   leftWidth: 260,
@@ -270,6 +273,11 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
 
   setMode: (mode) => {
+    set((state) => ({ modeRevision: state.modeRevision + 1 }));
+    get().syncMode(mode);
+  },
+
+  syncMode: (mode) => {
     if (typeof document !== 'undefined') {
       document.documentElement.dataset.mode = mode;
     }

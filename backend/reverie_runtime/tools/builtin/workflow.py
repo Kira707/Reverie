@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ...context_engine.skills import DEFAULT_SKILLS_DIR, read_skill_resource, scan_skills
-from ...events import TOOL_RESULT, TURN_ROLLED_BACK
+from ...events import TOOL_CALL, TOOL_RESULT, TURN_ROLLED_BACK
 from ...loop.modes import model_mode_switch_denial
 from ...loop.verification import format_goal_evidence, is_verification_result
 from ...protocols import ToolContext, ToolOutput
@@ -84,12 +84,18 @@ async def tool_complete_goal(args: dict[str, Any], ctx: ToolContext) -> ToolOutp
     if not isinstance(raw_evidence, list) or not raw_evidence or not runtime_ctx.metadata.get("turn_id"):
         return invalid
     log = _filter_rolled_back(await runtime_ctx.store.read(
-        runtime_ctx.session_id, include_types=(TOOL_RESULT, TURN_ROLLED_BACK),
+        runtime_ctx.session_id, include_types=(TOOL_CALL, TOOL_RESULT, TURN_ROLLED_BACK),
     ))
-    observations = [event for event in log if (
-        event.type == TOOL_RESULT and event.data.get("turn_id") == runtime_ctx.metadata["turn_id"]
-        and is_verification_result(event.data)
-    )]
+    observations = []
+    calls = {}
+    for event in log:
+        if event.data.get("turn_id") != runtime_ctx.metadata["turn_id"]:
+            continue
+        key = (event.data.get("tool_call_id"), event.data.get("name"))
+        if event.type == TOOL_CALL:
+            calls[key] = event
+        elif key in calls and is_verification_result(event.data):
+            observations.append(event)
     evidence = []
     for item in raw_evidence:
         if not isinstance(item, dict) or not isinstance(item.get("observation"), str):
@@ -108,7 +114,7 @@ async def tool_complete_goal(args: dict[str, Any], ctx: ToolContext) -> ToolOutp
             return invalid
         event = matches[0]
         evidence.append({"observation": observation, "event_seq": event.seq,
-                         "tool_call_id": event.data["tool_call_id"]})
+                         "tool_call_id": event.data["tool_call_id"], "tool_name": event.data["name"]})
     ctx.metadata["goal_completion"] = {"summary": summary, "evidence": evidence}
     return ToolOutput(
         content=f"Goal completion submitted: {summary}{format_goal_evidence(evidence)}",

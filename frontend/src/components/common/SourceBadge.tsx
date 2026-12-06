@@ -6,6 +6,8 @@ const SOURCE_LABELS: Record<Exclude<ToolSource['source_kind'], 'runtime'>, strin
   mcp: '外部 MCP',
   document: '外部文档',
   workspace: '工作区资料',
+  command_output: '命令输出',
+  subagent: '子代理报告',
 };
 
 export function SourceBadge({ source }: { source: ToolSource }) {

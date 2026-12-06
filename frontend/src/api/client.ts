@@ -42,6 +42,7 @@ import type {
   MemoryReviewAction,
   MemoryUpdate,
   MessageFeedbackCreate,
+  MessageFeedbackReceipt,
   PresetExtensionCreate,
   PresetExtensionOut,
   PresetExtensionUpdate,
@@ -183,6 +184,10 @@ interface ApiFetchOptions extends RequestInit {
   skipUnauthorizedRedirect?: boolean;
 }
 
+export function isAbortError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError';
+}
+
 export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): Promise<T> {
   const { skipUnauthorizedRedirect = false, headers: rawHeaders, ...rest } = options;
   const method = (rest.method ?? 'GET').toUpperCase();
@@ -219,6 +224,27 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
   }
 
   return (await res.json()) as T;
+}
+
+function readSnapshot<T>(path: string, signal?: AbortSignal): Promise<T> {
+  if (!signal) return apiFetch<T>(path);
+  if (signal.aborted) return Promise.reject(signal.reason);
+  // A superseded view stops waiting immediately. Let an issued read complete so
+  // changing views does not reset the HTTP transfer, including in WebKit.
+  return new Promise<T>((resolve, reject) => {
+    const cancel = () => reject(signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+    void apiFetch<T>(path).then(
+      (value) => {
+        signal.removeEventListener('abort', cancel);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', cancel);
+        reject(error);
+      },
+    );
+  });
 }
 
 /* --- Auth API --- */
@@ -258,7 +284,7 @@ export function getMeApi(): Promise<UserOut | null> {
   return apiFetch<UserOut | null>('/api/auth/session', { skipUnauthorizedRedirect: true });
 }
 
-export function recordMessageFeedbackApi(sessionId: string, payload: MessageFeedbackCreate): Promise<{ recorded: true }> {
+export function recordMessageFeedbackApi(sessionId: string, payload: MessageFeedbackCreate): Promise<MessageFeedbackReceipt> {
   return apiFetch(`/api/sessions/${sessionId}/feedback`, { method: 'POST', body: JSON.stringify(payload) });
 }
 
@@ -407,6 +433,7 @@ export function previewProjectFileApi(
   filePath: string,
   full = false,
   lines?: { start: number; end: number },
+  signal?: AbortSignal,
 ): Promise<FilePreviewResponse> {
   const qs = new URLSearchParams({ path: filePath });
   if (full) qs.set('full', 'true');
@@ -414,8 +441,9 @@ export function previewProjectFileApi(
     qs.set('start_line', String(lines.start));
     qs.set('end_line', String(lines.end));
   }
-  return apiFetch<FilePreviewResponse>(
+  return readSnapshot<FilePreviewResponse>(
     `/api/projects/${encodeURIComponent(projectId)}/files/preview?${qs.toString()}`,
+    signal,
   );
 }
 
@@ -432,6 +460,15 @@ export function updateProjectFileApi(
 export function getProjectFileRawUrl(projectId: string, filePath: string): string {
   const qs = new URLSearchParams({ path: filePath });
   return `/api/projects/${encodeURIComponent(projectId)}/files/raw?${qs.toString()}`;
+}
+
+export async function fetchProjectPdfBlob(url: string, signal: AbortSignal): Promise<Blob> {
+  const response = await fetch(url, { credentials: 'same-origin', signal });
+  if (!response.ok) throw await parseErrorResponse(response);
+  if (!/^application\/pdf\b/i.test(response.headers.get('Content-Type') ?? '')) {
+    throw new Error('Expected a PDF response');
+  }
+  return response.blob();
 }
 
 export function getProjectFileDownloadUrl(projectId: string, filePath: string): string {
@@ -654,8 +691,8 @@ export function createSessionApi(payload: SessionCreate): Promise<SessionOut> {
   });
 }
 
-export function getSessionDetailApi(sessionId: string): Promise<SessionDetailOut> {
-  return apiFetch<SessionDetailOut>(`/api/sessions/${encodeURIComponent(sessionId)}`);
+export function getSessionDetailApi(sessionId: string, signal?: AbortSignal): Promise<SessionDetailOut> {
+  return readSnapshot<SessionDetailOut>(`/api/sessions/${encodeURIComponent(sessionId)}`, signal);
 }
 
 export function updateSessionApi(
@@ -739,12 +776,12 @@ export function getSessionMessagesApi(
   );
 }
 
-export function getSessionStatusApi(sessionId: string): Promise<SessionStatusOut> {
-  return apiFetch<SessionStatusOut>(`/api/sessions/${encodeURIComponent(sessionId)}/status`);
+export function getSessionStatusApi(sessionId: string, signal?: AbortSignal): Promise<SessionStatusOut> {
+  return readSnapshot<SessionStatusOut>(`/api/sessions/${encodeURIComponent(sessionId)}/status`, signal);
 }
 
-export function listSessionTurnsApi(sessionId: string): Promise<TurnSummaryOut[]> {
-  return apiFetch<TurnSummaryOut[]>(`/api/sessions/${encodeURIComponent(sessionId)}/turns`);
+export function listSessionTurnsApi(sessionId: string, signal?: AbortSignal): Promise<TurnSummaryOut[]> {
+  return readSnapshot<TurnSummaryOut[]>(`/api/sessions/${encodeURIComponent(sessionId)}/turns`, signal);
 }
 
 export function getTurnTraceApi(sessionId: string, turnIndex: number): Promise<TurnTraceOut> {
@@ -761,6 +798,7 @@ export function getEventsPageApi(
     limit?: number;
     conversation_only?: boolean;
   },
+  signal?: AbortSignal,
 ): Promise<EventPageResponse> {
   const qs = new URLSearchParams();
   if (params?.before !== undefined) qs.set('before', String(params.before));
@@ -770,8 +808,9 @@ export function getEventsPageApi(
     qs.set('conversation_only', String(params.conversation_only));
   }
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return apiFetch<EventPageResponse>(
+  return readSnapshot<EventPageResponse>(
     `/api/sessions/${encodeURIComponent(sessionId)}/events/page${suffix}`,
+    signal,
   );
 }
 

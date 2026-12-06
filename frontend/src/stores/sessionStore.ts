@@ -10,10 +10,12 @@ import {
   getPromptViewApi,
   getSessionDetailApi,
   getSessionStatusApi,
+  isAbortError,
   interruptSessionApi,
   listSessionTurnsApi,
   listSessionsApi,
   markSessionReadApi,
+  recordMessageFeedbackApi,
   rollbackSessionApi,
   updateSessionApi,
 } from '@/api/client';
@@ -32,6 +34,8 @@ import type {
   CompactResponse,
   ExecutionMode,
   GoalContractPayload,
+  MessageFeedbackCreate,
+  MessageFeedbackReceipt,
   QuickStartRequest,
   ResolveInteractionRequest,
   SendMessageRequest,
@@ -112,6 +116,8 @@ interface SessionState {
   enterWelcomeMode: () => void;
   fetchSessions: (projectId: string, q?: string) => Promise<SessionOut[]>;
   selectSession: (sessionId: string | null) => Promise<void>;
+  cancelSessionSelection: () => void;
+  saveMessageFeedback: (sessionId: string, payload: MessageFeedbackCreate) => Promise<MessageFeedbackReceipt>;
   createSession: (payload: SessionCreate) => Promise<SessionOut>;
   updateSessionMeta: (sessionId: string, payload: SessionUpdate) => Promise<SessionOut>;
   duplicateSession: (sessionId: string, title?: string) => Promise<SessionOut>;
@@ -147,17 +153,23 @@ interface SessionState {
 
 let activeAbortController: AbortController | null = null;
 let activeBatcher: StreamBatcher<SessionEvent> | null = null;
+let selectionController: AbortController | null = null;
+let selectSeq = 0;
 
 function stopStreamInfrastructure(): void {
-  if (activeAbortController) {
-    activeAbortController.abort();
-    activeAbortController = null;
-  }
-  if (activeBatcher) {
-    activeBatcher.flushNow();
-    activeBatcher.dispose();
-    activeBatcher = null;
-  }
+  const controller = activeAbortController;
+  activeAbortController = null;
+  controller?.abort();
+  activeBatcher?.dispose();
+  activeBatcher = null;
+}
+
+function invalidateSelection(): number {
+  selectSeq += 1;
+  selectionController?.abort();
+  selectionController = null;
+  stopStreamInfrastructure();
+  return selectSeq;
 }
 
 function resolveDefaultSelection(): {
@@ -206,11 +218,17 @@ function formatApiErrorFeedback(err: unknown, fallback: string): string {
 }
 
 export const useSessionStore = create<SessionState>((set, get) => {
+  const ownsStream = (seq: number, controller: AbortController) =>
+    seq === selectSeq && activeAbortController === controller && !controller.signal.aborted;
+
   const createSessionBatcher = (getTargetSessionId: () => string | null) => {
+    const seq = selectSeq;
+    const controller = activeAbortController;
     if (activeBatcher) {
       activeBatcher.dispose();
     }
     activeBatcher = new StreamBatcher<SessionEvent>((batch) => {
+      if (!controller || !ownsStream(seq, controller)) return;
       const expected = getTargetSessionId();
       if (expected && get().activeSessionId && get().activeSessionId !== expected) return;
 
@@ -219,7 +237,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
         if (ev.type === 'mode/changed') {
           const nextMode = ev.data.to_mode;
           if (nextMode === 'standard' || nextMode === 'plan' || nextMode === 'goal') {
-            useUiStore.getState().setMode(nextMode);
+            useUiStore.getState().syncMode(nextMode);
           }
         }
         if (
@@ -242,20 +260,23 @@ export const useSessionStore = create<SessionState>((set, get) => {
     return activeBatcher;
   };
 
-  const finalizeAfterStream = async (sessionId: string | null) => {
+  const finalizeAfterStream = async (sessionId: string | null, seq: number, controller: AbortController) => {
+    if (!ownsStream(seq, controller)) return;
     activeBatcher?.flushNow();
     activeBatcher?.dispose();
     activeBatcher = null;
-    activeAbortController = null;
 
     if (!sessionId || get().activeSessionId !== sessionId) {
+      activeAbortController = null;
       set({ isStreaming: false, reconnectingAttempt: 0 });
       void useProjectStore.getState().fetchProjectTree();
       return;
     }
 
     set({ isStreaming: false, reconnectingAttempt: 0 });
-    const detail = await getSessionDetailApi(sessionId).catch(() => null);
+    const detail = await getSessionDetailApi(sessionId, controller.signal).catch(() => null);
+    if (!ownsStream(seq, controller)) return;
+    activeAbortController = null;
     if (detail && get().activeSessionId === sessionId) {
       set({
         activeSessionDetail: detail,
@@ -382,7 +403,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     resetModelOverrides: () => set({ modelOverrides: {} }),
 
     enterWelcomeMode: () => {
-      stopStreamInfrastructure();
+      invalidateSelection();
       const defaults = resolveDefaultSelection();
       useUiStore.getState().setMode('standard');
       set({
@@ -423,13 +444,16 @@ export const useSessionStore = create<SessionState>((set, get) => {
     },
 
     selectSession: async (sessionId) => {
-      stopStreamInfrastructure();
       if (!sessionId) {
         get().enterWelcomeMode();
         return;
       }
 
-      const modeAtStart = useUiStore.getState().mode;
+      const seq = invalidateSelection();
+      const request = new AbortController();
+      selectionController = request;
+      const isCurrent = () => seq === selectSeq && !request.signal.aborted && get().activeSessionId === sessionId;
+      const revisionAtStart = useUiStore.getState().modeRevision;
       set({
         activeSessionId: sessionId,
         ...(get().activeSessionId !== sessionId ? {
@@ -444,23 +468,25 @@ export const useSessionStore = create<SessionState>((set, get) => {
           promptView: null,
         } : {}),
         loadingSession: true,
+        loadingOlderEvents: false,
         streamError: null,
         isStreaming: false,
         reconnectingAttempt: 0,
       });
 
       try {
-        const [detail, page, status] = await Promise.all([
-          getSessionDetailApi(sessionId),
-          getEventsPageApi(sessionId, { limit: 200, conversation_only: false }),
-          getSessionStatusApi(sessionId).catch(() => null),
+        const [detail, page, status, turns] = await Promise.all([
+          getSessionDetailApi(sessionId, request.signal),
+          getEventsPageApi(sessionId, { limit: 200, conversation_only: false }, request.signal),
+          getSessionStatusApi(sessionId, request.signal).catch(() => null),
+          listSessionTurnsApi(sessionId, request.signal).catch(() => []),
         ]);
 
-        if (get().activeSessionId !== sessionId) return;
+        if (!isCurrent()) return;
 
         const mode = (detail.mode as ExecutionMode) || 'standard';
-        if (useUiStore.getState().mode === modeAtStart) {
-          useUiStore.getState().setMode(mode);
+        if (useUiStore.getState().modeRevision === revisionAtStart) {
+          useUiStore.getState().syncMode(mode);
         }
         useProjectStore.getState().selectProject(detail.project_id);
 
@@ -482,6 +508,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
         set({
           activeSessionDetail: detail,
           sessionStatus: status,
+          turnsSummary: turns,
           events: mergeSortedEvents([], page.events),
           eventsHasMore: page.has_more,
           eventsNextBefore: page.next_before,
@@ -498,8 +525,6 @@ export const useSessionStore = create<SessionState>((set, get) => {
           void get().markSessionRead(sessionId);
         }
 
-        void get().refreshTurnsSummary(sessionId);
-
         if ((status?.status ?? detail.status) === 'running') {
           const latestSeq =
             page.events.length > 0 ? (page.events[page.events.length - 1]?.seq ?? -1) : -1;
@@ -508,34 +533,66 @@ export const useSessionStore = create<SessionState>((set, get) => {
           const batcher = createSessionBatcher(() => sessionId);
           set({ isStreaming: true, reconnectingAttempt: 0 });
 
-          void streamReconnectSession(
-            sessionId,
-            latestSeq,
-            {
-              onEvent: (ev) => batcher.push(ev),
-              onReconnect: (attempt) => set({ reconnectingAttempt: attempt }),
-            },
-            controller.signal,
-          )
-            .catch((err) => {
-              if (get().activeSessionId === sessionId) {
+          const reconnect = async () => {
+            try {
+              await streamReconnectSession(
+                sessionId,
+                latestSeq,
+                {
+                  onEvent: (ev) => { if (ownsStream(seq, controller)) batcher.push(ev); },
+                  onReconnect: (attempt) => {
+                    if (ownsStream(seq, controller)) set({ reconnectingAttempt: attempt });
+                  },
+                },
+                controller.signal,
+              );
+            } catch (err) {
+              if (ownsStream(seq, controller) && !isAbortError(err)) {
                 set({
                   streamError: formatApiErrorFeedback(err, '流式连接中断'),
                 });
               }
-            })
-            .finally(() => {
-              void finalizeAfterStream(sessionId);
-            });
-        }
-      } catch (err) {
-        if (get().activeSessionId === sessionId) {
-          set({
-            loadingSession: false,
-            streamError: formatApiErrorFeedback(err, '加载会话失败'),
+            } finally {
+              await finalizeAfterStream(sessionId, seq, controller);
+            }
+          };
+          void reconnect().catch((err) => {
+            if (isCurrent() && !isAbortError(err)) {
+              set({ streamError: formatApiErrorFeedback(err, '刷新会话失败'), isStreaming: false });
+            }
           });
         }
+      } catch (err) {
+        if (isCurrent()) {
+          set({
+            loadingSession: false,
+            ...(isAbortError(err) ? {} : { streamError: formatApiErrorFeedback(err, '加载会话失败') }),
+          });
+          request.abort();
+        }
       }
+    },
+
+    cancelSessionSelection: () => {
+      invalidateSelection();
+      set({ loadingSession: false, loadingOlderEvents: false, isStreaming: false, reconnectingAttempt: 0 });
+    },
+
+    saveMessageFeedback: async (sessionId, payload) => {
+      const receipt = await recordMessageFeedbackApi(sessionId, payload);
+      const detail = get().activeSessionDetail;
+      if (detail?.id === sessionId) {
+        set({
+          activeSessionDetail: {
+            ...detail,
+            feedback: [
+              ...(detail.feedback ?? []).filter((item) => item.feedback_id !== receipt.feedback_id),
+              receipt,
+            ],
+          },
+        });
+      }
+      return receipt;
     },
 
     createSession: async (payload) => {
@@ -660,6 +717,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
             : undefined,
       };
 
+      const seq = selectSeq;
       const controller = new AbortController();
       activeAbortController = controller;
 
@@ -684,6 +742,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
             quickPayload,
             {
               onSessionResolved: ({ sessionId, projectId }) => {
+                if (!ownsStream(seq, controller)) return;
                 resolvedId = sessionId;
                 if (projectId) {
                   useProjectStore.getState().selectProject(projectId);
@@ -692,6 +751,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
                 void useProjectStore.getState().fetchProjectTree(projectId);
               },
               onEvent: (ev) => {
+                if (!ownsStream(seq, controller)) return;
                 if (ev.type === 'session/start' && ev.data.session) {
                   const sess = ev.data.session as unknown as SessionOut;
                   if (sess.id) {
@@ -702,16 +762,19 @@ export const useSessionStore = create<SessionState>((set, get) => {
                 }
                 batcher.push(ev);
               },
-              onReconnect: (attempt) => set({ reconnectingAttempt: attempt }),
+              onReconnect: (attempt) => {
+                if (ownsStream(seq, controller)) set({ reconnectingAttempt: attempt });
+              },
             },
             controller.signal,
           );
         } catch (err) {
+          if (!ownsStream(seq, controller) || isAbortError(err)) return;
           const message = formatApiErrorFeedback(err, '发送消息失败');
           set({ streamError: message });
           useUiStore.getState().showToast(message, 'error');
         } finally {
-          await finalizeAfterStream(resolvedId ?? get().activeSessionId);
+          await finalizeAfterStream(resolvedId ?? get().activeSessionId, seq, controller);
         }
         return;
       }
@@ -737,16 +800,19 @@ export const useSessionStore = create<SessionState>((set, get) => {
           afterSeq,
           {
             onEvent: (ev) => batcher.push(ev),
-            onReconnect: (attempt) => set({ reconnectingAttempt: attempt }),
+            onReconnect: (attempt) => {
+              if (ownsStream(seq, controller)) set({ reconnectingAttempt: attempt });
+            },
           },
           controller.signal,
         );
       } catch (err) {
+        if (!ownsStream(seq, controller) || isAbortError(err)) return;
         const message = formatApiErrorFeedback(err, '发送消息失败');
         set({ streamError: message });
         useUiStore.getState().showToast(message, 'error');
       } finally {
-        await finalizeAfterStream(currentSessionId);
+        await finalizeAfterStream(currentSessionId, seq, controller);
       }
     },
 
@@ -774,6 +840,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
       const currentEvents = get().events;
       const afterSeq =
         currentEvents.length > 0 ? (currentEvents[currentEvents.length - 1]?.seq ?? -1) : -1;
+      const seq = selectSeq;
       const controller = new AbortController();
       activeAbortController = controller;
       const batcher = createSessionBatcher(() => sessionId);
@@ -788,11 +855,14 @@ export const useSessionStore = create<SessionState>((set, get) => {
           afterSeq,
           {
             onEvent: (ev) => batcher.push(ev),
-            onReconnect: (attempt) => set({ reconnectingAttempt: attempt }),
+            onReconnect: (attempt) => {
+              if (ownsStream(seq, controller)) set({ reconnectingAttempt: attempt });
+            },
           },
           controller.signal,
         );
       } catch (err) {
+        if (!ownsStream(seq, controller) || isAbortError(err)) return;
         const message = formatApiErrorFeedback(err, '提交交互响应失败');
         if (
           err instanceof ReverieApiError &&
@@ -803,8 +873,8 @@ export const useSessionStore = create<SessionState>((set, get) => {
           const page = await getEventsPageApi(sessionId, {
             limit: 200,
             conversation_only: false,
-          }).catch(() => null);
-          if (page && get().activeSessionId === sessionId) {
+          }, controller.signal).catch(() => null);
+          if (page && ownsStream(seq, controller)) {
             set({ events: mergeSortedEvents(get().events, page.events) });
           }
         } else {
@@ -812,7 +882,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
           useUiStore.getState().showToast(message, 'error');
         }
       } finally {
-        await finalizeAfterStream(sessionId);
+        await finalizeAfterStream(sessionId, seq, controller);
       }
     },
 
@@ -838,6 +908,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
       const currentEvents = get().events;
       const afterSeq =
         currentEvents.length > 0 ? (currentEvents[currentEvents.length - 1]?.seq ?? -1) : -1;
+      const seq = selectSeq;
       const controller = new AbortController();
       activeAbortController = controller;
       const batcher = createSessionBatcher(() => sessionId);
@@ -852,16 +923,19 @@ export const useSessionStore = create<SessionState>((set, get) => {
           afterSeq,
           {
             onEvent: (ev) => batcher.push(ev),
-            onReconnect: (attempt) => set({ reconnectingAttempt: attempt }),
+            onReconnect: (attempt) => {
+              if (ownsStream(seq, controller)) set({ reconnectingAttempt: attempt });
+            },
           },
           controller.signal,
         );
       } catch (err) {
+        if (!ownsStream(seq, controller) || isAbortError(err)) return;
         const message = formatApiErrorFeedback(err, '审批提交失败');
         set({ streamError: message });
         useUiStore.getState().showToast(message, 'error');
       } finally {
-        await finalizeAfterStream(sessionId);
+        await finalizeAfterStream(sessionId, seq, controller);
       }
     },
 
@@ -929,6 +1003,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     },
 
     loadOlderEvents: async () => {
+      const seq = selectSeq;
       const { activeSessionId, eventsHasMore, eventsNextBefore, loadingOlderEvents } = get();
       if (!activeSessionId || !eventsHasMore || eventsNextBefore === null || loadingOlderEvents) {
         return;
@@ -939,8 +1014,8 @@ export const useSessionStore = create<SessionState>((set, get) => {
           before: eventsNextBefore,
           limit: 200,
           conversation_only: false,
-        });
-        if (get().activeSessionId !== activeSessionId) return;
+        }, selectionController?.signal);
+        if (seq !== selectSeq || get().activeSessionId !== activeSessionId) return;
         set((s) => ({
           events: mergeSortedEvents(page.events, s.events),
           eventsHasMore: page.has_more,
@@ -949,16 +1024,17 @@ export const useSessionStore = create<SessionState>((set, get) => {
           loadingOlderEvents: false,
         }));
       } catch {
-        set({ loadingOlderEvents: false });
+        if (seq === selectSeq) set({ loadingOlderEvents: false });
       }
     },
 
     refreshSessionStatus: async (targetSessionId) => {
+      const seq = selectSeq;
       const sessionId = targetSessionId ?? get().activeSessionId;
       if (!sessionId) return null;
       try {
-        const status = await getSessionStatusApi(sessionId);
-        if (get().activeSessionId === sessionId) {
+        const status = await getSessionStatusApi(sessionId, selectionController?.signal);
+        if (seq === selectSeq && get().activeSessionId === sessionId) {
           set({
             sessionStatus: status,
             approvalMode: status.approval_mode ?? get().approvalMode,
@@ -971,11 +1047,12 @@ export const useSessionStore = create<SessionState>((set, get) => {
     },
 
     refreshTurnsSummary: async (targetSessionId) => {
+      const seq = selectSeq;
       const sessionId = targetSessionId ?? get().activeSessionId;
       if (!sessionId) return [];
       try {
-        const turns = await listSessionTurnsApi(sessionId);
-        if (get().activeSessionId === sessionId) {
+        const turns = await listSessionTurnsApi(sessionId, selectionController?.signal);
+        if (seq === selectSeq && get().activeSessionId === sessionId) {
           set({ turnsSummary: turns });
         }
         return turns;
@@ -1006,7 +1083,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
     },
 
     reset: () => {
-      stopStreamInfrastructure();
+      invalidateSelection();
       set({
         sessions: [],
         searchQuery: '',

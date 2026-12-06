@@ -24,6 +24,7 @@ import {
 import {
   getProjectFileDownloadUrl,
   getProjectFileRawUrl,
+  isAbortError,
   previewProjectFileApi,
 } from '@/api/client';
 import { SafeMarkdown } from '@/components/chat/SafeMarkdown';
@@ -32,6 +33,7 @@ import { useUiStore } from '@/stores/uiStore';
 import type { FilePreviewResponse, FileTreeNode } from '@/types/api';
 import { FileTypeIcon } from './FileTypeIcon';
 import { InlineFileEditor } from './InlineFileEditor';
+import { FilePreviewRequest } from './filePreviewRequest';
 import { PdfDualViewer } from './PdfDualViewer';
 import { ProjectSkillReview } from './ProjectSkills';
 import { splitSourceLines, VirtualizedCodeViewer } from './VirtualizedCodeViewer';
@@ -132,7 +134,7 @@ export function WorkspaceFilePane({
     data?: FilePreviewResponse;
     error?: string;
   } | null>(null);
-  const nextRequestId = useRef(0);
+  const [previewRequest] = useState(() => new FilePreviewRequest());
   const activePreview = useRef<{ projectId: string | null; path: string | null }>({
     projectId, path: activeFilePath,
   });
@@ -191,13 +193,17 @@ export function WorkspaceFilePane({
     pid: string, path: string, full = false, lines?: { start: number; end: number },
   ) => {
     if (activePreview.current.projectId !== pid || activePreview.current.path !== path) return;
-    const requestId = ++nextRequestId.current;
-    const identity = { projectId: pid, path, requestId };
+    const request = previewRequest.begin();
+    const identity = { projectId: pid, path, requestId: request.id };
     const isCurrent = () => (
-      requestId === nextRequestId.current &&
+      request.isCurrent() &&
       activePreview.current.projectId === pid && activePreview.current.path === path
     );
-    setPreviewState(identity);
+    setPreviewState((previous) => (
+      previous?.projectId === pid && previous.path === path && previous.data?.preview_kind === 'pdf'
+        ? { ...identity, data: previous.data }
+        : identity
+    ));
     try {
       const data: FilePreviewResponse = isImagePath(path) ? {
         path,
@@ -212,17 +218,19 @@ export function WorkspaceFilePane({
         parse_status: 'none',
         parse_error: null,
         parsed_content: null,
-      } : await previewProjectFileApi(pid, path, full || PROJECT_SKILL_DOCUMENT.test(path), lines);
+      } : await previewProjectFileApi(pid, path, full || PROJECT_SKILL_DOCUMENT.test(path), lines, request.signal);
       if (isCurrent()) {
         setPreviewState({ ...identity, data });
         setExternalUpdateDetected(false);
       }
     } catch (err) {
-      if (isCurrent()) {
+      if (isCurrent() && !isAbortError(err)) {
         setPreviewState({ ...identity, error: err instanceof Error ? err.message : '读取文件失败' });
       }
+    } finally {
+      request.finish();
     }
-  }, []);
+  }, [previewRequest]);
 
   // Reset selected upload folder & editing mode when switching projects
   useEffect(() => {
@@ -242,10 +250,10 @@ export function WorkspaceFilePane({
       void loadPreview(projectId, activeFilePath);
     }
     return () => {
-      nextRequestId.current++;
+      previewRequest.cancel();
       activePreview.current = { projectId: null, path: null };
     };
-  }, [projectId, activeFilePath, loadPreview]);
+  }, [projectId, activeFilePath, loadPreview, previewRequest]);
 
   useLayoutEffect(() => {
     setMdMode(activeFilePath && isMarkdownPath(activeFilePath) && !citationSpan ? 'rendered' : 'source');
@@ -903,7 +911,7 @@ export function WorkspaceFilePane({
                 await loadPreview(projectId, activeFilePath, full);
               }}
               onSaved={(updated, nextContent) => {
-                if (!currentPreview || nextRequestId.current !== currentPreview.requestId) return;
+                if (!currentPreview || !previewRequest.isCurrent(currentPreview.requestId)) return;
                 setPreviewState((prev) => prev?.requestId === currentPreview.requestId && prev.data
                   ? { ...prev, data: { ...prev.data, content: nextContent, etag: updated.etag,
                       size_bytes: updated.size_bytes, truncated: false } }

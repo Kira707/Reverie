@@ -15,13 +15,15 @@ from backend.reverie_runtime.context_engine.memory_signals import discovery_evid
 from backend.reverie_runtime.events import (
     TOOL_RESULT, TURN_ROLLED_BACK, TURN_START, USER_MESSAGE, SessionEvent, make_llm_usage_data,
 )
-from backend.reverie_runtime.session.projection import read_context
+from backend.reverie_runtime.session.projection import _filter_rolled_back, read_context
+from backend.core.errors import NotFoundError
 from backend.services.memory_service import memory_entries, proposal_slot_available, propose
 
 if TYPE_CHECKING:
     from backend.reverie_runtime.context import RuntimeContext
     from backend.services.event_bus import EventBus
     from backend.services.project_service import ProjectService
+    from backend.services.pg_event_store import PgEventStore
     from backend.services.workspace_trust import WorkspaceInstruction
 
 _MEMORY_WINDOW = 6
@@ -50,12 +52,13 @@ def instruction_context(instruction: WorkspaceInstruction, project_id: uuid.UUID
 
 class SessionPersistentContext:
     def __init__(
-        self, db: async_sessionmaker[AsyncSession], projects: ProjectService, bus: EventBus, *,
+        self, db: async_sessionmaker[AsyncSession], projects: ProjectService, bus: EventBus, store: PgEventStore, *,
         owner_id: uuid.UUID, project_id: uuid.UUID, session_id: uuid.UUID,
     ) -> None:
         self.db = db
         self.projects = projects
         self.bus = bus
+        self.store = store
         self.owner_id = owner_id
         self.project_id = project_id
         self.session_id = session_id
@@ -63,6 +66,8 @@ class SessionPersistentContext:
         self.ctx: RuntimeContext
 
     async def context(self) -> list[ManagedContext]:
+        allowed_skills = self.ctx.metadata["allowed_project_skills"]
+        allowed_skills.clear()
         async with self.db() as db:
             project = await db.get(Project, self.project_id)
             if project is None or project.owner_id != self.owner_id or project.lifecycle != "active":
@@ -70,8 +75,6 @@ class SessionPersistentContext:
             rules = await self.projects.workspace_instruction(db, self.owner_id, self.project_id)
             records = await confirmed_context(db, self.owner_id, self.project_id)
             skills = await self.projects.resolve_project_skills(project, self.owner_id, instruction=rules)
-            allowed_skills = self.ctx.metadata["allowed_project_skills"]
-            allowed_skills.clear()
             allowed_skills.update({item.name: item.revision for item in skills})
         lookup = {item.key: item for item in records}
         # Reserve space for both scopes when either has many entries.
@@ -108,7 +111,22 @@ class SessionPersistentContext:
     async def _save(self, turn_id: str, log: list[SessionEvent], content: str, scope: str, origin: str) -> None:
         if not grounded_candidate(log, content, scope):
             return
+        source = next(event for event in reversed(_filter_rolled_back(log))
+                      if event.type == USER_MESSAGE and not event.data.get("is_synthetic"))
         async with self.db() as db:
+            try:
+                session = await self.store.lock_session(db, self.session_id)
+            except NotFoundError:
+                return
+            if session.user_id != self.owner_id or session.lifecycle != "active":
+                return
+            current = _filter_rolled_back(await self.store.read_in_tx(
+                db, str(self.session_id), include_types=(TURN_START, USER_MESSAGE, TURN_ROLLED_BACK),
+            ))
+            if (not any(event.type == TURN_START and event.data.get("turn_id") == turn_id for event in current)
+                or not any(event.type == USER_MESSAGE and event.seq == source.seq
+                           and event.data.get("turn_id") == turn_id for event in current)):
+                return
             added = await propose(
                 db, owner_id=self.owner_id, project_id=self.project_id, session_id=self.session_id,
                 turn_id=turn_id, scope=scope, content=content, origin=origin,

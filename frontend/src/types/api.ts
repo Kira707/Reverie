@@ -728,11 +728,17 @@ export interface MessageFeedbackCreate {
   expectation: string;
 }
 
+export interface MessageFeedbackReceipt extends MessageFeedbackCreate {
+  recorded: true;
+  feedback_id: string;
+}
+
 export interface SessionDetailOut extends SessionOut {
   parent_title?: string | null;
   usage: SessionUsageSummary;
   latest_seq: number;
   goal_progress: GoalProgressOut | null;
+  feedback: MessageFeedbackReceipt[];
 }
 
 export interface SendMessageRequest {

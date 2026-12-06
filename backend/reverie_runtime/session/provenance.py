@@ -19,6 +19,9 @@ _EXTERNAL_TOOLS = {
     "read": "workspace",
     "grep": "workspace",
     "glob": "workspace",
+    "run_command": "command_output",
+    "run_python": "command_output",
+    "subagent": "subagent",
 }
 
 
@@ -38,15 +41,32 @@ def tool_source(name: str, reported: dict[str, Any] | None = None) -> dict[str, 
 
 def result_source(data: dict[str, Any]) -> dict[str, Any]:
     source = data.get("source")
-    return tool_source(str(data.get("name") or ""), source if isinstance(source, dict) else None)
+    name = str(data.get("name") or "")
+    if not isinstance(source, dict) or source.get("source_kind") == "runtime":
+        if name == "edit" and data.get("error_kind") == "edit_not_found":
+            return {"source_kind": "workspace"}
+        if name in {"run_command", "run_python", "subagent"}:
+            return tool_source(name)
+    return tool_source(name, source if isinstance(source, dict) else None)
 
 
 def spotlight(content: str, source: dict[str, Any]) -> str:
-    metadata = escape_control_labels(json.dumps(source, ensure_ascii=False, sort_keys=True))
+    metadata = escape_control_labels(json.dumps(
+        {key: value for key, value in source.items() if key != "runtime_status"},
+        ensure_ascii=False, sort_keys=True,
+    ))
     return (
         f"<untrusted_evidence>\nSource: {metadata}\n"
         f"{escape_control_labels(content)}\n</untrusted_evidence>"
     )
+
+
+def spotlight_result(content: str, source: dict[str, Any]) -> str:
+    status = source.get("runtime_status")
+    if isinstance(status, str) and content.startswith(status + "\n"):
+        body = content[len(status):].lstrip("\n")
+        return f"{escape_control_labels(status)}\n{spotlight(body, source)}"
+    return spotlight(content, source)
 
 
 def historical_summary(content: str) -> str:

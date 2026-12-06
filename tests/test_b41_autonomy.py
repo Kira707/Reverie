@@ -350,7 +350,8 @@ async def test_approval_is_consumed_once_and_later_slots_require_their_own_appro
     assert (tmp_path / "two").read_text() == "two"
 
 
-@pytest.mark.parametrize("history", ["legacy_valid", "legacy_duplicate", "wrong_digest", "wrong_display"])
+@pytest.mark.parametrize("history", ["legacy_valid", "legacy_unbound", "legacy_duplicate", "wrong_digest",
+                                     "wrong_display", "wrong_preimage"])
 async def test_resume_validates_historical_suspension_against_original_batch(tmp_path, history):
     hooks = HookBus()
     hooks.on_pre_execute(ApprovalPolicy(approval_mode="confirm_mutations"))
@@ -370,10 +371,15 @@ async def test_resume_validates_historical_suspension_against_original_batch(tmp
             if history.startswith("legacy_"):
                 for key in ("batch_seq", "step", "call_index", "call_digest"):
                     data.pop(key)
+                if history == "legacy_unbound":
+                    for key in ("preimage_exists", "preimage_sha256", "preview_digest"):
+                        data.pop(key)
             elif history == "wrong_digest":
                 data["call_digest"] = "bad digest"
             elif history == "wrong_display":
                 data["arguments"] = '{"path":"other","content":"unapproved"}'
+            elif history == "wrong_preimage":
+                data["preimage_exists"], data["preimage_sha256"] = True, "1" * 64
         entries.append((ev.type, data))
     await copy.append_many(ctx.session_id, entries)
     ctx = replace(ctx, store=copy)
@@ -381,6 +387,10 @@ async def test_resume_validates_historical_suspension_against_original_batch(tmp
     if history == "legacy_valid":
         assert (tmp_path / "target").read_text() == "approved"
         assert resumed[-1].data["outcome"] == "completed"
+    elif history == "legacy_unbound":
+        assert not (tmp_path / "target").exists()
+        assert any(ev.type == TOOL_RESULT and ev.data.get("error_kind") == "approval_version_conflict"
+                   for ev in resumed)
     else:
         assert resumed[-1].data["stop_reason"] == "invalid_suspension"
         assert resumed[-2].type == AGENT_ERROR and resumed[-2].data["message"]

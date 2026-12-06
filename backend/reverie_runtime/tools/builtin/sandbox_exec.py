@@ -218,6 +218,7 @@ def _format_exec_output(res: ExecResult, artifacts: list[dict[str, Any]]) -> Too
         content="\n\n".join(parts), is_error=error is not None, error_kind=error,
         artifacts=artifacts, inline_preview="\n\n".join(preview),
         output_omitted_bytes=res.output_omitted_bytes,
+        source={"source_kind": "command_output", "runtime_status": header},
     )
 
 

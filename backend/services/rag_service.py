@@ -20,6 +20,7 @@ from backend.core.errors import ConflictError, NotFoundError, UpstreamError
 from backend.core.paths import contained_path
 from backend.core.redis import CoordinationBackend
 from backend.models import KnowledgeChunk, Project
+from backend.reverie_runtime.pdf_pages import PdfPageMarkers
 from backend.reverie_runtime.protocols import RetrievedChunk
 from backend.reverie_runtime.sandbox.workspace import run_workspace_operation
 from backend.services.project_service import ProjectService
@@ -28,11 +29,9 @@ from backend.services.workspace_files import (
 )
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]")
-_PAGE_MARKER_RE = re.compile(r"^<!--\s*page\s*(\d+)\s*-->$", re.IGNORECASE)
-_LEGACY_PAGE_END_RE = re.compile(r"^--- end of page=(\d+) ---$", re.IGNORECASE)
 _RRF_K = 60.0
 _EMBEDDING_BATCH_SIZE = 64
-_CHUNK_FORMAT_VERSION = 2
+_CHUNK_FORMAT_VERSION = 3
 IndexMode = Literal["incremental", "rebuild"]
 
 
@@ -94,13 +93,14 @@ def chunk_parsed_markdown(
 
     chunks: list[MarkdownChunk] = []
     is_pdf = doc_name.casefold().endswith(".pdf")
-    explicit_pages = is_pdf and any(_PAGE_MARKER_RE.fullmatch(line.strip()) for line in lines)
-    legacy_pages = is_pdf and not explicit_pages and any(
-        _LEGACY_PAGE_END_RE.fullmatch(line.strip()) or re.fullmatch(r"-{5,}", line.strip()) for line in lines
-    )
+    markers = PdfPageMarkers()
+    if is_pdf:
+        for idx, line in enumerate(lines, start=1):
+            markers.observe(idx, line)
+    boundaries = dict(markers.boundaries)
     cur_lines: list[tuple[int, str, int | None]] = []  # (1-based line_no, text, page_no)
     cur_chars = 0
-    page_no = 1 if not is_pdf or explicit_pages or legacy_pages else None
+    page_no = markers.page_at(1) if is_pdf else 1
 
     def _flush(*, keep_overlap: bool = True) -> None:
         nonlocal cur_lines, cur_chars
@@ -132,19 +132,10 @@ def chunk_parsed_markdown(
             cur_chars = 0
 
     for idx, line in enumerate(lines, start=1):
-        marker = line.strip()
-        m = _PAGE_MARKER_RE.fullmatch(marker) if explicit_pages else None
-        if m:
+        if idx in boundaries:
             _flush(keep_overlap=False)
-            page_no = int(m.group(1))
+            page_no = boundaries[idx]
             continue
-        if legacy_pages:
-            # PyMuPDF's older end marker contains its zero-based physical page index.
-            legacy_end = _LEGACY_PAGE_END_RE.fullmatch(marker)
-            if legacy_end or re.fullmatch(r"-{5,}", marker):
-                _flush(keep_overlap=False)
-                page_no = int(legacy_end.group(1)) + 2 if legacy_end else (page_no or 1) + 1
-                continue
 
         # Flush cleanly before a major Markdown heading when buffer already holds substantial text.
         if line.startswith("#") and cur_chars >= max_chars // 3:

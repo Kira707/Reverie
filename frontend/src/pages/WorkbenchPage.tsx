@@ -23,7 +23,7 @@ import type { EdgeAuraState } from '@/types/ui';
 
 export function WorkbenchPage() {
   const navigate = useNavigate();
-  const requestedSession = useRef<string | null>(null);
+  const requestedSession = useRef<{ id: string } | null>(null);
   const { projectId: routeProjectId, sessionId: routeSessionId } = useParams<{
     projectId?: string;
     sessionId?: string;
@@ -62,6 +62,7 @@ export function WorkbenchPage() {
     goalContract,
     enterWelcomeMode,
     selectSession,
+    cancelSessionSelection,
     createSession,
     sendMessage,
     resolveInteraction,
@@ -162,14 +163,29 @@ export function WorkbenchPage() {
   }, [authUserId]);
 
   useEffect(() => {
+    const restore = (event: PageTransitionEvent) => {
+      const sessionId = useSessionStore.getState().activeSessionId;
+      if (event.persisted && sessionId) void selectSession(sessionId);
+    };
+    window.addEventListener('pagehide', cancelSessionSelection);
+    window.addEventListener('pageshow', restore);
+    return () => {
+      window.removeEventListener('pagehide', cancelSessionSelection);
+      window.removeEventListener('pageshow', restore);
+      cancelSessionSelection();
+    };
+  }, [cancelSessionSelection, selectSession]);
+
+  useEffect(() => {
     if (routeSessionId) {
-      if (requestedSession.current && requestedSession.current !== routeSessionId) {
+      if (requestedSession.current && requestedSession.current.id !== routeSessionId) {
         return;
       }
-      if (requestedSession.current === routeSessionId) {
+      if (requestedSession.current?.id === routeSessionId) {
         requestedSession.current = null;
       }
-      if (useSessionStore.getState().activeSessionId !== routeSessionId) {
+      const current = useSessionStore.getState();
+      if (current.activeSessionId !== routeSessionId || (!current.activeSessionDetail && !current.loadingSession)) {
         void selectSession(routeSessionId);
       }
     } else if (useSessionStore.getState().activeSessionId !== null && !requestedSession.current) {
@@ -185,15 +201,13 @@ export function WorkbenchPage() {
   }, [authUserId, routeProjectId, fetchProjectTree]);
 
   useEffect(() => {
-    if (!loadingSession && activeSessionId && routeSessionId !== activeSessionId &&
+    if (!requestedSession.current && !loadingSession && activeSessionId && routeSessionId !== activeSessionId &&
         useSessionStore.getState().activeSessionId === activeSessionId) {
       const targetProj =
         projectTree.find((p) => p.sessions.some((s) => s.id === activeSessionId))?.id ??
         (activeSessionDetail?.id === activeSessionId ? activeSessionDetail.project_id : activeProjectId);
       if (targetProj) {
-        const replace = requestedSession.current !== activeSessionId;
-        requestedSession.current = null;
-        navigate(`/workbench/${targetProj}/${activeSessionId}`, { replace });
+        navigate(`/workbench/${targetProj}/${activeSessionId}`, { replace: true });
       }
     }
   }, [
@@ -213,13 +227,30 @@ export function WorkbenchPage() {
     navigate('/workbench');
   };
 
-  const handleSelectSessionObj = (session: SessionOut) => {
-    selectProject(session.project_id);
-    requestedSession.current = session.id === routeSessionId ? null : session.id;
-    void selectSession(session.id);
-    if (routeProjectId !== session.project_id || routeSessionId !== session.id) {
-      navigate(`/workbench/${session.project_id}/${session.id}`);
+  const selectAndNavigate = async (sessionId: string, projectId?: string) => {
+    const request = { id: sessionId };
+    requestedSession.current = request;
+    try {
+      await selectSession(sessionId);
+      if (requestedSession.current !== request) return;
+      const current = useSessionStore.getState();
+      if (current.activeSessionId !== sessionId) return;
+      const targetProjectId = projectId ?? current.activeSessionDetail?.project_id;
+      if (targetProjectId) {
+        const destination = `/workbench/${targetProjectId}/${sessionId}`;
+        if (window.location.pathname !== destination) await navigate(destination);
+      }
+    } catch (err) {
+      if (requestedSession.current === request) {
+        useUiStore.getState().showToast(err instanceof Error ? err.message : '加载会话失败', 'error');
+      }
+    } finally {
+      if (requestedSession.current === request) requestedSession.current = null;
     }
+  };
+
+  const handleSelectSessionObj = (session: SessionOut) => {
+    void selectAndNavigate(session.id, session.project_id);
   };
 
   const handleSelectSessionById = (sessionId: string) => {
@@ -228,8 +259,7 @@ export function WorkbenchPage() {
       handleSelectSessionObj(found);
       return;
     }
-    requestedSession.current = sessionId === routeSessionId ? null : sessionId;
-    void selectSession(sessionId);
+    void selectAndNavigate(sessionId);
   };
 
   const handleCreateSessionInProject = async (projectId: string) => {

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import os
 import re
 import shutil
@@ -61,6 +62,10 @@ async def run_workspace_operation(function: Callable[_P, _T], *args: _P.args, **
 
 class PathContainmentError(ValueError):
     """Raised whenever a requested path attempts to escape the project workspace."""
+
+
+class WorkspaceVersionConflict(ValueError):
+    """The target changed before a staged write could be published."""
 
 
 def workspace_relative_path(raw_path: str) -> PurePosixPath:
@@ -347,8 +352,10 @@ class WorkspaceQuotaManager:
                 else:
                     del _observed_writes[self.root]
 
-    def write_bytes(self, rel_path: str, data: bytes, *, create_only: bool = False) -> None:
-        self._write(rel_path, len(data), data, create_only=create_only)
+    def write_bytes(
+        self, rel_path: str, data: bytes, *, create_only: bool = False, expected_sha256: str | None = None,
+    ) -> None:
+        self._write(rel_path, len(data), data, create_only=create_only, expected_sha256=expected_sha256)
 
     def write_stream(self, rel_path: str, size: int, stream: BinaryIO) -> None:
         """Publish a previously measured binary stream from its current position."""
@@ -362,7 +369,8 @@ class WorkspaceQuotaManager:
             )
 
     def _write(
-        self, rel_path: str, size: int, data: bytes | BinaryIO, *, create_only: bool = False
+        self, rel_path: str, size: int, data: bytes | BinaryIO, *, create_only: bool = False,
+        expected_sha256: str | None = None,
     ) -> None:
         with self.transaction():
             target = self.resolve(rel_path)
@@ -392,7 +400,18 @@ class WorkspaceQuotaManager:
                     temp.close()
                     if info is not None:
                         temp_path.chmod(stat.S_IMODE(info.st_mode))
-                    os.replace(temp_path, target)
+                    if expected_sha256 is not None:
+                        try:
+                            with open_contained_file(self.root, rel_path) as current:
+                                digest = hashlib.file_digest(current, "sha256").hexdigest()
+                        except (OSError, ValueError) as exc:
+                            raise WorkspaceVersionConflict(rel_path) from exc
+                        if digest != expected_sha256 or self.resolve(rel_path) != target:
+                            raise WorkspaceVersionConflict(rel_path)
+                    if create_only:
+                        os.link(temp_path, target)
+                    else:
+                        os.replace(temp_path, target)
                     with _observed_writes_guard:
                         for paths in _observed_writes.get(self.root, ()):
                             paths.add(target)

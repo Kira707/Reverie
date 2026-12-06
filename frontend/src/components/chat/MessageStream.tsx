@@ -177,7 +177,9 @@ function GoalCompletionCard({ report }: { report: GoalCompletionReport }) {
               {report.evidence.map((item, idx) => (
                 <li key={idx} className="break-words">
                   {typeof item === 'string' ? item : (
-                    <>{item.observation} <span className="tabular-nums text-[var(--fg-muted)]">· 事件 #{item.event_seq}</span></>
+                    <>{item.observation} <span className="tabular-nums text-[var(--fg-muted)]">
+                      {item.tool_name && `· ${item.tool_name} `}· 事件 #{item.event_seq}
+                    </span></>
                   )}
                 </li>
               ))}

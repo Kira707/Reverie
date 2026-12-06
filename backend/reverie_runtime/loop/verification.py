@@ -24,16 +24,18 @@ _SUFFIXES = {
 _PROJECT_FILES = {"dockerfile", "containerfile", "makefile", "cmakelists.txt", "gemfile", "rakefile"}
 _CONFIG_COMMANDS = {"jq", "yamllint", "taplo", "jsonlint", "ajv", "hadolint"}
 _UNAVAILABLE = {"sandbox_unavailable", "sandbox_error", "executable_not_found", "command_denied", "worker_busy"}
-_NON_OBSERVATION_TOOLS = {
-    "complete_goal", "todo_write", "submit_plan", "switch_mode", "ask_user", "load_skill",
-    "memory_propose", "write", "edit",
+_OBSERVATION_TOOLS = {
+    "read", "glob", "grep", "kb_search", "web_search", "web_fetch",
+    "run_command", "run_python", "subagent",
 }
+_INFO_FLAGS = {"--help", "-h", "--version", "-V", "--list", "--listTests", "--list-tests", "--collect-only"}
 
 
 def is_verification_result(data: dict) -> bool:
-    return bool(data.get("tool_call_id") and data.get("name")
-                and data.get("name") not in _NON_OBSERVATION_TOOLS
-                and data.get("is_error") is False and not data.get("error_kind"))
+    content = str(data.get("content") or "").strip()
+    return bool(data.get("tool_call_id") and data.get("name") in _OBSERVATION_TOOLS
+                and data.get("is_error") is False and not data.get("error_kind")
+                and content not in {"", "[]", "{}"} and not content.startswith("No complete matches captured."))
 
 
 def format_goal_evidence(evidence: list) -> str:
@@ -57,6 +59,8 @@ def _entrypoint(argv: list[str]) -> set[str]:
         return set()
     program = PurePosixPath(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe").removesuffix(".cmd")
     args = argv[1:]
+    if _INFO_FLAGS.intersection(args) or args[:1] in (["version"], ["help"]):
+        return set()
     if program in {"npx", "uvx", "pnpx"} or (
         program in {"uv", "poetry", "pipenv", "pnpm"} and args[:1] in (["run"], ["exec"])
     ):

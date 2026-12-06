@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from contextlib import asynccontextmanager
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from decimal import Decimal
+from functools import partial
 from math import fsum
 from typing import Any
 from weakref import WeakValueDictionary
@@ -31,9 +33,12 @@ from ...events import (
 )
 from ...loop.hooks import HookBus
 from ...loop.interrupt import InterruptController
-from ...loop.runner import run_turn
+from ...loop.modes import GoalContract
+from ...loop.runner import _goal_progress_payload, run_turn
+from ...llm.types import LLMQuotaExceeded
 from ...protocols import ToolContext, ToolOutput
 from ..registry import ToolRegistry
+from .subagent_spend import SubagentGoalBudgetExceeded, SubagentSpend
 
 ChildSessionCreator = Callable[[str, str], Awaitable[str]]
 
@@ -125,6 +130,43 @@ def resolve_subagent_role(label: str | None) -> str | None:
     return _ROLE_ALIASES.get((label or "").strip().casefold().removesuffix("员"))
 
 
+@asynccontextmanager
+async def admit_subagent_costs(parent: RuntimeContext, children: list[tuple[ToolContext, dict]]):
+    """Reserve the first payable request for every branch before starting any child."""
+    group_admission = parent.metadata.get("subagent_group_admission")
+    contract = parent.metadata.get("goal_contract")
+    goal_ceiling = (contract.max_cost_usd if parent.execution_mode == "goal"
+                    and isinstance(contract, GoalContract) else None)
+    if group_admission is None and goal_ceiling is None:
+        yield
+        return
+
+    async with AsyncExitStack() as stack:
+        goal_remaining = None
+        if goal_ceiling is not None:
+            await stack.enter_async_context(parent.metadata.setdefault("subagent_goal_lock", asyncio.Lock()))
+            progress = await _goal_progress_payload(parent)
+            goal_remaining = Decimal(str(goal_ceiling)) - Decimal(str(progress["cost_usd"]))
+        account = await stack.enter_async_context(group_admission()) if group_admission else None
+        spend = SubagentSpend(parent.model, parent.model_overrides, account, goal_remaining)
+        tools = subagent_tools(parent.tools, include_kb=parent.retriever is not None).schemas()
+        quotes = {}
+        for context, args in children:
+            if role := resolve_subagent_role(args.get("agent_role")):
+                quotes[context.call_id] = spend.quote([
+                    {"role": "system", "content": subagent_system_prompt(role)},
+                    {"role": "user", "content": args["task"].strip()},
+                ], tools)
+        spend.reserve_first(quotes)
+        for context, _ in children:
+            context.metadata.update(subagent_spend=spend, subagent_account_reserved=account is not None)
+        yield
+
+
+def subagent_admission_failure(exc: LLMQuotaExceeded | SubagentGoalBudgetExceeded) -> ToolOutput:
+    return ToolOutput(content=str(exc), is_error=True, error_kind=exc.kind)
+
+
 async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     parent_rt: RuntimeContext | None = ctx.metadata.get("runtime_context")
     if parent_rt is None:
@@ -145,12 +187,19 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         )
 
     child_max_steps = requested_steps(args, budget)
-    if reservation := ctx.metadata.get("subagent_reservation"):
-        return await _run_child(args, ctx, parent_rt, budget, child_max_steps, reservation)
-    async with reserve_subagents(parent_rt, [child_max_steps], budget) as (ids, error):
-        if error:
-            return ToolOutput(content=error, is_error=True, error_kind="subagent_budget")
-        return await _run_child(args, ctx, parent_rt, budget, child_max_steps, ids[0])
+    try:
+        if reservation := ctx.metadata.get("subagent_reservation"):
+            return await _run_child(args, ctx, parent_rt, budget, child_max_steps, reservation)
+        async with reserve_subagents(parent_rt, [child_max_steps], budget) as (ids, error):
+            if error:
+                return ToolOutput(content=error, is_error=True, error_kind="subagent_budget")
+            async with admit_subagent_costs(parent_rt, [(ctx, args)]):
+                return await _run_child(args, ctx, parent_rt, budget, child_max_steps, ids[0])
+    except (LLMQuotaExceeded, SubagentGoalBudgetExceeded) as exc:
+        return subagent_admission_failure(exc)
+    finally:
+        if spend := ctx.metadata.get("subagent_spend"):
+            spend.release(ctx.call_id)
 
 
 async def _run_child(
@@ -206,6 +255,7 @@ async def _run_child(
         if parent_rt.interrupt is not None
         else InterruptController()
     )
+    spend = ctx.metadata.get("subagent_spend")
     child_ctx = RuntimeContext(
         session_id=child_session_id,
         project_id=parent_rt.project_id,
@@ -218,14 +268,16 @@ async def _run_child(
         runtime_mode=parent_rt.runtime_mode,
         max_steps=child_max_steps,
         usage_purpose="subagent",
-        model_overrides=dict(parent_rt.model_overrides),
+        model_overrides=dict(spend.overrides if spend is not None else parent_rt.model_overrides),
         retriever=parent_rt.retriever,
         interrupt=child_interrupt,
         max_workspace_bytes=parent_rt.max_workspace_bytes,
         step_timeout_s=parent_rt.step_timeout_s,
         turn_timeout_s=parent_rt.turn_timeout_s,
         max_retry_after_s=parent_rt.max_retry_after_s,
-        llm_call_admission=ctx.metadata.get("subagent_admission", parent_rt.llm_call_admission),
+        llm_call_admission=None if ctx.metadata.get("subagent_account_reserved") else parent_rt.llm_call_admission,
+        llm_request_budget=partial(spend.request, ctx.call_id) if spend is not None else None,
+        llm_usage_committed=partial(spend.settle, ctx.call_id) if spend is not None else None,
         hooks=HookBus(),
         metadata={
             "subagent_depth": int(parent_rt.metadata.get("subagent_depth") or 0) + 1,
@@ -386,23 +438,24 @@ async def _run_child(
         ctx.metadata["llm_quota_error"] = errors[-1] if errors else "Subagent model quota exhausted."
     if status != "completed":
         detail = f"\nChild error: {errors[-1]}" if errors else ""
-        partial = ("".join(chunks).strip() or partial_answer or "(none)")[:1800]
+        partial_output = ("".join(chunks).strip() or partial_answer or "(none)")[:1800]
+        header = (f"[Subagent '{agent_role}' {status} ({stop_reason}) | "
+                  f"child_session_id={child_session_id} | steps={steps}]")
         return ToolOutput(
-            content=(
-                f"[Subagent '{agent_role}' {status} ({stop_reason}) | "
-                f"child_session_id={child_session_id} | steps={steps}]{detail}\n"
-                f"Partial output: {partial}"
-            ),
+            content=f"{header}{detail}\nPartial output: {partial_output}",
             is_error=True,
+            error_kind=("subagent_goal_budget" if stop_reason == "goal_breaker"
+                        else "quota_exceeded" if stop_reason == "quota_exceeded" else None),
+            source={"source_kind": "subagent", "runtime_status": header},
         )
 
-    summary_text = (
+    header = (
         f"[Subagent '{agent_role}' completed | child_session_id={child_session_id} | "
         f"steps={steps} | tokens={usage_summary['total_tokens']} | "
-        f"cost=${usage_summary['cost_usd']:.4f}]\n\n"
-        f"{final_answer[:1800]}"
+        f"cost=${usage_summary['cost_usd']:.4f}]"
     )
-    return ToolOutput(content=summary_text)
+    return ToolOutput(content=f"{header}\n\n{final_answer[:1800]}",
+                      source={"source_kind": "subagent", "runtime_status": header})
 
 
 HANDLERS = {

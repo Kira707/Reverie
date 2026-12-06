@@ -35,23 +35,7 @@ export function App() {
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route
-          path="/workbench"
-          element={
-            <RequireAuth>
-              <WorkbenchPage />
-            </RequireAuth>
-          }
-        />
-        <Route
-          path="/workbench/:projectId"
-          element={
-            <RequireAuth>
-              <WorkbenchPage />
-            </RequireAuth>
-          }
-        />
-        <Route
-          path="/workbench/:projectId/:sessionId"
+          path="/workbench/:projectId?/:sessionId?"
           element={
             <RequireAuth>
               <WorkbenchPage />

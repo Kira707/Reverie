@@ -53,7 +53,8 @@ export interface ToolSourceLocation {
 }
 
 export interface ToolSource extends ToolSourceLocation {
-  source_kind: 'runtime' | 'web_search' | 'web_fetch' | 'mcp' | 'document' | 'workspace';
+  source_kind: 'runtime' | 'web_search' | 'web_fetch' | 'mcp' | 'document' | 'workspace' | 'command_output' | 'subagent';
+  runtime_status?: string;
   project_skill_revision?: string;
   final_url?: string;
   provider?: string;
@@ -300,6 +301,9 @@ export type ToolApprovalEvent = SessionEventBase<
     previous_content?: string | null;
     previous_truncated?: boolean;
     preview_diff?: string;
+    preimage_exists?: boolean;
+    preimage_sha256?: string | null;
+    preview_digest?: string;
   }
 >;
 
@@ -480,6 +484,7 @@ export type InteractionConsumedEvent = SessionEventBase<
 export interface GoalEvidenceReference {
   observation: string;
   tool_call_id: string;
+  tool_name?: string;
   event_seq: number;
 }
 

@@ -190,7 +190,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
         : s.expandedProjectIds,
     }));
     useUiStore.getState().setActiveTabProject(projectId);
-    if (projectId) {
+    if (projectId && !get().filesByProject[projectId]) {
       void get().fetchFiles(projectId);
     }
   },

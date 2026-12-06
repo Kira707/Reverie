@@ -24,7 +24,7 @@ from ..events import (
     SessionEvent,
     context_content_hash,
 )
-from .provenance import escape_control_labels, historical_summary, result_source, spotlight
+from .provenance import escape_control_labels, historical_summary, result_source, spotlight_result
 
 if TYPE_CHECKING:
     from ..protocols import EventStore
@@ -508,7 +508,7 @@ def _project(
                 provenance = result_source(res_ev.data) if res_ev is not None else None
                 external = provenance is not None and provenance["source_kind"] != "runtime"
                 if external and spotlight_enabled:
-                    tool_content = spotlight(tool_content, provenance)
+                    tool_content = spotlight_result(tool_content, provenance)
                 if res_ev is not None and res_ev.data.get("goal_evidence_reference"):
                     tool_content = f"[Verification result event_seq={res_ev.seq}]\n{tool_content}"
 

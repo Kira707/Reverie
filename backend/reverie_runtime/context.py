@@ -12,7 +12,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .events import SessionEvent, UsagePurpose
+from .events import LLM_USAGE, SessionEvent, UsagePurpose
 from .protocols import (
     DEFAULT_MAX_WORKSPACE_BYTES, EventStore, KnowledgeRetriever, ModelAdapter, Sandbox, ToolExecutor,
 )
@@ -85,6 +85,8 @@ class RuntimeContext:
     turn_timeout_s: float | None = None
     max_retry_after_s: float = DEFAULT_MAX_RETRY_AFTER_S
     llm_call_admission: Callable[[], AbstractAsyncContextManager[None]] | None = None
+    llm_request_budget: Callable[[list[dict], list[dict]], AbstractAsyncContextManager[None]] | None = None
+    llm_usage_committed: Callable[[dict], None] | None = None
     managed_context: Callable[[], Awaitable[list[ManagedContext]]] | None = None
 
     def __post_init__(self) -> None:
@@ -104,9 +106,13 @@ class RuntimeContext:
         )
 
     @asynccontextmanager
-    async def admit_llm_call(self) -> AsyncIterator[None]:
+    async def admit_llm_call(
+        self, messages: list[dict] | None = None, tools: list[dict] | None = None,
+    ) -> AsyncIterator[None]:
         """Hold admission from before the physical request through usage persistence."""
         async with AsyncExitStack() as stack:
+            if self.llm_request_budget is not None:
+                await stack.enter_async_context(self.llm_request_budget(messages or [], tools or []))
             if self.llm_call_admission is not None:
                 admission = self.llm_call_admission()
                 if self.interrupt is None:
@@ -118,7 +124,15 @@ class RuntimeContext:
 
     async def persist_llm_events(self, entries: list[tuple[str, dict[str, Any]]]) -> list[SessionEvent]:
         """Finish the ledger transaction before releasing admission, even if stopped."""
-        write = asyncio.create_task(self.store.append_many(self.session_id, entries))
+        async def persist() -> list[SessionEvent]:
+            events = await self.store.append_many(self.session_id, entries)
+            if self.llm_usage_committed is not None:
+                for event in events:
+                    if event.type == LLM_USAGE:
+                        self.llm_usage_committed(event.data)
+            return events
+
+        write = asyncio.create_task(persist())
         try:
             return await asyncio.shield(write)
         except asyncio.CancelledError:

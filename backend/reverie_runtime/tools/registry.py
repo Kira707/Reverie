@@ -13,6 +13,7 @@ from typing import Any
 
 from ..protocols import ToolContext, ToolOutput
 from ..sandbox.workspace import PathContainmentError, contained_path, workspace_relative_path
+from .bounded_regex import MAX_PATTERN_INPUT, compile_bounded_pattern
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], Awaitable[ToolOutput]]
 
@@ -80,7 +81,7 @@ def parse_arguments(raw_arguments: str) -> dict[str, Any]:
     return parsed
 
 
-def _validate_schema(schema: dict[str, Any], value: Any, field: str) -> None:
+def _validate_schema(schema: dict[str, Any], value: Any, field: str, *, external: bool = False) -> None:
     if not isinstance(schema, dict):
         return
     types = {
@@ -104,7 +105,7 @@ def _validate_schema(schema: dict[str, Any], value: Any, field: str) -> None:
                 raise ToolArgumentError(f"Missing required argument: {field}.{key}.")
         for key, item in value.items():
             if key in properties:
-                _validate_schema(properties[key], item, f"{field}.{key}")
+                _validate_schema(properties[key], item, f"{field}.{key}", external=external)
             elif schema.get("additionalProperties") is False:
                 raise ToolArgumentError(f"{field}.{key}: unexpected field.")
         alternatives = schema.get("oneOf", ())
@@ -120,16 +121,45 @@ def _validate_schema(schema: dict[str, Any], value: Any, field: str) -> None:
             raise ToolArgumentError(f"{field}: minimum {suffix.lower()} is {minimum}.")
         if maximum is not None and len(value) > maximum:
             raise ToolArgumentError(f"{field}: maximum {suffix.lower()} is {maximum}.")
-    if isinstance(value, str) and "pattern" in schema and not re.search(schema["pattern"], value):
-        raise ToolArgumentError(f"{field}: enter a non-blank value.")
+    if isinstance(value, str) and "pattern" in schema:
+        if external and len(value) > MAX_PATTERN_INPUT:
+            raise ToolArgumentError(f"{field}: pattern validation accepts at most {MAX_PATTERN_INPUT} characters.")
+        matched = (compile_bounded_pattern(schema["pattern"]).search(value) if external
+                   else re.search(schema["pattern"], value))
+        if not matched:
+            raise ToolArgumentError(f"{field}: value does not match the required pattern." if external
+                                    else f"{field}: enter a non-blank value.")
     if isinstance(value, list):
         for index, item in enumerate(value):
-            _validate_schema(schema.get("items", {}), item, f"{field}[{index}]")
+            _validate_schema(schema.get("items", {}), item, f"{field}[{index}]", external=external)
     if expected in ("integer", "number"):
         if "minimum" in schema and value < schema["minimum"]:
             raise ToolArgumentError(f"{field}: minimum is {schema['minimum']}.")
         if "maximum" in schema and value > schema["maximum"]:
             raise ToolArgumentError(f"{field}: maximum is {schema['maximum']}.")
+
+
+def _validate_external_patterns(schema: dict[str, Any]) -> None:
+    pending = [(schema, 0)]
+    while pending:
+        node, depth = pending.pop()
+        if not isinstance(node, dict):
+            continue
+        if depth > 32:
+            raise ToolArgumentError("Schema nesting exceeds 32 levels.")
+        if "pattern" in node:
+            try:
+                compile_bounded_pattern(node["pattern"])
+            except (TypeError, ValueError) as exc:
+                raise ToolArgumentError(f"Unsafe schema pattern: {exc}.") from exc
+        for key in ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas"):
+            children = node.get(key)
+            if isinstance(children, dict):
+                pending.extend((child, depth + 1) for child in children.values())
+        for key in ("items", "prefixItems", "oneOf", "anyOf", "allOf", "not", "if", "then", "else",
+                    "additionalProperties", "contains", "propertyNames", "unevaluatedProperties"):
+            children = node.get(key)
+            pending.extend((child, depth + 1) for child in (children if isinstance(children, list) else [children]))
 
 
 def _validate_builtin(name: str, args: dict[str, Any], ctx: ToolContext) -> None:
@@ -212,6 +242,8 @@ class ToolRegistry:
     def register(self, spec: ToolSpec, handler: ToolHandler) -> None:
         if spec.name in self._specs:
             raise ValueError(f"Duplicate tool registration: {spec.name}")
+        if spec.module.startswith("mcp:"):
+            _validate_external_patterns(spec.parameters)
         self._specs[spec.name] = spec
         self._order.append(spec.name)
         self._handlers[spec.name] = handler
@@ -275,9 +307,10 @@ class ToolRegistry:
         if spec is None:
             return {}, ToolOutput(content=f"[UNKNOWN_TOOL] Choose a registered tool instead of '{name}'.",
                                   is_error=True, error_kind="unknown_tool")
+        external = spec.module.startswith("mcp:")
         try:
             args = parse_arguments(raw_arguments)
-            _validate_schema(spec.parameters, args, name)
+            _validate_schema(spec.parameters, args, name, external=external)
             if spec.module in {"builtin", "builtin.fs"}:
                 _validate_builtin(name, args, tool_ctx)
         except ToolArgumentError as exc:
@@ -287,6 +320,11 @@ class ToolRegistry:
                 return {}, command_failure(tool_ctx, "invalid_arguments", str(exc))
             return {}, ToolOutput(content=f"[INVALID_ARGUMENTS] {exc}", is_error=True,
                                   error_kind="invalid_arguments")
+        except (TypeError, ValueError, RecursionError) as exc:
+            if not external:
+                raise
+            return {}, ToolOutput(content=f"[INVALID_SCHEMA] {name}: {exc}", is_error=True,
+                                  error_kind="invalid_tool_schema")
         return args, None
 
     def preflight(self, name: str, raw_arguments: str, tool_ctx: ToolContext) -> ToolOutput | None:

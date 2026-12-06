@@ -331,9 +331,24 @@ class SessionService:
             MessageFeedback.turn_id == payload.turn_id, MessageFeedback.head_seq == payload.head_seq,
         ))
         if existing is None:
-            db.add(MessageFeedback(owner_id=user_id, session_id=session_id, **payload.model_dump(), trace=trace))
+            existing = MessageFeedback(owner_id=user_id, session_id=session_id, **payload.model_dump(), trace=trace)
+            db.add(existing)
+            await db.flush()
+            receipt = self._feedback_receipt(existing)
             await db.commit()
-        return FeedbackReceipt()
+            return receipt
+        if existing.category != payload.category or existing.expectation != payload.expectation:
+            existing.category = payload.category
+            existing.expectation = payload.expectation
+            receipt = self._feedback_receipt(existing)
+            await db.commit()
+            return receipt
+        return self._feedback_receipt(existing)
+
+    @staticmethod
+    def _feedback_receipt(row: MessageFeedback) -> FeedbackReceipt:
+        return FeedbackReceipt(feedback_id=str(row.id), turn_id=row.turn_id, head_seq=row.head_seq,
+                               category=row.category, expectation=row.expectation)
 
     @staticmethod
     async def export_redacted_feedback(db: AsyncSession, after: int, limit: int) -> RedactedFeedbackPage:
@@ -772,12 +787,16 @@ class SessionService:
         parent_title = await db.scalar(select(Session.title).where(
             Session.id == sess.parent_id, Session.user_id == user_id,
         )) if sess.parent_id is not None else None
+        feedback = await db.scalars(select(MessageFeedback).where(
+            MessageFeedback.owner_id == user_id, MessageFeedback.session_id == session_id,
+        ).order_by(MessageFeedback.head_seq))
         return SessionDetailOut(
             **details.model_dump(),
             parent_title=parent_title,
             usage=usage,
             latest_seq=latest_seq,
             goal_progress=goal_progress,
+            feedback=[self._feedback_receipt(row) for row in feedback],
         )
 
     async def _session_model_profile(
@@ -1097,6 +1116,7 @@ class SessionService:
             async def on_append(_tx: AsyncSession, locked: Session, _events: list[SessionEvent]) -> None:
                 await guard(locked)
 
+            persistent = turn_manager.persistent_context(user_id, sess.project_id, sess.id)
             ctx = RuntimeContext(
                 session_id=str(sess.id),
                 project_id=str(sess.project_id),
@@ -1109,8 +1129,11 @@ class SessionService:
                 system_prompt=load_default_system_prompt(),
                 execution_mode=sess.mode,
                 runtime_mode=RuntimeMode.LIVE,
+                managed_context=persistent.context,
+                metadata={"allowed_project_skills": {}},
                 llm_call_admission=None if creds.is_byok else partial(turn_manager.admit_platform_call, user_id),
             )
+            persistent.ctx = ctx
             try:
                 res = await run_compaction(ctx, keep_hint=keep_hint, force=True)
             except LLMQuotaExceeded as exc:

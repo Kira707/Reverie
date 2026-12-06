@@ -18,8 +18,9 @@ class FeedbackCreate(BaseModel):
     expectation: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=280)]
 
 
-class FeedbackReceipt(BaseModel):
+class FeedbackReceipt(FeedbackCreate):
     recorded: Literal[True] = True
+    feedback_id: str
 
 
 class FeedbackToolTrace(BaseModel):

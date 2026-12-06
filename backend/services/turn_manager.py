@@ -268,20 +268,22 @@ class TurnManager:
         except QuotaError as exc:
             raise LLMQuotaExceeded(str(exc)) from exc
 
+    def persistent_context(
+        self, user_id: uuid.UUID, project_id: uuid.UUID, session_id: uuid.UUID,
+    ) -> SessionPersistentContext:
+        return SessionPersistentContext(
+            self._session_factory, self._projects, self._bus, self._store, owner_id=user_id,
+            project_id=project_id, session_id=session_id,
+        )
+
     @asynccontextmanager
     async def admit_subagent_group(self, user_id: uuid.UUID):
-        """Keep other account calls out while the two reserved branches do bounded work."""
-        @asynccontextmanager
-        async def admit_child_call():
-            try:
-                async with self._session_factory() as db:
-                    await self._quota.check_trial_quota(db, user_id)
-            except QuotaError as exc:
-                raise LLMQuotaExceeded(str(exc)) from exc
-            yield
-
-        async with self.admit_platform_call(user_id):
-            yield admit_child_call
+        """Give the group an exclusive, fresh account balance through settlement."""
+        try:
+            async with self._quota.admit_platform_call(self._session_factory, user_id) as remaining:
+                yield remaining
+        except QuotaError as exc:
+            raise LLMQuotaExceeded(str(exc)) from exc
 
     async def request_interrupt(self, session_id: str, *, user_id: uuid.UUID | None = None) -> bool:
         async with self._session_factory() as db:
@@ -788,10 +790,7 @@ class TurnManager:
                 include_web=True,
                 include_subagent=True,
             )
-            persistent = SessionPersistentContext(
-                self._session_factory, self._projects, self._bus, owner_id=user_id,
-                project_id=project_id, session_id=session_id,
-            )
+            persistent = self.persistent_context(user_id, project_id, session_id)
             if delegated_session:
                 registry = subagent_tools(registry, include_kb=include_rag)
                 system_prompt = subagent_system_prompt(resolve_subagent_role(sess.agent_role) or "explore")

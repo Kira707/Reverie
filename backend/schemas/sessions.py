@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.reverie_runtime.tools.approval import ApprovalMode, DEFAULT_APPROVAL_MODE
 from backend.schemas.auth import QuotaOut, ThinkingEffort
+from backend.schemas.feedback import FeedbackReceipt
 
 SessionTaskState = Literal["running", "unread", "idle"]
 
@@ -127,6 +128,7 @@ class SessionDetailOut(SessionOut):
     usage: SessionUsageSummary
     latest_seq: int = -1
     goal_progress: GoalProgressOut | None = None
+    feedback: list[FeedbackReceipt] = Field(default_factory=list)
 
 
 class SendMessageRequest(BaseModel):

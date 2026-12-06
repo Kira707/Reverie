@@ -403,23 +403,24 @@ class QuotaService:
     @asynccontextmanager
     async def admit_platform_call(
         self, session_factory: async_sessionmaker[AsyncSession], user_id: uuid.UUID,
-    ) -> AsyncIterator[None]:
+    ) -> AsyncIterator[Decimal]:
         """Serialize calls for an account until the usage transaction has committed."""
-        async def check_remaining(db: AsyncSession) -> None:
+        async def check_remaining(db: AsyncSession) -> Decimal:
             remaining = await db.scalar(select(
                 UserQuota.quota_usd_limit - UserQuota.quota_usd_used
             ).where(UserQuota.user_id == user_id))
             if remaining is None or remaining <= 0:
                 raise QuotaError(_TRIAL_EXHAUSTED)
+            return remaining
 
         async with _quota_locks.setdefault(user_id, asyncio.Lock()):
             async with session_factory() as db:
                 bind = db.get_bind()
                 if bind.dialect.name == "sqlite":
                     # SQLite is the single-process development/test backend.
-                    await check_remaining(db)
+                    remaining = await check_remaining(db)
                     await db.rollback()
-                    yield
+                    yield remaining
                     return
 
             # Read a fresh snapshot after locking without holding a ledger-pool connection.
@@ -430,8 +431,7 @@ class QuotaService:
             key = int.from_bytes(user_id.bytes[:8], "big", signed=True)
             async with AsyncSession(self._admission_engine) as db:
                 await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
-                await check_remaining(db)
-                yield
+                yield await check_remaining(db)
 
     async def record_usage(
         self, db: AsyncSession, session_id: uuid.UUID, data: dict[str, Any], *,

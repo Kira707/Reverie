@@ -15,7 +15,7 @@ import httpx
 
 from ..protocols import ToolContext, ToolOutput
 from .builtin.web import SSRFBlockedError, SSRFSafeAsyncHTTPTransport
-from .registry import ToolRegistry, ToolSpec
+from .registry import ToolArgumentError, ToolRegistry, ToolSpec
 
 if TYPE_CHECKING:
     from ..loop.interrupt import InterruptController
@@ -249,9 +249,15 @@ class MCPBridge:
 
             pending.append((spec, _invoke))
 
+        registered = []
         for spec, handler in pending:
-            registry.register(spec, handler)
-        return [spec.name for spec, _ in pending]
+            try:
+                registry.register(spec, handler)
+            except ToolArgumentError as exc:
+                _logger.warning("Skipping MCP tool %s: %s", spec.name, exc)
+            else:
+                registered.append(spec.name)
+        return registered
 
     async def connect_and_register(
         self, cfg: MCPServerConfig, registry: ToolRegistry

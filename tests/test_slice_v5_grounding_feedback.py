@@ -11,7 +11,7 @@ from backend.models import MessageFeedback, Session, User, UsageLedger
 from backend.core.errors import NotFoundError
 from backend.reverie_runtime.events import (
     ASSISTANT_MESSAGE, CONTEXT_INJECTED, GOAL_COMPLETION, SUBAGENT_END, SUBAGENT_START,
-    TOOL_RESULT, TURN_END, TURN_ROLLED_BACK,
+    TOOL_CALL, TOOL_RESULT, TURN_END, TURN_ROLLED_BACK,
 )
 from backend.reverie_runtime.llm.types import LLMDelta, LLMResult, LLMUsage
 from backend.reverie_runtime.loop.interrupt import InterruptController
@@ -41,9 +41,11 @@ async def test_goal_references_bind_to_successful_observations_in_current_visibl
         ]
     ])
     await ctx.store.append(ctx.session_id, TURN_ROLLED_BACK, {"target_user_seq": entries[-1].seq})
-    valid = await ctx.store.append(ctx.session_id, TOOL_RESULT, {
-        "turn_id": "current", "tool_call_id": "checked", "name": "read", "is_error": False,
-    })
+    _, valid = await ctx.store.append_many(ctx.session_id, [
+        (TOOL_CALL, {"turn_id": "current", "tool_call_id": "checked", "name": "read", "arguments": "{}"}),
+        (TOOL_RESULT, {"turn_id": "current", "tool_call_id": "checked", "name": "read",
+                       "is_error": False, "content": "A concrete source observation"}),
+    ])
     for ref in ["old", "failed", "mutated", "reverted", "invented"]:
         output = await tool_complete_goal({"summary": "done", "evidence": [
             {"tool_call_id": ref, "observation": "Observed evidence"},
@@ -58,7 +60,7 @@ async def test_goal_references_bind_to_successful_observations_in_current_visibl
     ]}, tool_ctx)
     assert not accepted.is_error
     assert tool_ctx.metadata["goal_completion"]["evidence"] == [
-        {"event_seq": valid.seq, "tool_call_id": "checked", "observation": "Inspected the source"},
+        {"event_seq": valid.seq, "tool_call_id": "checked", "tool_name": "read", "observation": "Inspected the source"},
     ]
 
 
@@ -287,3 +289,25 @@ async def test_feedback_binds_reply_is_idempotent_and_export_redacts(tmp_path):
                 await service.record_feedback(tx, owner, sid, payload.model_copy(update={"head_seq": second.seq}))
             with pytest.raises(NotFoundError):
                 await service.record_feedback(tx, uuid.uuid4(), sid, payload)
+
+
+async def test_feedback_updates_same_reply_and_restores_current_receipt_in_session_detail(tmp_path):
+    model = ScriptedModel(LLMResult("Completed report."))
+    async with gateway(tmp_path, model) as (db, manager, store, owner, [sid]):
+        await finish_turn(manager, sid, await manager.start_turn(user_id=owner, session_id=sid, content="Report"))
+        reply = next(event for event in await store.read(str(sid)) if event.type == ASSISTANT_MESSAGE)
+        service = SessionService(store)
+        payload = FeedbackCreate(turn_id=reply.data["turn_id"], head_seq=reply.seq,
+                                 category="delivery_quality", expectation="Include a table.")
+        async with db.session_factory() as tx:
+            original = await service.record_feedback(tx, owner, sid, payload)
+        async with db.session_factory() as tx:
+            assert await service.record_feedback(tx, owner, sid, payload) == original
+            updated = await service.record_feedback(tx, owner, sid, payload.model_copy(update={
+                "category": "fact_or_citation", "expectation": "Include a source for each value.",
+            }))
+            assert updated.feedback_id == original.feedback_id and updated.expectation != original.expectation
+        async with db.session_factory() as tx:
+            detail = await service.get_session_detail(tx, owner, sid, turn_manager=manager, coordinator=manager._coordinator)
+            assert detail.feedback == [updated]
+            assert len((await tx.scalars(select(MessageFeedback))).all()) == 1

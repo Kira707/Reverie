@@ -227,6 +227,17 @@ def _tool_fingerprint(call: LLMToolCall) -> str | None:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+_MUTATION_PREVIEW_FIELDS = (
+    "preimage_exists", "preimage_sha256", "previous_content", "previous_truncated", "preview_diff",
+)
+
+
+def _mutation_preview_digest(call_digest: str | None, data: dict[str, Any]) -> str:
+    preview = {key: data[key] for key in _MUTATION_PREVIEW_FIELDS if key in data}
+    canonical = json.dumps([call_digest, preview], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class _CallBinding:
     batch_seq: int
@@ -324,36 +335,32 @@ async def _timed_tool(
 
 async def _read_wave(
     ctx: RuntimeContext, calls: list[LLMToolCall], wave: list[int], admitted: dict[int, _Admission],
-) -> AsyncIterator[tuple[int, ToolOutput | None, int]]:
+) -> AsyncIterator[tuple[int, ToolOutput | None, int, ToolContext]]:
     contexts = {index: admitted.pop(index).context for index in wave}
     if calls[wave[0]].name == "subagent":
-        from ..tools.builtin.subagent import SubagentBudget, requested_steps, reserve_subagents
+        from ..tools.builtin.subagent import (
+            SubagentBudget, admit_subagent_costs, requested_steps, reserve_subagents, subagent_admission_failure,
+        )
+        from ..tools.builtin.subagent_spend import SubagentGoalBudgetExceeded
 
         budget = ctx.metadata.get("subagent_budget") or SubagentBudget()
-        steps = [requested_steps(parse_arguments(calls[index].arguments), budget) for index in wave]
+        children = [(contexts[slot], parse_arguments(calls[slot].arguments)) for slot in wave]
+        steps = [requested_steps(args, budget) for _, args in children]
         async with reserve_subagents(ctx, steps, budget) as (ids, error):
             if error:
                 for index in wave:
-                    yield index, ToolOutput(content=error, is_error=True, error_kind="subagent_budget"), 0
+                    yield index, ToolOutput(content=error, is_error=True, error_kind="subagent_budget"), 0, contexts[index]
                 return
             for index, reservation in zip(wave, ids, strict=True):
                 contexts[index].metadata["subagent_reservation"] = reservation
-            group_admission = ctx.metadata.get("subagent_group_admission")
-            if group_admission is not None:
-                try:
-                    async with group_admission() as admit_call:
-                        for context in contexts.values():
-                            context.metadata["subagent_admission"] = admit_call
-                        async with aclosing(_run_wave_tasks(ctx, calls, contexts)) as results:
-                            async for result in results:
-                                yield result
-                except LLMQuotaExceeded as exc:
-                    for index in wave:
-                        yield index, ToolOutput(content=str(exc), is_error=True, error_kind="quota_exceeded"), 0
-                return
-            async with aclosing(_run_wave_tasks(ctx, calls, contexts)) as results:
-                async for result in results:
-                    yield result
+            try:
+                async with admit_subagent_costs(ctx, children):
+                    async with aclosing(_run_wave_tasks(ctx, calls, contexts, completion_order=True)) as results:
+                        async for result in results:
+                            yield result
+            except (LLMQuotaExceeded, SubagentGoalBudgetExceeded) as exc:
+                index = wave[0]
+                yield index, subagent_admission_failure(exc), 0, contexts[index]
         return
     async with aclosing(_run_wave_tasks(ctx, calls, contexts)) as results:
         async for result in results:
@@ -362,19 +369,27 @@ async def _read_wave(
 
 async def _run_wave_tasks(
     ctx: RuntimeContext, calls: list[LLMToolCall], contexts: dict[int, ToolContext],
-) -> AsyncIterator[tuple[int, ToolOutput | None, int]]:
+    *, completion_order: bool = False,
+) -> AsyncIterator[tuple[int, ToolOutput | None, int, ToolContext]]:
     tasks = {index: asyncio.create_task(_timed_tool(ctx, calls[index], context))
              for index, context in contexts.items()}
     try:
-        for index, task in tasks.items():
-            try:
-                output, duration_ms = await task
-            except Exception:
-                if calls[index].name != "subagent":
-                    raise
-                output, duration_ms = ToolOutput(content="This subagent could not finish its task.",
-                                                 is_error=True, error_kind="subagent_failed"), 0
-            yield index, output, duration_ms
+        pending = dict(tasks)
+        while pending:
+            if completion_order:
+                done, _ = await asyncio.wait(pending.values(), return_when=asyncio.FIRST_COMPLETED)
+                ready = [index for index, task in pending.items() if task in done]
+            else:
+                ready = [next(iter(pending))]
+            for index in ready:
+                try:
+                    output, duration_ms = await pending.pop(index)
+                except Exception:
+                    if not completion_order:
+                        raise
+                    output, duration_ms = ToolOutput(content="This subagent could not finish its task.",
+                                                     is_error=True, error_kind="subagent_failed"), 0
+                yield index, output, duration_ms, contexts[index]
     finally:
         # Deadlines, interruption, and discarded streams all wait for read cleanup.
         for task in tasks.values():
@@ -412,6 +427,25 @@ def _tool_result(
     return result
 
 
+async def _tool_budget_stop(
+    ctx: RuntimeContext, call: LLMToolCall, tool_ctx: ToolContext, output: ToolOutput,
+) -> tuple[str, str, list[tuple[str, dict]]] | None:
+    quota_error = tool_ctx.metadata.get("llm_quota_error")
+    if quota_error or (call.name == "subagent" and output.error_kind == "quota_exceeded"):
+        event = (AGENT_ERROR, {
+            **_epoch_fields(ctx), "stage": "subagent", "kind": "quota_exceeded",
+            "status_code": 402, "message": quota_error or output.content,
+        })
+        return "quota_exceeded", "Platform quota was exhausted.", [event]
+    contract = ctx.metadata.get("goal_contract")
+    if call.name == "subagent" and isinstance(contract, GoalContract) and contract.max_cost_usd is not None:
+        progress = await _goal_progress_payload(ctx)
+        if (output.error_kind == "subagent_goal_budget"
+            or (progress is not None and progress["tripped_breaker"] == "max_cost_usd")):
+            return "goal_breaker", "The remaining Goal cost budget is insufficient.", []
+    return None
+
+
 async def _execute_tool_calls(
     ctx: RuntimeContext,
     hooks: HookBus,
@@ -421,6 +455,7 @@ async def _execute_tool_calls(
     batch_seq: int,
     start_index: int = 0,
     approval: _CallBinding | None = None,
+    approved_preimage: tuple[bool, str | None] | None = None,
 ) -> AsyncIterator[tuple[str, Any]]:
     """Execute a sequence of tool calls, yielding ('event', ev) or terminal ('status', state)."""
     validate_tool_call_ids(call.id for call in calls)
@@ -498,8 +533,10 @@ async def _execute_tool_calls(
                     yield ("status", "interrupted")
                     return
                 status = None
+                budget_stop = None
+                settled = set()
                 async with aclosing(_read_wave(ctx, calls, wave, admitted)) as readings:
-                    async for slot, raw_output, execution_ms in readings:
+                    async for slot, raw_output, execution_ms, tool_ctx in readings:
                         if raw_output is None or await _is_interrupted(ctx):
                             status = "interrupted"
                             break
@@ -514,25 +551,28 @@ async def _execute_tool_calls(
                         previous = digest
                         result = _tool_result(ctx, readonly, output, digest, execution_ms)
                         yield ("event", await _append_yield(ctx, TOOL_RESULT, result))
+                        settled.add(slot)
+                        budget_stop = await _tool_budget_stop(ctx, readonly, tool_ctx, output)
+                        if budget_stop:
+                            break
                         if output.stops_turn:
                             status = "stops_turn"
                             break
+                if budget_stop:
+                    status, reason, entries = budget_stop
+                    entries.extend(
+                        _not_executed(calls[slot], ctx, f"Tool stopped. {reason}")
+                        for slot in range(index, len(calls)) if slot not in settled
+                    )
+                    for event in await ctx.store.append_many(ctx.session_id, entries):
+                        yield ("event", event)
+                    yield ("status", status)
+                    return
                 if status:
                     yield ("event", await _append_step_end(ctx, step, stopped=True))
                     yield ("status", status)
                     return
                 settled_through = wave[-1]
-                contract = ctx.metadata.get("goal_contract")
-                if delegation and isinstance(contract, GoalContract) and contract.max_cost_usd is not None:
-                    progress = await _goal_progress_payload(ctx)
-                    if progress is not None and progress["tripped_breaker"] == "max_cost_usd":
-                        for event in await ctx.store.append_many(ctx.session_id, [
-                            _not_executed(rest, ctx, "Not executed because the Goal cost limit was reached.")
-                            for rest in calls[settled_through + 1:]
-                        ]):
-                            yield ("event", event)
-                        yield ("status", "goal_breaker")
-                        return
                 continue
 
         if not authorized:
@@ -542,6 +582,8 @@ async def _execute_tool_calls(
 
         admission = admitted.pop(index, None) or await _admit_tool(ctx, hooks, call)
         tool_ctx, permission, decision = admission.context, admission.permission, admission.decision
+        if authorized and call.name in {"edit", "write"}:
+            tool_ctx.metadata["approved_preimage"] = approved_preimage
         if delegation:
             tool_ctx.metadata["subagent_batch_seq"] = batch_seq
         if await _is_interrupted(ctx):
@@ -601,6 +643,8 @@ async def _execute_tool_calls(
                 yield ("status", "interrupted")
                 return
             if preview_error is None:
+                if "preimage_exists" in preview:
+                    preview["preview_digest"] = _mutation_preview_digest(fingerprint, preview)
                 for event in await _suspend(ctx, binding, TOOL_APPROVAL, {
                     "tool_call_id": call.id,
                     "name": call.name,
@@ -649,7 +693,8 @@ async def _execute_tool_calls(
         result = _tool_result(ctx, call, output, fingerprint, execution_ms)
         author_rule = ctx.metadata.get("record_authored_rule")
         written_rule = tool_ctx.metadata.get("written_workspace_rule")
-        if authorized and not output.is_error and written_rule is not None and author_rule is not None:
+        if (authorized and approved_preimage is not None and not interrupted
+            and not output.is_error and written_rule is not None and author_rule is not None):
             await author_rule(*written_rule)
         if switch_denied:
             result["error_kind"] = "mode_switch_denied"
@@ -703,32 +748,16 @@ async def _execute_tool_calls(
             yield ("status", "completed")
             return
 
-        if quota_error := tool_ctx.metadata.get("llm_quota_error"):
-            entries = [(AGENT_ERROR, {
-                **_epoch_fields(ctx), "stage": "subagent", "kind": "quota_exceeded",
-                "status_code": 402, "message": quota_error,
-            })]
+        if budget_stop := await _tool_budget_stop(ctx, call, tool_ctx, output):
+            status, reason, entries = budget_stop
             entries.extend(
-                _not_executed(rest, ctx, "Not executed because platform quota was exhausted.")
+                _not_executed(rest, ctx, f"Tool stopped. {reason}")
                 for rest in calls[index + 1:]
             )
             for event in await ctx.store.append_many(ctx.session_id, entries):
                 yield ("event", event)
-            yield ("status", "quota_exceeded")
+            yield ("status", status)
             return
-
-        contract = ctx.metadata.get("goal_contract")
-        if call.name == "subagent" and isinstance(contract, GoalContract) and contract.max_cost_usd is not None:
-            progress = await _goal_progress_payload(ctx)
-            if progress is not None and progress["tripped_breaker"] == "max_cost_usd":
-                entries = [
-                    _not_executed(rest, ctx, "Not executed because the Goal cost limit was reached.")
-                    for rest in calls[index + 1:]
-                ]
-                for event in await ctx.store.append_many(ctx.session_id, entries):
-                    yield ("event", event)
-                yield ("status", "goal_breaker")
-                return
 
         if isinstance(pending_switch, dict):
             new_mode = str(pending_switch.get("to_mode") or "")
@@ -855,7 +884,7 @@ async def _stream_with_retry(
         semantic_started = False
         finished = False
         interrupted = False
-        async with ctx.admit_llm_call():
+        async with ctx.admit_llm_call(messages, tools):
             if ctx.interrupt is not None and ctx.interrupt.is_set():
                 raise _LLMRetryInterrupted("stream")
             try:
@@ -1257,7 +1286,7 @@ async def _run_steps(
                 yield event
             messages = derive_messages(projection_log(), reasoning_replay_source=replay_source)
             prompt_tokens = await estimate(messages)
-            if ctx.runtime_mode == RuntimeMode.LIVE and (
+            if ctx.llm_request_budget is None and ctx.runtime_mode == RuntimeMode.LIVE and (
                 prompt_tokens > budget.hard
                 or (ctx.metadata.get("auto_compact", True) and prompt_tokens >= budget.soft)
             ):
@@ -1294,7 +1323,7 @@ async def _run_steps(
                 except LLMError as exc:
                     if (
                         exc.kind != "context_overflow" or exc.semantic_output_started or attempt
-                        or ctx.runtime_mode != RuntimeMode.LIVE
+                        or ctx.runtime_mode != RuntimeMode.LIVE or ctx.llm_request_budget is not None
                     ):
                         raise
                     original_size = request_size(messages, tools_schema)
@@ -1428,6 +1457,8 @@ async def _run_steps(
             yield await _append_step_end(ctx, step, stopped=True)
             if isinstance(exc, LLMQuotaExceeded):
                 yield await _append_turn_end(ctx, turn_id, stop_reason="quota_exceeded", outcome="blocked")
+            elif exc.kind == "subagent_goal_budget":
+                yield await _append_turn_end(ctx, turn_id, stop_reason="goal_breaker", outcome="blocked")
             else:
                 yield await _append_turn_end(ctx, turn_id, stop_reason="error", outcome="failed")
             return
@@ -1906,6 +1937,18 @@ async def _resume_turn(
         calls, binding = _restore_suspended_batch(
             active, approval_ev, batch, step_start, call_id, _epoch_fields(ctx),
         )
+        approved_preimage = None
+        preview = approval_ev.data
+        if approved and approval_ev.type == TOOL_APPROVAL and "preview_digest" in preview:
+            exists, digest = preview.get("preimage_exists"), preview.get("preimage_sha256")
+            if (type(exists) is not bool
+                or (exists and (not isinstance(digest, str) or len(digest) != 64
+                                or any(ch not in "0123456789abcdef" for ch in digest)))
+                or (not exists and digest is not None)
+                or "preimage_sha256" not in preview
+                or preview["preview_digest"] != _mutation_preview_digest(binding.call_digest, preview)):
+                raise ValueError("The approved file preview does not match its recorded digest")
+            approved_preimage = (exists, digest)
     except (LLMError, KeyError, TypeError, ValueError) as exc:
         yield await _append_yield(ctx, AGENT_ERROR, {
             **_epoch_fields(ctx), "stage": "resume", "kind": "invalid_suspension", "message": str(exc),
@@ -1957,6 +2000,7 @@ async def _resume_turn(
     batch_status = "completed"
     async with aclosing(_execute_tool_calls(
         ctx, hooks, step, calls, batch_seq=binding.batch_seq, start_index=start_index, approval=approval,
+        approved_preimage=approved_preimage,
     )) as batch:
         async for kind, payload in batch:
             if kind == "event":

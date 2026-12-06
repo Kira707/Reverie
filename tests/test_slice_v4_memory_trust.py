@@ -276,6 +276,98 @@ async def test_background_memory_opt_in_and_external_evidence_gate(app_client):
     assert all(tool["function"]["name"] not in {"memory_propose", "memory_search"} for tool in model.requests[-1][1])
 
 
+async def test_background_memory_discards_a_candidate_when_its_source_rolls_back(app_client, monkeypatch):
+    app, client, model = app_client
+    pid = await make_project(client, "Rollback source")
+    sid = await make_session(client, pid)
+    assert (await client.patch("/api/account/settings", json={"memory_auto_suggest": True})).status_code == 200
+    started, release = asyncio.Event(), asyncio.Event()
+    complete = model.complete
+
+    async def slow_discovery(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return await complete(*args, **kwargs)
+
+    monkeypatch.setattr(model, "complete", slow_discovery)
+    await turn(client, sid, BACKGROUND)
+    await asyncio.wait_for(started.wait(), 2)
+    tasks = tuple(app.state.turn_manager._memory_tasks)
+    try:
+        response = await client.post(f"/api/sessions/{sid}/rollback")
+        assert response.status_code == 200, response.text
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 2)
+    data = (await client.get("/api/memory", params={"project_id": pid})).json()
+    assert data["pending"] == []
+    assert len(model.discovery_requests) == 1
+
+
+@pytest.mark.parametrize("change", ["disabled", "revised", "still_active"])
+async def test_manual_l2_compaction_only_sees_authorized_project_skill_revision(app_client, monkeypatch, change):
+    from backend.reverie_runtime.session.compaction import HANDOFF_SECTIONS
+
+    app, client, model = app_client
+    pid = await make_project(client, "Compaction skill authorization")
+    sid = await make_session(client, pid)
+    project = f"/api/projects/{pid}"
+    package = app.state.project_service.workspace_dir(uuid.UUID(pid)) / ".reverie" / "skills" / "report-check"
+    package.mkdir(parents=True)
+    skill = package / "SKILL.md"
+    phrase = "Check the historical calibration marker in the shipment receipt."
+    skill.write_text("---\nname: report-check\ndescription: Review a report\nmode: pull\n"
+                     f"status: experimental\n---\n\n{phrase}\n", encoding="utf-8")
+
+    async def set_status(status):
+        [current] = (await client.get(f"{project}/skills")).json()["skills"]
+        response = await client.patch(f"{project}/skills/report-check", json={
+            "status": status, "expected_revision": current["revision"],
+        })
+        assert response.status_code == 200, response.text
+
+    await set_status("active")
+    stream = model.stream
+
+    async def load_skill(messages, tools=None, overrides=None):
+        last_user = max(i for i, item in enumerate(messages)
+                        if item["role"] == "user" and not item["content"].startswith(("[", "<")))
+        if (messages[last_user]["content"] == "Load the project report skill."
+            and not any(item["role"] == "tool" for item in messages[last_user + 1:])):
+            yield LLMDelta(result=LLMResult("", finish_reason="tool_calls", tool_calls=[
+                LLMToolCall("project-skill", "load_skill", '{"name":"report-check"}'),
+            ]))
+        else:
+            async for delta in stream(messages, tools, overrides):
+                yield delta
+
+    monkeypatch.setattr(model, "stream", load_skill)
+    await turn(client, sid, "Load the project report skill.")
+    [result] = [event for event in await app.state.event_store.read(sid)
+                if event.type == TOOL_RESULT and event.data.get("name") == "load_skill"]
+    assert phrase in result.data["content"]
+    if change == "disabled":
+        await set_status("disabled")
+    elif change == "revised":
+        skill.write_text(skill.read_text(encoding="utf-8").replace(phrase, "Use the revised shipping procedure."),
+                         encoding="utf-8")
+        await set_status("active")
+    for message in ("Review the first follow-up.", "Review the second follow-up.", "Review a third follow-up."):
+        await turn(client, sid, message)
+
+    summary_requests = []
+
+    async def summarize(messages, max_tokens=2048):
+        summary_requests.extend(messages)
+        return LLMResult("\n\n".join(f"## {name}\nRetained observations." for name in HANDOFF_SECTIONS))
+
+    monkeypatch.setattr(model, "complete", summarize)
+    response = await client.post(f"/api/sessions/{sid}/compact", json={"keep_hint": "Retain verified observations"})
+    assert response.status_code == 200 and response.json()["tier"] == "l2", response.text
+    assert summary_requests
+    assert any(phrase in msg["content"] for msg in summary_requests) is (change == "still_active")
+
+
 async def test_workspace_instruction_requires_explicit_execution_consent(tmp_path):
     from backend.reverie_runtime.context import RuntimeContext
 

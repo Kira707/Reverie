@@ -38,7 +38,7 @@ def test_chunk_parsed_markdown_tracks_exact_line_ranges_and_pages() -> None:
         [
             "# Title",
             "Intro paragraph about Reverie event sourcing.",
-            "-----",
+            "--- end of page=0 ---",
             "## Section 2",
             "Prefix cache hit rate reaches 94.2% on long trajectories.",
             "Gold Document Recall is 88.5%.",

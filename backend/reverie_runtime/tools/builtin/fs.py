@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 from bisect import bisect_left
 import codecs
+from collections import deque
 import difflib
 import fnmatch
+from functools import partial
 import hashlib
 import io
 import json
@@ -19,17 +21,22 @@ import os
 import re
 import shutil
 import threading
+import time
 from itertools import islice
 from pathlib import Path
 from typing import Any
 
 from ...protocols import ToolContext, ToolOutput
+from ...context import OperationInterrupted
+from ...pdf_pages import MAX_PAGE_MARKER_LINE, PdfPageMarkers
 from ...context_engine.workspace_rules import workspace_rule_name
 from ...sandbox.process import run_process
 from ...sandbox.workspace import (
-    PathContainmentError, WorkspaceQuotaManager, contained_path, finish_workspace_operation, open_contained_file,
+    PathContainmentError, WorkspaceQuotaManager, WorkspaceVersionConflict, contained_path,
+    finish_workspace_operation, open_contained_file,
     run_workspace_operation, workspace_relative_path,
 )
+from ..bounded_regex import MAX_PATTERN_INPUT, compile_bounded_pattern
 
 _DEFAULT_READ_WINDOW = 250
 _EDIT_MATCH_HINTS = 5
@@ -39,8 +46,8 @@ _READ_CHUNK_BYTES = 64 * 1024
 _READ_OUTPUT_BYTES = 64 * 1024
 _READ_LINE_BYTES = 16 * 1024
 _LINE_END = re.compile(r"[\n\v\f\x1c-\x1e\x85\u2028\u2029]")
-_PAGE_MARKER = re.compile(r"(?:-{5,}|<!--\s*page\s*(\d+)\s*-->)", re.IGNORECASE)
 _MAX_GLOB_RESULTS = 200
+_GREP_TIMEOUT_S = 15.0
 _SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv"})
 
 
@@ -101,18 +108,15 @@ def scan_read_lines(
     line_open = False
     budget_exhausted = False
     marker_candidate = ""
-    page = 1
-    first_page = last_page = None
+    markers = PdfPageMarkers() if track_pages else None
 
     def consume(segment: str, *, newline: bool) -> None:
         nonlocal line_number, line_bytes, clipped, line_open, output_bytes, budget_exhausted
-        nonlocal marker_candidate, page, first_page, last_page
-        if track_pages and line_number <= end:
-            marker_candidate += segment[:max(0, 129 - len(marker_candidate))]
+        nonlocal marker_candidate
+        if markers is not None:
+            marker_candidate += segment[:max(0, MAX_PAGE_MARKER_LINE + 1 - len(marker_candidate))]
             if newline:
-                marker = _PAGE_MARKER.fullmatch(marker_candidate.strip()) if len(marker_candidate) < 129 else None
-                if marker:
-                    page = int(marker[1]) if marker[1] and len(marker[1]) <= 9 else page + 1
+                markers.observe(line_number, marker_candidate)
                 marker_candidate = ""
         if start <= line_number <= end and not budget_exhausted:
             if segment and not clipped:
@@ -131,9 +135,6 @@ def scan_read_lines(
                 else:
                     rows.append(prefix + "".join(fragments) + marker)
                     output_bytes += row_bytes
-                    if first_page is None:
-                        first_page = page
-                    last_page = page
                 fragments.clear()
                 line_bytes = 0
                 clipped = False
@@ -158,7 +159,9 @@ def scan_read_lines(
                 break
     if line_open:
         consume("", newline=True)
-    pages = (first_page, last_page) if track_pages and first_page is not None and last_page is not None else None
+    pages = None
+    if markers is not None and markers.boundaries and rows:
+        pages = (markers.page_at(start), markers.page_at(start + len(rows) - 1))
     return line_number - 1, rows, pages
 
 
@@ -251,19 +254,29 @@ async def tool_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
     ws = WorkspaceQuotaManager(ctx.workspace_root, ctx.max_workspace_bytes)
 
-    def write() -> tuple[bool, str]:
+    def write() -> tuple[bool, str] | None:
         with ws.transaction():
+            raw = _mutation_preimage(ws.root, rel)
+            if not _matches_approval(ctx, raw):
+                return None
+            previous = raw.decode("utf-8") if raw is not None else ""
+            approval = ctx.metadata.get("approved_preimage")
             try:
-                with io.TextIOWrapper(open_contained_file(ws.root, rel), encoding="utf-8") as stream:
-                    previous = stream.read()
-            except FileNotFoundError:
-                ws.write_bytes(rel, encoded)
-                return False, ""
-            ws.write_bytes(rel, encoded)
-            return True, previous
+                ws.write_bytes(rel, encoded, create_only=approval == (False, None),
+                               expected_sha256=approval[1] if approval else None)
+            except WorkspaceVersionConflict:
+                return None
+            except FileExistsError:
+                if raw is None and "approved_preimage" in ctx.metadata:
+                    return None
+                raise
+            return raw is not None, previous
 
     async with ws.async_transaction():
-        existed, previous = await run_workspace_operation(write)
+        written = await run_workspace_operation(write)
+    if written is None:
+        return _mutation_conflict(rel)
+    existed, previous = written
     if workspace_rule_name(rel) is not None:
         ctx.metadata["written_workspace_rule"] = (rel, hashlib.sha256(encoded).hexdigest())
     diff_str = _unified_diff(rel, previous, content)
@@ -305,21 +318,46 @@ def _edit_hint(before: str, old_text: str) -> str:
     return f"\nPossible line window {lo}-{hi}; verify with read before retrying:\n{preview}"
 
 
-def _edit_proposal(root: Path, rel: str, args: dict[str, Any]) -> tuple[ToolOutput, str | None]:
+def _mutation_preimage(root: Path, rel: str) -> bytes | None:
+    try:
+        with open_contained_file(root, rel) as stream:
+            return stream.read()
+    except FileNotFoundError:
+        return None
+
+
+def _preimage_fingerprint(raw: bytes | None) -> tuple[bool, str | None]:
+    return raw is not None, hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
+def _matches_approval(ctx: ToolContext, raw: bytes | None) -> bool:
+    return ("approved_preimage" not in ctx.metadata
+            or ctx.metadata["approved_preimage"] == _preimage_fingerprint(raw))
+
+
+def _mutation_conflict(rel: str) -> ToolOutput:
+    return ToolOutput(
+        content=f"[APPROVAL_VERSION_CONFLICT] {rel}: The approved file version is no longer current. "
+                "No change was written. Read the current file and request a new preview and approval.",
+        is_error=True, error_kind="approval_version_conflict",
+    )
+
+
+def _edit_proposal(before: str, rel: str, args: dict[str, Any]) -> tuple[ToolOutput, str | None]:
     old = _normalize_newlines(args["old_text"])
     new = _normalize_newlines(args["new_text"])
     if old == new:
         return ToolOutput(content=f"[EDIT_NO_CHANGE] {rel}: old_text equals new_text after newline normalization. File was not written."), None
-    with io.TextIOWrapper(open_contained_file(root, rel), encoding="utf-8", newline="") as stream:
-        before = stream.read()
     normalized = _normalize_newlines(before)
     occurrences = normalized.count(old)
     if not occurrences:
+        hint = _edit_hint(normalized, old)
+        status = (f"[EDIT_NOT_FOUND] {rel}: old_text was not found. File was not written. "
+                  "Check indentation, whitespace, and accidentally copied line-number prefixes.")
         return ToolOutput(
-            content=f"[EDIT_NOT_FOUND] {rel}: old_text was not found. File was not written. "
-                    "Check indentation, whitespace, and accidentally copied line-number prefixes."
-                    + _edit_hint(normalized, old),
+            content=status + hint,
             is_error=True, error_kind="edit_not_found",
+            source={"source_kind": "workspace", "path": rel, "runtime_status": status} if hint else {},
         ), None
 
     matches = re.finditer(re.escape(old), normalized)
@@ -360,9 +398,18 @@ async def tool_edit(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
     def edit() -> tuple[ToolOutput, str | None]:
         with ws.transaction():
-            output, after = _edit_proposal(ws.root, rel, args)
+            raw = _mutation_preimage(ws.root, rel)
+            if not _matches_approval(ctx, raw):
+                return _mutation_conflict(rel), None
+            if raw is None:
+                raise FileNotFoundError(rel)
+            output, after = _edit_proposal(raw.decode("utf-8"), rel, args)
             if after is not None:
-                ws.write_bytes(rel, after.encode("utf-8"))
+                approval = ctx.metadata.get("approved_preimage")
+                try:
+                    ws.write_bytes(rel, after.encode("utf-8"), expected_sha256=approval[1] if approval else None)
+                except WorkspaceVersionConflict:
+                    return _mutation_conflict(rel), None
             return output, after
 
     async with ws.async_transaction():
@@ -377,22 +424,28 @@ async def preview_mutation(name: str, args: dict[str, Any], ctx: ToolContext) ->
 
     def preview() -> tuple[ToolOutput | None, dict]:
         try:
+            raw = _mutation_preimage(ctx.workspace_root, rel)
+            exists, digest = _preimage_fingerprint(raw)
+            preview: dict[str, Any] = {"preimage_exists": exists, "preimage_sha256": digest}
+            if raw is None:
+                if name == "write":
+                    return None, {**preview, "previous_content": None}
+                raise FileNotFoundError(rel)
+            before = raw.decode("utf-8")
             if name == "edit":
-                output, after = _edit_proposal(ctx.workspace_root, rel, args)
+                output, after = _edit_proposal(before, rel, args)
                 if after is None:
                     return output, {}
                 diff = output.ui_diff or ""
-                return None, {"preview_diff": diff} if 0 < len(diff) <= 8192 else {}
+                if 0 < len(diff) <= 8192:
+                    preview["preview_diff"] = diff
+                return None, preview
             limit = 4096
-            with io.TextIOWrapper(open_contained_file(ctx.workspace_root, rel), encoding="utf-8", newline="") as stream:
-                before = stream.read(limit + 1)
-            preview = {"previous_content": before[:limit], "previous_truncated": len(before) > limit}
+            preview.update(previous_content=before[:limit], previous_truncated=len(before) > limit)
             if len(before) <= limit and len(args["content"]) <= limit:
                 preview["preview_diff"] = _unified_diff(rel, before, args["content"])
             return None, preview
         except FileNotFoundError:
-            if name == "write":
-                return None, {"previous_content": None}
             return ToolOutput(
                 content=f"[PATH_NOT_FOUND] edit.path: {rel!r}. File was not written. "
                         "Read the parent directory or use glob to locate the file.",
@@ -452,44 +505,96 @@ async def tool_glob(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
 
 def _python_grep_rows(
-    root: Path, target: Path, pattern: str, file_glob: str | None,
-    context_lines: int, limit: int,
-) -> list[tuple[str, int, str, bool]]:
-    regex = re.compile(pattern)
-    files = [target] if target.is_file() else []
-    if not files:
+    root: Path, target: Path, pattern: str, literal: bool, file_glob: str | None,
+    context_lines: int, limit: int, *, stop: threading.Event, deadline: float,
+) -> tuple[list[tuple[str, int, str, bool]], bool]:
+    regex = None if literal else compile_bounded_pattern(pattern)
+
+    def check() -> None:
+        if stop.is_set():
+            raise OperationInterrupted
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+
+    def files():
+        if target.is_file():
+            yield target
+            return
         for parent, directories, names in os.walk(target, followlinks=False):
-            directories[:] = [name for name in directories if name not in _SKIP_DIRS]
-            files.extend(Path(parent) / name for name in names)
+            check()
+            directories[:] = sorted(name for name in directories if name not in _SKIP_DIRS)
+            yield from (Path(parent) / name for name in sorted(names))
+
     rows = []
     count = 0
-    for file in sorted(files, key=lambda path: path.relative_to(root).as_posix()):
+    clipped = False
+    for file in files():
+        check()
         rel = file.relative_to(root).as_posix()
         if file_glob and not (fnmatch.fnmatchcase(file.name, file_glob) or fnmatch.fnmatchcase(rel, file_glob)):
             continue
+        recent: deque[tuple[str, int, str, bool]] = deque(maxlen=context_lines)
+        file_rows: dict[int, tuple[str, int, str, bool]] = {}
+        file_count = 0
+        last_match = -context_lines - 1
         try:
+            if contained_path(root, rel) != file:
+                continue
             with io.TextIOWrapper(open_contained_file(root, rel), encoding="utf-8") as stream:
-                text = stream.read()
+                line_number = 0
+                while True:
+                    check()
+                    piece = stream.readline(MAX_PATTERN_INPUT + 2)
+                    if not piece:
+                        break
+                    line_number += 1
+                    if "\0" in piece:
+                        raise ValueError("binary file")
+                    line = piece.removesuffix("\n")
+                    oversized = len(line) > MAX_PATTERN_INPUT
+                    while not piece.endswith("\n") and len(piece) == MAX_PATTERN_INPUT + 2:
+                        check()
+                        piece = stream.readline(MAX_PATTERN_INPUT + 2)
+                        if "\0" in piece:
+                            raise ValueError("binary file")
+                    clipped |= oversized
+                    matched = not oversized and count + file_count <= limit and (
+                        pattern in line if regex is None else regex.search(line) is not None
+                    )
+                    row = (rel, line_number, line[:MAX_PATTERN_INPUT], matched)
+                    if matched:
+                        file_count += 1
+                        file_rows.update((entry[1], entry) for entry in recent)
+                        last_match = line_number
+                    if line_number - last_match <= context_lines:
+                        file_rows[line_number] = row
+                    recent.append(row)
+                    if count + file_count > limit and line_number - last_match >= context_lines:
+                        break
+        except TimeoutError:
+            raise
         except (OSError, ValueError):
             continue
-        if "\0" in text:
-            continue
-        lines = text.split("\n")
-        if lines[-1] == "":
-            lines.pop()
-        matches = set()
-        visible = set()
-        for index, line in enumerate(lines):
-            if regex.search(line):
-                matches.add(index)
-                visible.update(range(max(0, index - context_lines), min(len(lines), index + context_lines + 1)))
-                count += 1
-                if count > limit:
-                    break
-        rows.extend((rel, index + 1, lines[index], index in matches) for index in sorted(visible))
+        count += file_count
+        rows.extend(file_rows[index] for index in sorted(file_rows))
         if count > limit:
             break
-    return rows
+    return rows, clipped
+
+
+async def _run_python_grep(ctx: ToolContext, *args) -> tuple[list[tuple[str, int, str, bool]], bool]:
+    stop = threading.Event()
+    scan = partial(_python_grep_rows, *args, stop=stop, deadline=time.monotonic() + _GREP_TIMEOUT_S)
+    worker = asyncio.get_running_loop().run_in_executor(None, scan)
+    # The caller can stop waiting even if a filesystem read is still unwinding.
+    worker.add_done_callback(lambda future: None if future.cancelled() else future.exception())
+    try:
+        async with asyncio.timeout(_GREP_TIMEOUT_S):
+            if ctx.interrupt is not None:
+                return await ctx.interrupt.race(asyncio.shield(worker))
+            return await asyncio.shield(worker)
+    finally:
+        stop.set()
 
 
 def _format_grep(
@@ -565,11 +670,27 @@ async def tool_grep(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             argv.extend(["--glob", file_glob])
         argv.extend(["--", pattern, target.relative_to(root).as_posix()])
 
-        async with WorkspaceQuotaManager(root).async_transaction():
-            if contained_path(root, search_rel) != target:
-                raise PathContainmentError("Search path contains a symlink")
-            exit_code, stdout, _, _ = await run_process(argv, cwd=root, stdin=asyncio.subprocess.DEVNULL)
-        if exit_code in (0, 1):
+        try:
+            async with WorkspaceQuotaManager(root).async_transaction():
+                if contained_path(root, search_rel) != target:
+                    raise PathContainmentError("Search path contains a symlink")
+                process = run_process(argv, cwd=root, stdin=asyncio.subprocess.DEVNULL, timeout_s=_GREP_TIMEOUT_S)
+                exit_code, stdout, stderr, timed_out = (
+                    await ctx.interrupt.race(process) if ctx.interrupt is not None else await process
+                )
+        except FileNotFoundError:
+            pass
+        except OperationInterrupted:
+            return ToolOutput(content="Search cancelled.", is_error=True, error_kind="cancelled")
+        except OSError as exc:
+            return ToolOutput(content=f"ripgrep failed to start: {exc}", is_error=True, error_kind="grep_failed")
+        else:
+            if timed_out:
+                return ToolOutput(content="Search timed out. Narrow the search path.", is_error=True, error_kind="timed_out")
+            if exit_code not in (0, 1):
+                detail = stderr.text(windows=os.name == "nt").strip()[:1200]
+                return ToolOutput(content=f"ripgrep exited with status {exit_code}: {detail}",
+                                  is_error=True, error_kind="grep_failed", source={"source_kind": "command_output"})
             captured = stdout.head.rpartition(b"\n")[0] if stdout.omitted else (stdout.head + stdout.tail)
             rows = []
             for raw in captured.splitlines():
@@ -584,11 +705,19 @@ async def tool_grep(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
                                  line.rstrip("\r\n"), message["type"] == "match"))
             return _format_grep(rows, pattern, limit, context_lines, capture_truncated=bool(stdout.omitted))
 
-    rows = await run_workspace_operation(
-        _python_grep_rows, root, target, re.escape(pattern) if literal else pattern, file_glob,
-        context_lines, limit,
-    )
-    return _format_grep(rows, pattern, limit, context_lines)
+    try:
+        rows, clipped = await _run_python_grep(ctx, root, target, pattern, literal, file_glob, context_lines, limit)
+    except OperationInterrupted:
+        return ToolOutput(content="Search cancelled.", is_error=True, error_kind="cancelled")
+    except TimeoutError:
+        return ToolOutput(content="Search timed out. Narrow the search path.", is_error=True, error_kind="timed_out")
+    except ValueError as exc:
+        return ToolOutput(content=f"Fallback search pattern rejected: {exc}. Use fixed_strings=true for literal text.",
+                          is_error=True, error_kind="invalid_arguments")
+    output = _format_grep(rows, pattern, limit, context_lines, capture_truncated=clipped)
+    if clipped:
+        output.content += f"\nFallback search skipped lines longer than {MAX_PATTERN_INPUT} characters."
+    return output
 
 
 HANDLERS = {
