@@ -7,8 +7,11 @@ from pathlib import Path
 from typing import Any
 
 from ...context_engine.skills import DEFAULT_SKILLS_DIR, read_skill_resource, scan_skills
+from ...events import TOOL_RESULT, TURN_ROLLED_BACK
 from ...loop.modes import model_mode_switch_denial
+from ...loop.verification import format_goal_evidence, is_verification_result
 from ...protocols import ToolContext, ToolOutput
+from ...session.projection import _filter_rolled_back
 
 _VALID_TODO_STATUS = frozenset({"pending", "in_progress", "completed"})
 
@@ -66,26 +69,49 @@ async def tool_submit_plan(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
 
 async def tool_complete_goal(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     runtime_ctx = ctx.metadata.get("runtime_context")
-    if runtime_ctx is not None and runtime_ctx.execution_mode != "goal":
+    if runtime_ctx is None or runtime_ctx.execution_mode != "goal":
         raise ValueError("complete_goal requires an active Goal mode")
     summary = str(args["summary"]).strip()
     raw_evidence = args.get("evidence")
     if not summary:
         raise ValueError("complete_goal requires a non-empty summary")
 
-    if not isinstance(raw_evidence, list) or not raw_evidence or any(
-        not isinstance(item, str) or not item.strip() for item in raw_evidence
-    ):
-        return ToolOutput(
-            content="complete_goal requires at least one non-empty evidence string.",
-            is_error=True,
-        )
-
-    evidence = [item.strip() for item in raw_evidence]
+    invalid = ToolOutput(
+        content="Reference a successful verification tool result from this turn by event_seq or tool_call_id. "
+                "Include an observation in each reference. Run a check or inspect the evidence first.",
+        is_error=True, error_kind="invalid_goal_evidence",
+    )
+    if not isinstance(raw_evidence, list) or not raw_evidence or not runtime_ctx.metadata.get("turn_id"):
+        return invalid
+    log = _filter_rolled_back(await runtime_ctx.store.read(
+        runtime_ctx.session_id, include_types=(TOOL_RESULT, TURN_ROLLED_BACK),
+    ))
+    observations = [event for event in log if (
+        event.type == TOOL_RESULT and event.data.get("turn_id") == runtime_ctx.metadata["turn_id"]
+        and is_verification_result(event.data)
+    )]
+    evidence = []
+    for item in raw_evidence:
+        if not isinstance(item, dict) or not isinstance(item.get("observation"), str):
+            return invalid
+        observation = item["observation"].strip()
+        seq, call_id = item.get("event_seq"), item.get("tool_call_id")
+        if (not observation or (seq is None and call_id is None)
+            or ("event_seq" in item and (type(seq) is not int or seq < 0))
+            or ("tool_call_id" in item and (not isinstance(call_id, str) or not call_id.strip()))):
+            return invalid
+        matches = [event for event in observations if (
+            (seq is None or event.seq == seq)
+            and (call_id is None or event.data["tool_call_id"] == call_id)
+        )]
+        if len(matches) != 1:
+            return invalid
+        event = matches[0]
+        evidence.append({"observation": observation, "event_seq": event.seq,
+                         "tool_call_id": event.data["tool_call_id"]})
     ctx.metadata["goal_completion"] = {"summary": summary, "evidence": evidence}
-    ev_block = "\nEvidence:\n" + "\n".join(f"- {e}" for e in evidence)
     return ToolOutput(
-        content=f"Goal completion submitted: {summary}{ev_block}",
+        content=f"Goal completion submitted: {summary}{format_goal_evidence(evidence)}",
         stops_turn=False,
     )
 

@@ -420,9 +420,11 @@ async def check_plan_goal_modes_and_compaction() -> str:
                 LLMResult(content="premature stop", finish_reason="stop"),
                 LLMResult(
                     content="completing",
-                    tool_calls=[LLMToolCall(
-                        "cg", "complete_goal", '{"summary":"shipped","evidence":["verified result"]}',
-                    )],
+                    tool_calls=[
+                        LLMToolCall("checked", "read", '{"path":"x.txt"}'),
+                        LLMToolCall("cg", "complete_goal",
+                                    '{"summary":"shipped","evidence":[{"tool_call_id":"checked","observation":"Read x.txt"}]}'),
+                    ],
                     finish_reason="tool_calls",
                 ),
                 LLMResult(content="Shipped and verified."),

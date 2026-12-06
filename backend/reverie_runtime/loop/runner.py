@@ -159,12 +159,12 @@ async def _invoke_tool(ctx: RuntimeContext, call: LLMToolCall, tool_ctx: ToolCon
         if stop in done:
             stop.result()
             execution.cancel()
-            (result,) = await asyncio.gather(execution, return_exceptions=True)
+            (result,) = await asyncio.shield(asyncio.gather(execution, return_exceptions=True))
             return result if isinstance(result, ToolOutput) else None
         return execution.result()
     finally:
         for task in (execution, stop):
-            if not task.done():
+            if not task.done() and not task.cancelling():
                 task.cancel()
         await asyncio.gather(execution, stop, return_exceptions=True)
 
@@ -284,6 +284,10 @@ async def _admit_tool(ctx: RuntimeContext, hooks: HookBus, call: LLMToolCall) ->
 
     tool_ctx = _make_tool_context(ctx, call)
     permission = ctx.tools.get_permission(call.name)
+    if ctx.metadata.get("subagent_depth") and getattr(ctx.tools, "get_spec", lambda _: None)(call.name) is None:
+        return _Admission(tool_ctx, permission, ExecutionDecision(
+            action="deny", reason=f"Subagent policy denied '{call.name}'. Use the available read-only tools.",
+        ), None)
     preflight = getattr(ctx.tools, "preflight", None)
     error = preflight(call.name, call.arguments, tool_ctx) if preflight else None
     if call.name == "switch_mode":
@@ -321,13 +325,55 @@ async def _timed_tool(
 async def _read_wave(
     ctx: RuntimeContext, calls: list[LLMToolCall], wave: list[int], admitted: dict[int, _Admission],
 ) -> AsyncIterator[tuple[int, ToolOutput | None, int]]:
-    tasks = {
-        index: asyncio.create_task(_timed_tool(ctx, calls[index], admitted.pop(index).context))
-        for index in wave
-    }
+    contexts = {index: admitted.pop(index).context for index in wave}
+    if calls[wave[0]].name == "subagent":
+        from ..tools.builtin.subagent import SubagentBudget, requested_steps, reserve_subagents
+
+        budget = ctx.metadata.get("subagent_budget") or SubagentBudget()
+        steps = [requested_steps(parse_arguments(calls[index].arguments), budget) for index in wave]
+        async with reserve_subagents(ctx, steps, budget) as (ids, error):
+            if error:
+                for index in wave:
+                    yield index, ToolOutput(content=error, is_error=True, error_kind="subagent_budget"), 0
+                return
+            for index, reservation in zip(wave, ids, strict=True):
+                contexts[index].metadata["subagent_reservation"] = reservation
+            group_admission = ctx.metadata.get("subagent_group_admission")
+            if group_admission is not None:
+                try:
+                    async with group_admission() as admit_call:
+                        for context in contexts.values():
+                            context.metadata["subagent_admission"] = admit_call
+                        async with aclosing(_run_wave_tasks(ctx, calls, contexts)) as results:
+                            async for result in results:
+                                yield result
+                except LLMQuotaExceeded as exc:
+                    for index in wave:
+                        yield index, ToolOutput(content=str(exc), is_error=True, error_kind="quota_exceeded"), 0
+                return
+            async with aclosing(_run_wave_tasks(ctx, calls, contexts)) as results:
+                async for result in results:
+                    yield result
+        return
+    async with aclosing(_run_wave_tasks(ctx, calls, contexts)) as results:
+        async for result in results:
+            yield result
+
+
+async def _run_wave_tasks(
+    ctx: RuntimeContext, calls: list[LLMToolCall], contexts: dict[int, ToolContext],
+) -> AsyncIterator[tuple[int, ToolOutput | None, int]]:
+    tasks = {index: asyncio.create_task(_timed_tool(ctx, calls[index], context))
+             for index, context in contexts.items()}
     try:
         for index, task in tasks.items():
-            output, duration_ms = await task
+            try:
+                output, duration_ms = await task
+            except Exception:
+                if calls[index].name != "subagent":
+                    raise
+                output, duration_ms = ToolOutput(content="This subagent could not finish its task.",
+                                                 is_error=True, error_kind="subagent_failed"), 0
             yield index, output, duration_ms
     finally:
         # Deadlines, interruption, and discarded streams all wait for read cleanup.
@@ -358,6 +404,11 @@ def _tool_result(
         result["error_kind"] = output.error_kind
     if output.todos is not None:
         result["todos"] = output.todos
+    if ctx.execution_mode == "goal":
+        from .verification import is_verification_result
+
+        if is_verification_result(result):
+            result["goal_evidence_reference"] = True
     return result
 
 
@@ -384,6 +435,7 @@ async def _execute_tool_calls(
     admitted: dict[int, _Admission] = {}
     settled_through = start_index - 1
     parallel_read = getattr(ctx.tools, "is_parallel_read", lambda _: False)
+    delegation_slots = [slot for slot, call in enumerate(calls) if call.name == "subagent"][:2]
     for index in range(start_index, len(calls)):
         if index <= settled_through:
             continue
@@ -391,6 +443,12 @@ async def _execute_tool_calls(
         if await _is_interrupted(ctx):
             yield ("status", "interrupted")
             return
+        delegation = call.name == "subagent"
+        if delegation and index not in delegation_slots:
+            yield ("event", await _append_yield(ctx, *_not_executed(
+                call, ctx, "Delegate at most two independent read-only tasks per step.",
+            )))
+            continue
 
         fingerprint = _tool_fingerprint(call)
         binding = _CallBinding(batch_seq, step, index, call.id, fingerprint)
@@ -400,13 +458,15 @@ async def _execute_tool_calls(
                 raise ValueError("Approval no longer matches the suspended tool call")
             approval = None
 
-        if not authorized and parallel_read(call.name):
+        if not authorized and (parallel_read(call.name) or delegation):
             wave: list[int] = []
             digests: dict[int, str] = {}
             last, streak = previous, repeats
-            for slot in range(index, min(index + _READ_WAVE_LIMIT, len(calls))):
+            wave_limit = 2 if delegation else _READ_WAVE_LIMIT
+            for slot in range(index, min(index + wave_limit, len(calls))):
                 candidate = calls[slot]
-                if not parallel_read(candidate.name) or await _is_interrupted(ctx):
+                compatible = candidate.name == "subagent" and slot in delegation_slots if delegation else parallel_read(candidate.name)
+                if not compatible or await _is_interrupted(ctx):
                     break
                 digest = _tool_fingerprint(candidate)
                 streak = streak + 1 if digest == last else 1
@@ -417,6 +477,8 @@ async def _execute_tool_calls(
                     admission = admitted[slot] = await _admit_tool(ctx, hooks, candidate)
                 if admission.error is not None or admission.decision.action != "allow":
                     break
+                if delegation:
+                    admission.context.metadata["subagent_batch_seq"] = batch_seq
                 wave.append(slot)
                 digests[slot] = digest
                 last = digest
@@ -425,7 +487,8 @@ async def _execute_tool_calls(
                     (TOOL_CALL, {
                         **_epoch_fields(ctx), "tool_call_id": calls[slot].id,
                         "name": calls[slot].name, "arguments": calls[slot].arguments,
-                        "read_wave_start": index, "read_wave_size": len(wave), "batch_seq": batch_seq,
+                        **({"subagent_wave_size": len(wave)} if delegation else {"read_wave_size": len(wave)}),
+                        "read_wave_start": index, "batch_seq": batch_seq,
                     })
                     for slot in wave
                 ]
@@ -459,6 +522,17 @@ async def _execute_tool_calls(
                     yield ("status", status)
                     return
                 settled_through = wave[-1]
+                contract = ctx.metadata.get("goal_contract")
+                if delegation and isinstance(contract, GoalContract) and contract.max_cost_usd is not None:
+                    progress = await _goal_progress_payload(ctx)
+                    if progress is not None and progress["tripped_breaker"] == "max_cost_usd":
+                        for event in await ctx.store.append_many(ctx.session_id, [
+                            _not_executed(rest, ctx, "Not executed because the Goal cost limit was reached.")
+                            for rest in calls[settled_through + 1:]
+                        ]):
+                            yield ("event", event)
+                        yield ("status", "goal_breaker")
+                        return
                 continue
 
         if not authorized:
@@ -468,6 +542,8 @@ async def _execute_tool_calls(
 
         admission = admitted.pop(index, None) or await _admit_tool(ctx, hooks, call)
         tool_ctx, permission, decision = admission.context, admission.permission, admission.decision
+        if delegation:
+            tool_ctx.metadata["subagent_batch_seq"] = batch_seq
         if await _is_interrupted(ctx):
             yield ("status", "interrupted")
             return
@@ -872,8 +948,9 @@ async def _finish_goal_report(
     finish_reason = report.finish_reason if report is not None else "stop"
     if not text:
         text = f"Goal completion submitted: {completion['summary']}"
-        if completion["evidence"]:
-            text += "\n\nEvidence:\n" + "\n".join(f"- {item}" for item in completion["evidence"])
+        from .verification import format_goal_evidence
+
+        text += format_goal_evidence(completion["evidence"])
         status = "fallback"
         finish_reason = "stop"
     elif finish_reason == "stop":
@@ -1262,6 +1339,7 @@ async def _run_steps(
 
         async def persist_result(result: LLMResult) -> list[SessionEvent]:
             message_data = {
+                **_epoch_fields(ctx),
                 "content": result.content,
                 "reasoning": result.reasoning,
                 "tool_calls": [tc.to_openai_dict() for tc in result.tool_calls]
@@ -1392,6 +1470,10 @@ async def _run_steps(
 
         # Model emitted no tool calls -> evaluate STOP_GUARD.
         stop_decision = await hooks.emit_stop_guard(ctx, step, final_result)
+        if stop_decision.allow_stop and not stop_decision.stop_reason:
+            from .verification import standard_verification_guard
+
+            stop_decision = await standard_verification_guard(ctx, step)
         if stop_decision.stop_reason:
             reason = stop_decision.stop_reason
             if reason == "max_cost_usd":
@@ -1405,6 +1487,13 @@ async def _run_steps(
         if not stop_decision.allow_stop and stop_decision.synthetic_user_prompt:
             ev_step_end = await _append_step_end(ctx, step, stopped=False)
             yield ev_step_end
+            if stop_decision.dedupe_key:
+                yield await _append_yield(ctx, CONTEXT_INJECTED, {
+                    **_epoch_fields(ctx),
+                    **make_context_injected_data("runtime", stop_decision.dedupe_key, stop_decision.synthetic_user_prompt),
+                    "dedupe_key": stop_decision.dedupe_key,
+                })
+                continue
             ev_syn = await _append_yield(
                 ctx,
                 USER_MESSAGE,
@@ -1587,7 +1676,7 @@ def turn_start_entries(
         }))
     entries.append((
         USER_MESSAGE,
-        make_user_message_data(user_text, attachments=attachments, is_synthetic=is_synthetic),
+        {**make_user_message_data(user_text, attachments=attachments, is_synthetic=is_synthetic), **_epoch_fields(ctx)},
     ))
 
     limits = {

@@ -1045,7 +1045,7 @@ async def ui14(b, _):
     ]
     await back.click()
     await b.page.wait_for_url(f"**/{parent}")
-    await b.page.get_by_text(CHILD, exact=True).wait_for()
+    await b.t("user-message-bubble").get_by_text(CHILD, exact=True).wait_for()
     m["returned"] = await context_chip(b)
     labels = {"auto_edit": "自动编辑", "auto_all": "全部自动", "confirm_mutations": "每次确认"}
     expected = []

@@ -187,10 +187,13 @@ async def test_v2_product_refactor_full_gateway_flow(
         LLMResult(
             content="All verified.",
             tool_calls=[
+                LLMToolCall("tc_inspect", "glob", '{"pattern":"*"}'),
                 LLMToolCall(
                     "tc_cg",
                     "complete_goal",
-                    json.dumps({"summary": "Done", "evidence": ["verified"]}),
+                    json.dumps({"summary": "Done", "evidence": [
+                        {"tool_call_id": "tc_inspect", "observation": "Inspected the workspace"},
+                    ]}),
                 )
             ],
             finish_reason="tool_calls",

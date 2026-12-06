@@ -149,7 +149,9 @@ async def test_goal_report_fallback_and_closure(tmp_path, failure):
     }.get(failure, LLMResult(content="must not be requested"))
     model = ScriptedModel(
         batch(
-            call("complete_goal", "done", summary="Verified result", evidence=["test passed"]),
+            call("glob", "inspection", pattern="*"),
+            call("complete_goal", "done", summary="Verified result",
+                 evidence=[{"tool_call_id": "inspection", "observation": "Inspected the workspace listing"}]),
             call("write", "skip", path="never-created", content="x"),
             cost=0.002 if failure == "cost" else 0,
         ),
@@ -169,8 +171,9 @@ async def test_goal_report_fallback_and_closure(tmp_path, failure):
     ]
     assert events[-1].data["stop_reason"] == "goal_completed"
     assert events[-1].data["outcome"] == "completed"
+    checked = next(ev for ev in events if ev.type == TOOL_RESULT and ev.data["tool_call_id"] == "inspection")
     assert next(ev.data["content"] for ev in reversed(events) if ev.type == ASSISTANT_MESSAGE) == (
-        "Goal completion submitted: Verified result\n\nEvidence:\n- test passed"
+        f"Goal completion submitted: Verified result\n\nEvidence:\n- #{checked.seq} (inspection): Inspected the workspace listing"
     )
     assert next(ev for ev in events if ev.type == TOOL_RESULT and ev.data["tool_call_id"] == "skip").data[
         "error_kind"
@@ -247,7 +250,8 @@ async def test_plan_approval_appends_current_scope_and_defers_batch_siblings(tmp
 
 async def test_next_goal_turn_starts_without_prior_completion_or_cost(tmp_path):
     ctx = runtime(tmp_path, ScriptedModel(
-        batch(call("complete_goal", "done", summary="First done", evidence=["Verified output"]), cost=0.5),
+        batch(call("glob", "inspection", pattern="*"), call("complete_goal", "done", summary="First done",
+              evidence=[{"tool_call_id": "inspection", "observation": "Inspected workspace"}]), cost=0.5),
         LLMResult(content="First report.", usage=LLMUsage(prompt_tokens=432)),
         LLMResult(content="Second incomplete."), LLMResult(content="Second incomplete."),
         LLMResult(content="Second incomplete."), LLMResult(content="Second incomplete."),
@@ -449,7 +453,8 @@ async def test_child_usage_hits_parent_goal_budget_and_is_deduplicated(tmp_path)
     ctx = runtime(tmp_path, ScriptedModel(
         batch(
             call("subagent", "delegate", agent_role="reviewer", task="verify"),
-            call("complete_goal", "done", summary="Verified", evidence=["review"]),
+            call("complete_goal", "done", summary="Verified",
+                 evidence=[{"tool_call_id": "delegate", "observation": "Reviewed the work"}]),
             cost=0.01,
         ),
         LLMResult(content="Child conclusion", usage=LLMUsage(cost_usd=0.025)),
@@ -480,7 +485,8 @@ async def test_child_usage_hits_parent_goal_budget_and_is_deduplicated(tmp_path)
 async def test_truncated_goal_report_keeps_partial_text_and_verified_goal(tmp_path):
     text = "Partial description of verified results"
     ctx = runtime(tmp_path, ScriptedModel(
-        batch(call("complete_goal", "done", summary="Verified", evidence=["test passed"])),
+        batch(call("glob", "inspection", pattern="*"), call("complete_goal", "done", summary="Verified",
+              evidence=[{"tool_call_id": "inspection", "observation": "Inspected workspace"}])),
         LLMResult(content=text, finish_reason="length", usage=LLMUsage(prompt_tokens=42)),
     ), execution_mode="goal")
     events = [ev async for ev in run_turn(ctx, "verify")]

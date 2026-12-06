@@ -22,6 +22,7 @@ export interface SessionStatusChangedPayload {
   task_state: SessionTaskState;
   has_unread: boolean;
   updated_at: string;
+  title?: string;
   reason?: string;
 }
 

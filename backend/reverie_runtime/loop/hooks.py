@@ -39,6 +39,7 @@ class StopDecision:
     allow_stop: bool = True
     synthetic_user_prompt: str | None = None
     stop_reason: str | None = None
+    dedupe_key: str | None = None
 
 
 PreTurnHook = Callable[["RuntimeContext", str], Awaitable[list[dict[str, Any]]]]

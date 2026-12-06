@@ -513,6 +513,7 @@ export function projectSessionUiState(
     return currentStep;
   };
 
+  const childSession = activeEvents.some((event) => event.type === EVENT_TYPES.SESSION_START && Boolean(event.data.parent_id));
   for (const ev of activeEvents) {
     switch (ev.type) {
       case EVENT_TYPES.SESSION_START: {
@@ -545,6 +546,7 @@ export function projectSessionUiState(
         }
         const turn: RenderTurn = {
           id: `turn-${ev.seq}`,
+          turnId: ev.data.turn_id,
           userSeq: ev.seq,
           userContent: String(ev.data.content ?? ''),
           userAttachments: Array.isArray(ev.data.attachments) ? ev.data.attachments : [],
@@ -639,6 +641,7 @@ export function projectSessionUiState(
         step.reasoningStreaming = false;
         step.contentStreaming = false;
         step.assistantMessageSeq = ev.seq;
+        step.assistantUsedTools = Boolean(ev.data.tool_calls?.length);
         step.finishReason = ev.data.finish_reason ?? null;
         if (currentTurn) {
           currentTurn.lastAssistantSeq = ev.seq;
@@ -658,7 +661,7 @@ export function projectSessionUiState(
         cumulativeTokens += tt;
         cumulativeCostUsd += cost;
         // Only main-loop step usage reflects the active conversation context waterline.
-        const isMainStepUsage = !ev.data.purpose || ev.data.purpose === 'step';
+        const isMainStepUsage = !ev.data.purpose || ev.data.purpose === 'step' || (childSession && ev.data.purpose === 'subagent');
         if (isMainStepUsage) {
           latestPromptTokens = pt;
           latestCachedTokens = Math.min(ca, pt);
@@ -677,6 +680,7 @@ export function projectSessionUiState(
         const callId = ev.data.tool_call_id;
         const toolName = ev.data.name || 'tool';
         const argsRaw = ev.data.arguments ?? '{}';
+        const waveSize = ev.data.subagent_wave_size ?? ev.data.read_wave_size;
         const item: ToolCallItem = {
           id: callId,
           callSeq: ev.seq,
@@ -685,8 +689,9 @@ export function projectSessionUiState(
           summary: summarizeToolArgs(argsRaw),
           permissionBadge: inferToolPermission(toolName),
           status: 'running',
-          readWave: ev.data.read_wave_size && ev.data.batch_seq !== undefined
-            ? { key: `${ev.data.batch_seq}:${ev.data.read_wave_start}`, size: ev.data.read_wave_size }
+          readWave: waveSize && ev.data.batch_seq !== undefined
+            ? { key: `${ev.data.batch_seq}:${ev.data.read_wave_start}`, size: waveSize,
+                ...(ev.data.subagent_wave_size ? { delegated: true } : {}) }
             : undefined,
           startedAtMs: ev.time_ms,
           endedAtMs: null,
@@ -880,24 +885,37 @@ export function projectSessionUiState(
 
       case EVENT_TYPES.SUBAGENT_START: {
         const childId = ev.data.child_session_id ?? ev.data.subagent_session_id ?? null;
-        const agent = ev.data.agent ?? ev.data.agent_role ?? null;
-        if (lastActiveSubagentCall && childId) {
-          lastActiveSubagentCall.childSessionId = childId;
-          lastActiveSubagentCall.subagentAgent = agent;
+        const target = ev.data.call_id ? toolIndex.get(ev.data.call_id) : lastActiveSubagentCall;
+        if (target && childId) {
+          target.childSessionId = childId;
+          target.subagentAgent = ev.data.agent_label ?? ev.data.agent ?? ev.data.agent_role ?? null;
+          target.subagentRole = ev.data.agent;
+          target.subagentMaxSteps = ev.data.max_steps;
+          target.subagentSteps = 0;
+          target.subagentTokens = 0;
+        }
+        break;
+      }
+
+      case EVENT_TYPES.SUBAGENT_PROGRESS: {
+        const target = toolIndex.get(ev.data.call_id);
+        if (target?.childSessionId === ev.data.child_session_id) {
+          target.subagentSteps = ev.data.steps;
+          target.subagentTokens = ev.data.total_tokens;
         }
         break;
       }
 
       case EVENT_TYPES.SUBAGENT_END: {
         const childId = ev.data.child_session_id ?? ev.data.subagent_session_id ?? null;
-        const agent = ev.data.agent ?? null;
+        const agent = ev.data.agent_label ?? ev.data.agent ?? null;
         const steps = typeof ev.data.steps === 'number' ? ev.data.steps : null;
         const tokens =
           typeof ev.data.usage?.total_tokens === 'number' ? ev.data.usage.total_tokens : null;
-        const target =
+        const target = ev.data.call_id ? toolIndex.get(ev.data.call_id) : (
           (childId
             ? Array.from(toolIndex.values()).find((t) => t.childSessionId === childId)
-            : null) ?? lastActiveSubagentCall;
+            : null) ?? lastActiveSubagentCall);
         if (target) {
           if (childId) target.childSessionId = childId;
           if (agent) target.subagentAgent = agent;
@@ -907,6 +925,7 @@ export function projectSessionUiState(
             ev.data.status ??
             (ev.data.timed_out ? 'timed_out' : ev.data.is_error ? 'error' : 'completed');
           target.subagentTruncated = Boolean(ev.data.truncated);
+          if (typeof ev.data.summary === 'object') target.subagentSummary = ev.data.summary;
         }
         break;
       }

@@ -5,11 +5,13 @@
 import type { ExecutionMode, SessionStatus, ThemePreference, ThinkingEffort } from './api';
 import type {
   EventFilterCategory,
+  GoalEvidenceReference,
   GoalProgressSnapshot,
   InteractionQuestion,
   PlanPhase,
   RagCitation,
   SessionEvent,
+  SubagentSummary,
   TodoItem,
   ToolArtifact,
   ToolSource,
@@ -88,11 +90,14 @@ export interface ToolCallItem {
   previousContent?: string | null;
   previousTruncated?: boolean;
   previewDiff?: string;
-  readWave?: { key: string; size: number };
+  readWave?: { key: string; size: number; delegated?: boolean };
   approvalPermission: string | null;
   resolutionStatus: string | null;
   childSessionId: string | null;
   subagentAgent: string | null;
+  subagentRole?: string;
+  subagentMaxSteps?: number;
+  subagentSummary?: SubagentSummary;
   subagentSteps: number | null;
   subagentTokens: number | null;
   subagentStatus: string | null;
@@ -112,7 +117,7 @@ export interface InteractionQuestionItem {
 export interface GoalCompletionReport {
   seq: number;
   summary: string;
-  evidence: string[];
+  evidence: (GoalEvidenceReference | string)[];
   reportStatus: 'pending' | 'reported' | 'fallback' | 'truncated' | 'incomplete';
 }
 
@@ -125,6 +130,7 @@ export interface AssistantStepBlock {
   content: string;
   contentStreaming: boolean;
   assistantMessageSeq: number | null;
+  assistantUsedTools?: boolean;
   finishReason: string | null;
   toolCalls: ToolCallItem[];
 }

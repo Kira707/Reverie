@@ -58,6 +58,14 @@ export function ToolCallCard({
 
   const firstArtifactPath =
     item.artifacts.find((a) => typeof a.path === 'string' && a.path)?.path ?? null;
+  const role = item.subagentRole === 'explore' ? '探索 · explore'
+    : item.subagentRole === 'review' ? '审查 · review' : item.subagentAgent;
+  const subagentPhase = item.subagentStatus === 'completed' ? '已完成'
+    : item.subagentStatus === 'timed_out' ? '已超时'
+    : item.subagentStatus === 'interrupted' ? '已停止'
+    : item.subagentStatus === 'budget_exhausted' ? '步数用尽'
+    : item.subagentStatus === 'truncated' ? '输出截断'
+    : item.subagentStatus ? '未完成' : '进行中';
 
   return (
     <div
@@ -177,6 +185,23 @@ export function ToolCallCard({
         )}
       </div>
 
+      {role && (
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-3.5 pb-1.5 text-[11.5px] text-[var(--fg-secondary)]">
+          <span className="rounded-full bg-[var(--accent-iris-soft)] px-2 py-0.5 font-medium text-[var(--fg-iris)]">{role}</span>
+          <span>{subagentPhase}</span>
+          {item.subagentSteps !== null && (
+            <span className="tabular-nums">{item.subagentSteps}{item.subagentMaxSteps ? `/${item.subagentMaxSteps}` : ''} 步</span>
+          )}
+          {item.subagentTokens !== null && <span className="tabular-nums">{formatCompactTokens(item.subagentTokens)} tokens</span>}
+        </div>
+      )}
+      {item.subagentSummary?.findings && (
+        <p className={`whitespace-pre-wrap break-words px-3.5 pb-2 text-[12px] text-[var(--fg-secondary)] ${expanded ? '' : 'line-clamp-2'}`}>
+          <span className="font-medium">{item.subagentSummary.complete ? '摘要' : '阶段发现'} · </span>
+          {item.subagentSummary.findings}
+        </p>
+      )}
+
       {/* Expanded Details */}
       {expanded && (
         <div className="space-y-2.5 px-3.5 pb-3 pt-1 text-[12px]">
@@ -185,24 +210,22 @@ export function ToolCallCard({
               等待审批 {approvalWaitLabel}
             </div>
           )}
-          {(item.subagentAgent || item.subagentSteps !== null) && (
-            <div
-              className="flex flex-wrap items-center gap-3 text-[11.5px]"
-              style={{ color: 'var(--fg-secondary)' }}
-            >
-              {item.subagentAgent && <span>子代理：{item.subagentAgent}</span>}
-              {item.subagentSteps !== null && (
-                <span className="tabular-nums">{item.subagentSteps} 步</span>
-              )}
-              {item.subagentTokens !== null && (
-                <span className="tabular-nums">
-                  {formatCompactTokens(item.subagentTokens)} tokens
-                </span>
-              )}
-            </div>
-          )}
-
           {item.uiDiff && <InlineDiffView uiDiff={item.uiDiff} />}
+
+          {Boolean(item.subagentSummary?.references?.length) && (
+            <ul aria-label="子任务证据" className="space-y-0.5">
+              {item.subagentSummary?.references?.map((ref) => (
+                <li key={ref.path} className="break-all text-[var(--fg-secondary)]">
+                  {onOpenFilePreview ? (
+                    <button type="button" className="min-h-6 text-left text-[var(--fg-cobalt)] hover:underline"
+                      onClick={() => onOpenFilePreview(ref.path, ref.start_line ?? undefined, ref.end_line ?? undefined)}>
+                      {ref.path}{ref.start_line ? `:${ref.start_line}` : ''}
+                    </button>
+                  ) : <span>{ref.path}{ref.start_line ? `:${ref.start_line}` : ''}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
 
           {item.citations.length > 0 && (
             <div>

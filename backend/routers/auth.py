@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import Settings
+from backend.core.errors import AuthError
 from backend.core.security import create_access_token, generate_csrf_token
 from backend.models import User
 from backend.routers.deps import (
@@ -116,4 +117,17 @@ async def logout(
 
 @router.get("/me", response_model=UserOut)
 async def me(user: User = Depends(get_current_user)) -> UserOut:
+    return UserOut.model_validate(user)
+
+
+@router.get("/session", response_model=UserOut | None)
+async def auth_session(
+    request: Request, response: Response, db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings_dep),
+) -> UserOut | None:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        user = await get_current_user(request, db, settings)
+    except AuthError:
+        return None
     return UserOut.model_validate(user)

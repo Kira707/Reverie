@@ -110,6 +110,17 @@ export function SlimHeader({
   };
 
   const clampedPct = Math.max(0, Math.min(100, Math.round(waterlinePct)));
+  const parentId = session?.parent_id;
+  const parentNavigation = parentId && onSelectParentSession && (
+    <button type="button" onClick={() => onSelectParentSession(parentId)}
+      className="flex h-8 min-w-0 items-center gap-1.5 rounded-[8px] px-2 text-[12px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
+      title={parentSessionTitle ? `返回父会话 · ${parentSessionTitle}` : '返回父会话'}
+      style={{ color: 'var(--fg-iris)' }}>
+      <ArrowLeft size={13} className="shrink-0" aria-hidden="true" />
+      <span className="shrink-0">返回父会话</span>
+      {parentSessionTitle && <span className="max-w-[120px] truncate text-[var(--fg-secondary)]">{parentSessionTitle}</span>}
+    </button>
+  );
 
   if (isMobile) {
     return (
@@ -129,7 +140,7 @@ export function SlimHeader({
             <Menu size={17} />
           </button>
 
-          {session ? (
+          {parentNavigation || (session ? (
             <div className="flex min-w-0 items-center gap-1.5 text-[13.5px]">
               <span className="max-w-[96px] truncate font-semibold" style={{ color: 'var(--fg-primary)' }}>
                 {project?.name ?? 'Reverie'}
@@ -143,7 +154,7 @@ export function SlimHeader({
             <span className="text-[13.5px] font-medium" style={{ color: 'var(--fg-secondary)' }}>
               {project?.name ?? 'Reverie'}
             </span>
-          )}
+          ))}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -203,19 +214,7 @@ export function SlimHeader({
           </button>
         )}
 
-        {session?.parent_id && onSelectParentSession && (
-          <button
-            type="button"
-            onClick={() => onSelectParentSession(session.parent_id!)}
-            className="flex h-7 shrink-0 items-center gap-1 rounded-[8px] px-2 text-[12px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
-            style={{ color: 'var(--accent-iris-solid)' }}
-          >
-            <ArrowLeft size={13} />
-            <span className="max-w-[120px] truncate">
-              {parentSessionTitle || '返回父会话'}
-            </span>
-          </button>
-        )}
+        {parentNavigation}
 
         {session && (
           <div className="flex min-w-0 items-center gap-2 text-[14px]">

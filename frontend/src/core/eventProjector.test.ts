@@ -332,6 +332,38 @@ describe('eventProjector (pure deterministic projection)', () => {
     expect(subCall?.subagentTokens).toBe(1800);
   });
 
+  it('keeps separately delegated roles, live usage and early results on their own cards', () => {
+    const wave = { batch_seq: 1, read_wave_start: 0, subagent_wave_size: 2 };
+    const state = projectSessionUiState([
+      ev(0, 'user/message', { content: 'Inspect the workspace' }),
+      ev(1, 'tool/call', { name: 'subagent', tool_call_id: 'explore', arguments: '{}', ...wave }),
+      ev(2, 'tool/call', { name: 'subagent', tool_call_id: 'review', arguments: '{}', ...wave }),
+      ev(3, 'subagent/start', { call_id: 'review', child_session_id: 'review-child', agent: 'review' }),
+      ev(4, 'subagent/start', { call_id: 'explore', child_session_id: 'explore-child', agent: 'explore' }),
+      ev(5, 'subagent/progress', { call_id: 'explore', child_session_id: 'explore-child', steps: 1, total_tokens: 420 }),
+      ev(6, 'subagent/end', { call_id: 'review', child_session_id: 'review-child', steps: 2,
+        usage: { total_tokens: 960 }, status: 'completed', summary: { complete: true, findings: 'Checked the boundary.' } }),
+    ]);
+    const [explore, review] = state.turns[0]!.steps[0]!.toolCalls;
+    expect(explore).toMatchObject({ childSessionId: 'explore-child', subagentRole: 'explore',
+      subagentSteps: 1, subagentTokens: 420, subagentStatus: null, readWave: { delegated: true, size: 2 } });
+    expect(review).toMatchObject({ childSessionId: 'review-child', subagentRole: 'review', subagentSteps: 2,
+      subagentTokens: 960, subagentStatus: 'completed', subagentSummary: { findings: 'Checked the boundary.' } });
+  });
+
+  it('keeps the final Goal reply addressable when its report shares the earlier tool step', () => {
+    const state = projectSessionUiState([
+      ev(0, 'user/message', { content: 'Verify the result', turn_id: 'goal-turn' }),
+      ev(1, 'assistant/message', { content: null, tool_calls: [{ id: 'done', name: 'complete_goal' }] }),
+      ev(2, 'tool/call', { name: 'complete_goal', tool_call_id: 'done', arguments: '{}' }),
+      ev(3, 'assistant/message', { content: 'Verified result.', tool_calls: [], finish_reason: 'stop' }),
+      ev(4, 'turn/end', { turn_id: 'goal-turn', stop_reason: 'goal_completed' }),
+    ]);
+    expect(state.turns[0]!.steps[0]).toMatchObject({
+      assistantMessageSeq: 3, assistantUsedTools: false, toolCalls: [expect.objectContaining({ id: 'done' })],
+    });
+  });
+
   it('surfaces ParameterResolver warnings for incompatible model parameters', () => {
     const o3Warnings = resolveModelParamWarnings('o3-mini', {
       temperature: 0.7,

@@ -62,7 +62,7 @@ async def test_upgrade_head_on_sqlite(tmp_path: Path, legacy: bool) -> None:
     await asyncio.to_thread(command.upgrade, config, "head")
     assert await db.schema_is_ready()
     async with db.engine.connect() as conn:
-        assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == "0004_private_memory"
+        assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == "0005_message_feedback"
         if legacy:
             project = await conn.execute(text("SELECT name, kb_generation FROM projects"))
             assert project.one() == ("Existing project", 1)

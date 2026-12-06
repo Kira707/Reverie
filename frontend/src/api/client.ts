@@ -41,6 +41,7 @@ import type {
   MemoryOut,
   MemoryReviewAction,
   MemoryUpdate,
+  MessageFeedbackCreate,
   PresetExtensionCreate,
   PresetExtensionOut,
   PresetExtensionUpdate,
@@ -253,8 +254,12 @@ export async function logoutApi(): Promise<void> {
   }
 }
 
-export function getMeApi(): Promise<UserOut> {
-  return apiFetch<UserOut>('/api/auth/me', { skipUnauthorizedRedirect: true });
+export function getMeApi(): Promise<UserOut | null> {
+  return apiFetch<UserOut | null>('/api/auth/session', { skipUnauthorizedRedirect: true });
+}
+
+export function recordMessageFeedbackApi(sessionId: string, payload: MessageFeedbackCreate): Promise<{ recorded: true }> {
+  return apiFetch(`/api/sessions/${sessionId}/feedback`, { method: 'POST', body: JSON.stringify(payload) });
 }
 
 /* --- Account Profile, Settings, Web Search Probe & Quota API --- */

@@ -16,6 +16,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -84,6 +85,7 @@ class Session(Base):
     )
     forked_at_seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False, default="New Session")
+    title_locked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     mode: Mapped[str] = mapped_column(String(16), nullable=False, default="standard")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="idle")
     approval_mode: Mapped[str | None] = mapped_column(String(24))
@@ -129,3 +131,21 @@ class SessionEventRecord(Base):
     data: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False, default=dict)
 
     session: Mapped[Session] = relationship(back_populates="events")
+
+
+class MessageFeedback(Base):
+    __tablename__ = "message_feedback"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "session_id", "turn_id", "head_seq", name="uq_message_feedback_reply"),
+        Index("ix_message_feedback_session", "session_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    owner_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    session_id: Mapped[uuid.UUID] = mapped_column(GUID(), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False)
+    turn_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    head_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    expectation: Mapped[str] = mapped_column(String(280), nullable=False)
+    trace: Mapped[dict[str, Any]] = mapped_column(JSONBType, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)

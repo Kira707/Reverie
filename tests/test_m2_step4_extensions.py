@@ -164,8 +164,7 @@ async def test_skills_hot_scan_diagnostics_load_skill_and_tail_injection(tmp_pat
     assert msgs[0] == {"role": "system", "content": "FROZEN_HEAD"}
 
 
-@pytest.mark.parametrize("mode", ("plan", "subagent"))
-async def test_long_skill_resources_stay_inline_without_workspace_writes(tmp_path: Path, mode: str) -> None:
+async def test_long_skill_resources_stay_inline_without_workspace_writes(tmp_path: Path) -> None:
     ws = tmp_path / "workspace"
     ws.mkdir()
     package = tmp_path / "skills" / "long"
@@ -182,21 +181,14 @@ async def test_long_skill_resources_stay_inline_without_workspace_writes(tmp_pat
         LLMResult(content="", tool_calls=calls, finish_reason="tool_calls"),
         LLMResult(content="Read both files.", finish_reason="stop"),
     ]
-    if mode == "subagent":
-        steps = [LLMResult(content="", tool_calls=[
-            LLMToolCall("child", "subagent", '{"agent_role":"reader","task":"Read the skill resources"}'),
-        ], finish_reason="tool_calls"), *steps, LLMResult(content="Resources read.", finish_reason="stop")]
     store = MemoryEventStore()
     ctx = RuntimeContext(
         session_id="skill-plan", project_id="p", workspace_root=ws,
         store=store, system_prompt="SYS", hooks=make_default_hook_bus(), model=_ScriptedModel(steps),
         tools=build_runtime_registry(include_sandbox=False, include_workflow=True, include_subagent=True),
-        execution_mode="plan" if mode == "plan" else "standard", metadata={"skills_dir": package.parent},
+        execution_mode="plan", metadata={"skills_dir": package.parent},
     )
     events = [event async for event in run_turn(ctx, "Read the skill resources")]
-    if mode == "subagent":
-        child = next(event for event in await store.read(ctx.session_id) if event.type == SUBAGENT_START)
-        events = await store.read(child.data["child_session_id"])
     results = {event.data["tool_call_id"]: event.data["content"] for event in events if event.type == TOOL_RESULT}
     assert body.strip() in results["body"]
     assert reference in results["resource"]

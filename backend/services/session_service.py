@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.errors import ConflictError, NotFoundError, QuotaError, ValidationError
 from backend.core.redis import CoordinationBackend
-from backend.models import Project, Session, SessionEventRecord, User
+from backend.models import MessageFeedback, Project, Session, SessionEventRecord, User
 from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
 from backend.reverie_runtime.context_engine.managed import ManagedContext, hydrate
 from backend.reverie_runtime.events import (
@@ -34,6 +34,7 @@ from backend.reverie_runtime.events import (
     SESSION_FORKED,
     SESSION_START,
     STEP_START,
+    SUBAGENT_START,
     TURN_END,
     TURN_START,
     TURN_ROLLED_BACK,
@@ -64,6 +65,7 @@ from backend.reverie_runtime.tools.approval import (
     legacy_approval_mode,
 )
 from backend.schemas.auth import QuotaOut
+from backend.schemas.feedback import FeedbackCreate, FeedbackReceipt, RedactedFeedback, RedactedFeedbackPage
 from backend.schemas.sessions import (
     CompactResponse,
     ContextTelemetryOut,
@@ -99,6 +101,11 @@ if TYPE_CHECKING:
 _DISALLOWED_USER_OVERRIDES = frozenset(
     {"temperature", "max_tokens", "max_completion_tokens", "max_output_tokens"}
 )
+_PUBLIC_FEEDBACK_TOOLS = frozenset({
+    "glob", "grep", "read", "write", "edit", "run_command", "run_python", "kb_search", "subagent",
+    "ask_user", "submit_plan", "complete_goal", "switch_mode", "todo_write", "load_skill",
+    "memory_search", "memory_propose", "web_search", "web_fetch",
+})
 _APPROVAL_MODES = get_args(ApprovalMode)
 
 
@@ -225,6 +232,7 @@ class SessionService:
         payload: SessionCreate,
         *,
         project_service: ProjectService | None = None,
+        auto_title: bool | None = None,
     ) -> SessionOut:
         if payload.project_id is None:
             if project_service is None:
@@ -252,6 +260,7 @@ class SessionService:
             project_id=project.id,
             user_id=user_id,
             title=payload.title.strip(),
+            title_locked=("title" in payload.model_fields_set) if auto_title is None else not auto_title,
             mode=payload.mode,
             approval_mode=resolve_approval_mode(
                 payload.approval_mode, None, project.settings_json or {},
@@ -282,6 +291,58 @@ class SessionService:
         if sess is None or sess.user_id != user_id:
             raise NotFoundError("Session not found")
         return sess
+
+    async def record_feedback(
+        self, db: AsyncSession, user_id: uuid.UUID, session_id: uuid.UUID, payload: FeedbackCreate,
+    ) -> FeedbackReceipt:
+        session = await self._lock_owned_session(db, user_id, session_id)
+        if session.active_turn_id == payload.turn_id and session.status in {"running", *WAITING_STATUSES}:
+            raise ConflictError("Wait for the final reply before sending feedback")
+
+        events = _filter_rolled_back(await self._store.read_in_tx(db, str(session_id), include_types=(
+            TURN_START, TURN_END, TURN_ROLLED_BACK, ASSISTANT_MESSAGE, TOOL_CALL, TOOL_RESULT, SUBAGENT_START,
+        )))
+        starts = [event for event in events if event.type == TURN_START]
+        start = next((event for event in starts if event.data.get("turn_id") == payload.turn_id), None)
+        if start is None:
+            raise NotFoundError("Final reply not found")
+        next_start = next((event.seq for event in starts if event.seq > start.seq), None)
+        turn = [event for event in events if event.seq >= start.seq and (next_start is None or event.seq < next_start)]
+        reply = next((event for event in reversed(turn) if event.type == ASSISTANT_MESSAGE), None)
+        if (reply is None or reply.seq != payload.head_seq or reply.data.get("tool_calls")
+            or not str(reply.data.get("content") or "").strip()):
+            raise NotFoundError("Final reply not found")
+
+        mode = next((event.data.get("mode") for event in turn if event.type == TURN_START), None)
+        outcome = next((event.data.get("outcome") for event in reversed(turn) if event.type == TURN_END), None)
+        trace = {
+            "mode": mode if mode in ("standard", "plan", "goal") else "unknown",
+            "outcome": outcome if outcome in ("completed", "blocked", "failed", "interrupted") else "unknown",
+            "tool_calls": sum(event.type == TOOL_CALL for event in turn),
+            "tool_errors": sum(event.type == TOOL_RESULT and bool(event.data.get("is_error")) for event in turn),
+            "delegated_tasks": sum(event.type == SUBAGENT_START for event in turn),
+            "tool_outcomes": [{
+                "tool": event.data["name"] if event.data.get("name") in _PUBLIC_FEEDBACK_TOOLS else "extension",
+                "outcome": "error" if event.data.get("is_error") else "success",
+            } for event in turn if event.type == TOOL_RESULT][:40],
+        }
+        existing = await db.scalar(select(MessageFeedback).where(
+            MessageFeedback.owner_id == user_id, MessageFeedback.session_id == session_id,
+            MessageFeedback.turn_id == payload.turn_id, MessageFeedback.head_seq == payload.head_seq,
+        ))
+        if existing is None:
+            db.add(MessageFeedback(owner_id=user_id, session_id=session_id, **payload.model_dump(), trace=trace))
+            await db.commit()
+        return FeedbackReceipt()
+
+    @staticmethod
+    async def export_redacted_feedback(db: AsyncSession, after: int, limit: int) -> RedactedFeedbackPage:
+        rows = (await db.execute(select(MessageFeedback.id, MessageFeedback.category, MessageFeedback.trace)
+            .where(MessageFeedback.id > after).order_by(MessageFeedback.id).limit(limit + 1))).all()
+        return RedactedFeedbackPage(
+            items=[RedactedFeedback(category=row.category, trace=row.trace) for row in rows[:limit]],
+            next_cursor=rows[limit - 1].id if len(rows) > limit else None,
+        )
 
     async def _lock_owned_session(
         self, db: AsyncSession, user_id: uuid.UUID, session_id: uuid.UUID,
@@ -444,7 +505,11 @@ class SessionService:
     ) -> SessionOut:
         sess = await self._lock_owned_session(db, user_id, session_id)
         if payload.title is not None:
-            sess.title = payload.title.strip()
+            title = payload.title.strip()
+            if not title:
+                raise ValidationError("Title must contain text")
+            sess.title = title
+            sess.title_locked = True
         if payload.is_pinned is not None:
             sess.is_pinned = payload.is_pinned
         if payload.has_unread is not None:
@@ -476,8 +541,11 @@ class SessionService:
             sess.updated_at = _utcnow()
 
         await db.commit()
-        if payload.has_unread is not None and self._bus is not None:
-            await self._bus.session_changed(sess, "read" if not payload.has_unread else "unread")
+        if self._bus is not None:
+            if payload.title is not None:
+                await self._bus.session_changed(sess, "renamed")
+            elif payload.has_unread is not None:
+                await self._bus.session_changed(sess, "read" if not payload.has_unread else "unread")
         steps, tokens = await self._own_metrics(db, sess.id)
         return self._to_session_out(
             sess, step_count=steps, total_tokens=tokens,
@@ -701,8 +769,12 @@ class SessionService:
             sess, step_count=own_steps, total_tokens=own_tokens,
             approval_mode=await self._session_approval_mode(db, sess),
         )
+        parent_title = await db.scalar(select(Session.title).where(
+            Session.id == sess.parent_id, Session.user_id == user_id,
+        )) if sess.parent_id is not None else None
         return SessionDetailOut(
             **details.model_dump(),
+            parent_title=parent_title,
             usage=usage,
             latest_seq=latest_seq,
             goal_progress=goal_progress,
@@ -755,7 +827,14 @@ class SessionService:
         if effort not in ("off", "low", "medium", "high"):
             effort = None
 
-        anchor = latest_main_usage(_filter_rolled_back(log))
+        active_log = _filter_rolled_back(log)
+        anchor = latest_main_usage(active_log)
+        if sess.parent_id is not None:
+            anchor = next((event for event in reversed(active_log) if (
+                event.type == LLM_USAGE and event.data.get("purpose") == "subagent"
+                and not event.data.get("failed") and event.data.get("prompt_tokens")
+                and (anchor is None or event.seq > anchor.seq)
+            )), anchor)
         latest_prompt = int(anchor.data["prompt_tokens"]) if anchor else 0
         latest_cached = int(anchor.data.get("cached_tokens") or 0) if anchor else 0
 
@@ -944,6 +1023,7 @@ class SessionService:
             forked_from_id=source.id,
             forked_at_seq=at_seq,
             title=title,
+            title_locked=True,
             mode=source.mode,
             approval_mode=source.approval_mode,
             status="idle",

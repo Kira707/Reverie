@@ -184,6 +184,7 @@ class EventBus:
                 "v": 1, "session_id": str(session.id), "project_id": str(session.project_id),
                 "op": op, "status": session.status, "task_state": task_state(session),
                 "has_unread": session.has_unread, "updated_at": updated_at.isoformat(), "reason": reason,
+                "title": session.title,
             },
         )
 

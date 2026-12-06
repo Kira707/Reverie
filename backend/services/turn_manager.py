@@ -15,7 +15,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import httpx
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.core.config import Settings
@@ -47,12 +47,15 @@ from backend.reverie_runtime.events import (
     TURN_END,
     TURN_ROLLED_BACK,
     TURN_START,
+    USER_MESSAGE,
     SessionEvent,
+    make_llm_usage_data,
 )
 from backend.reverie_runtime.llm import AnthropicCompatibleAdapter, OpenAICompatibleAdapter
 from backend.reverie_runtime.llm.types import LLMQuotaExceeded
 from backend.reverie_runtime.loop import (
     GoalContract,
+    HookBus,
     InterruptController,
     attach_mode_hooks,
     load_default_system_prompt,
@@ -72,6 +75,7 @@ from backend.reverie_runtime.tools import (
     build_runtime_registry,
 )
 from backend.reverie_runtime.tools.approval import ApprovalMode
+from backend.reverie_runtime.tools.builtin.subagent import resolve_subagent_role, subagent_system_prompt, subagent_tools
 from backend.reverie_runtime.tools.mcp_bridge import mcp_error_code
 from backend.reverie_runtime.tools.memory import register_memory_tools
 from backend.schemas.sessions import ApprovalResolution, ApprovalResolutionPayload, QuestionResolution
@@ -89,6 +93,7 @@ from backend.services.quota_service import QuotaService, ResolvedLLMCredentials
 from backend.services.session_service import (
     execution_is_live, resolve_approval_mode, sanitize_model_overrides,
 )
+from backend.services.session_titles import fallback_title, request_title
 from backend.services.workspace_trust import authored_rule_hash
 
 if TYPE_CHECKING:
@@ -262,6 +267,21 @@ class TurnManager:
                 yield
         except QuotaError as exc:
             raise LLMQuotaExceeded(str(exc)) from exc
+
+    @asynccontextmanager
+    async def admit_subagent_group(self, user_id: uuid.UUID):
+        """Keep other account calls out while the two reserved branches do bounded work."""
+        @asynccontextmanager
+        async def admit_child_call():
+            try:
+                async with self._session_factory() as db:
+                    await self._quota.check_trial_quota(db, user_id)
+            except QuotaError as exc:
+                raise LLMQuotaExceeded(str(exc)) from exc
+            yield
+
+        async with self.admit_platform_call(user_id):
+            yield admit_child_call
 
     async def request_interrupt(self, session_id: str, *, user_id: uuid.UUID | None = None) -> bool:
         async with self._session_factory() as db:
@@ -490,6 +510,7 @@ class TurnManager:
         self, *, user_id: uuid.UUID, project_id: uuid.UUID, parent_session_id: uuid.UUID,
         parent_turn_id: str, parent_lease_epoch: int, parent_lease_token: str,
         guard_parent: Callable[[AsyncSession], Awaitable[None]],
+        model_selection: dict[str, Any],
     ):
         async def _create_child(agent_role: str, title_hint: str) -> str:
             async with self._session_factory() as db:
@@ -503,9 +524,12 @@ class TurnManager:
                     parent_lease_epoch=parent_lease_epoch,
                     parent_lease_token=parent_lease_token,
                     title=f"[{agent_role}] {title_hint[:80]}",
+                    title_locked=True,
                     mode="standard",
                     status="idle",
                     agent_role=agent_role,
+                    approval_mode="confirm_mutations",
+                    model_overrides_json=model_selection,
                 )
                 db.add(child)
                 await db.flush()
@@ -563,6 +587,11 @@ class TurnManager:
                     if sess is None:
                         raise NotFoundError("Session not found")
             cursor = await self._store.last_seq(db, session_id)
+            delegated_session = sess.parent_id is not None or sess.parent_turn_id is not None
+            if delegated_session:
+                mode_override = "standard"
+                approval_override = "confirm_mutations"
+                goal_contract = None
             history_types = None if sess.status in WAITING_STATUSES else (
                 CONFIG_SNAPSHOT, MODE_CHANGED, TURN_START, TURN_ROLLED_BACK,
             )
@@ -572,6 +601,15 @@ class TurnManager:
             original_epoch = sess.lease_epoch
             original_status = sess.status
             original_updated_at = sess.updated_at
+            initial_request = None
+            if not sess.title_locked and not delegated_session:
+                if content and not any(event.type == TURN_START for event in log):
+                    initial_request = content
+                elif decision is not None and sum(event.type == TURN_START for event in log) == 1:
+                    initial_request = next((
+                        event.data.get("content") for event in log
+                        if event.type == USER_MESSAGE and not event.data.get("is_synthetic")
+                    ), None)
             pending = (
                 find_pending_interaction(sid_str, log, active_turn_id=sess.active_turn_id)
                 if sess.status in WAITING_STATUSES else None
@@ -754,18 +792,25 @@ class TurnManager:
                 self._session_factory, self._projects, self._bus, owner_id=user_id,
                 project_id=project_id, session_id=session_id,
             )
-            if user_prefs.get("memory_enabled", True):
+            if delegated_session:
+                registry = subagent_tools(registry, include_kb=include_rag)
+                system_prompt = subagent_system_prompt(resolve_subagent_role(sess.agent_role) or "explore")
+                mcp_configs = []
+                hooks = HookBus()
+                l1_cat = ""
+            else:
+                hooks = make_default_hook_bus()
+            if not delegated_session and user_prefs.get("memory_enabled", True):
                 register_memory_tools(registry, persistent)
 
-            hooks = make_default_hook_bus()
-            context_injector = ContextInjectionEngine(
-                skills_dir=None, skills=resolved_skills, lorebook_entries=lore_entries,
-                tail_skill_catalogue=(
-                    effective_catalogue or "No skills currently enabled."
-                    if effective_catalogue != l1_cat else None
-                ),
-            )
-            hooks.on_pre_turn(context_injector)
+            if not delegated_session:
+                hooks.on_pre_turn(ContextInjectionEngine(
+                    skills_dir=None, skills=resolved_skills, lorebook_entries=lore_entries,
+                    tail_skill_catalogue=(
+                        effective_catalogue or "No skills currently enabled."
+                        if effective_catalogue != l1_cat else None
+                    ),
+                ))
             attach_mode_hooks(hooks, exec_mode, goal_contract=active_goal_contract)
             hooks.on_pre_execute(ApprovalPolicy(approval_mode=approval_mode))
 
@@ -866,6 +911,8 @@ class TurnManager:
             }
             if active_goal_contract is not None:
                 metadata["goal_contract"] = active_goal_contract
+            if delegated_session:
+                metadata = {"approval_mode": "confirm_mutations", "subagent_depth": 1, "auto_compact": False}
 
             async def update_boundary(
                 tx: AsyncSession, locked: Session, events: list[SessionEvent],
@@ -920,13 +967,13 @@ class TurnManager:
                 ),
                 model=adapter,
                 tools=registry,
-                managed_context=persistent.context,
+                managed_context=None if delegated_session else persistent.context,
                 system_prompt=system_prompt,
                 execution_mode=exec_mode,
                 runtime_mode=RuntimeMode.LIVE,
                 max_steps=pref_max_steps,
                 model_overrides=param_overrides,
-                sandbox=self._build_sandbox(project_id),
+                sandbox=None if delegated_session else self._build_sandbox(project_id),
                 retriever=self._rag if include_rag else None,
                 interrupt=interrupt_ctrl,
                 max_workspace_bytes=self._settings.max_workspace_bytes,
@@ -959,7 +1006,11 @@ class TurnManager:
                 user_id=user_id, project_id=project_id, parent_session_id=session_id,
                 parent_turn_id=turn_id, parent_lease_epoch=lease_epoch, parent_lease_token=owner_token,
                 guard_parent=guard_parent,
+                model_selection={"provider_id": creds.provider_id, "model_id": creds.model_id,
+                                 **({"thinking_effort": eff_effort} if eff_effort is not None else {})},
             )
+            if not creds.is_byok:
+                metadata["subagent_group_admission"] = partial(self.admit_subagent_group, user_id)
             await db.rollback()
             project = await self._projects.lock_project(db, project_id)
             self._projects.require_active(project)
@@ -982,6 +1033,8 @@ class TurnManager:
             if eff_effort is not None:
                 merged_overrides["thinking_effort"] = eff_effort
             sess.model_overrides_json = merged_overrides
+            if initial_request and not sess.title_locked and decision is None:
+                sess.title = fallback_title(initial_request)
             sess.status = "running"
             sess.mode = exec_mode
             sess.active_turn_id = turn_id
@@ -1007,13 +1060,34 @@ class TurnManager:
                 await self._quota.record_usage(tx, session_id, data, user_id=user_id, is_byok=creds.is_byok)
                 await tx.commit()
 
+        async def polish_title() -> None:
+            async with asyncio.timeout(6), ctx.admit_llm_call():
+                title, result = await request_title(ctx, initial_request or "")
+                await record_discovery_usage(make_llm_usage_data(
+                    result, model_id=ctx.model.model_id, turn_id=turn_id, purpose="title",
+                ))
+            if title:
+                await self._save_polished_title(session_id, fallback_title(initial_request or ""), title)
+
         handle.anchor_seq = written[-1].seq
         await self._run_background(
             session_id=session_id, ctx=ctx, event_stream=gen, mcp_configs=mcp_configs,
             handle=handle, ready=ready, turn_id=turn_id, cursor=cursor, admitted=sess,
             discovery=partial(persistent.discover, turn_id, record_discovery_usage)
-            if user_prefs.get("memory_enabled", True) and user_prefs.get("memory_auto_suggest", False) else None,
+            if not delegated_session and user_prefs.get("memory_enabled", True) and user_prefs.get("memory_auto_suggest", False) else None,
+            title_polish=polish_title if initial_request and self._settings.session_title_polish else None,
         )
+
+    async def _save_polished_title(self, session_id: uuid.UUID, expected_title: str, title: str) -> None:
+        async with self._session_factory() as db:
+            session = await self._store.lock_session(db, session_id)
+            if session.title_locked or session.title != expected_title or session.lifecycle != "active":
+                return
+            await db.execute(update(Session).where(Session.id == session_id)
+                             .values(title=title, updated_at=Session.updated_at).execution_options(synchronize_session=False))
+            await db.commit()
+            await db.refresh(session, ["title", "updated_at"])
+            await self._bus.session_changed(session, "title_polished")
 
     def _monitor_lease(self, session_id: uuid.UUID, handle: TurnExecution) -> tuple[asyncio.Task, ...]:
         sid = str(session_id)
@@ -1090,6 +1164,7 @@ class TurnManager:
         cursor: int,
         admitted: Session,
         discovery: Callable[[], Awaitable[None]] | None = None,
+        title_polish: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         sid = str(session_id)
         mcp_stack = AsyncExitStack()
@@ -1130,11 +1205,12 @@ class TurnManager:
                             sid, index, config.transport, bridge.stage, code,
                         )
                 async for event in event_stream:
-                    if (discovery is not None and event.type == TURN_END
-                            and event.data.get("outcome") == "completed"):
-                        task = asyncio.create_task(self._discover_memory(discovery))
-                        self._memory_tasks.add(task)
-                        task.add_done_callback(self._memory_tasks.discard)
+                    if event.type == TURN_END and event.data.get("outcome") == "completed":
+                        for operation, purpose in ((discovery, "Memory discovery"), (title_polish, "Session title")):
+                            if operation is not None:
+                                task = asyncio.create_task(self._run_auxiliary(operation, purpose))
+                                self._memory_tasks.add(task)
+                                task.add_done_callback(self._memory_tasks.discard)
         except (ConflictError, NotFoundError):
             handle.lease_lost = True
             handle.interrupt.request("lease_lost")
@@ -1170,12 +1246,12 @@ class TurnManager:
                 _logger.exception("Could not persist turn failure for %s", sid)
 
     @staticmethod
-    async def _discover_memory(discovery: Callable[[], Awaitable[None]]) -> None:
+    async def _run_auxiliary(operation: Callable[[], Awaitable[None]], purpose: str) -> None:
         try:
             async with asyncio.timeout(12):
-                await discovery()
+                await operation()
         except Exception as exc:
-            _logger.info("Memory discovery did not finish (%s)", type(exc).__name__)
+            _logger.info("%s did not finish (%s)", purpose, type(exc).__name__)
 
     async def start_turn(
         self,

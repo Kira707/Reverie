@@ -123,6 +123,7 @@ class GoalProgressOut(BaseModel):
 
 
 class SessionDetailOut(SessionOut):
+    parent_title: str | None = None
     usage: SessionUsageSummary
     latest_seq: int = -1
     goal_progress: GoalProgressOut | None = None

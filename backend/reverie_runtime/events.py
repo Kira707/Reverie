@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from .llm.types import LLMError, LLMResult
 
-UsagePurpose = Literal["step", "compaction", "subagent", "goal_report", "memory_discovery"]
+UsagePurpose = Literal["step", "compaction", "subagent", "goal_report", "memory_discovery", "title"]
 
 # --- 1. Session lifecycle ---
 SESSION_START = "session/start"
@@ -37,6 +37,7 @@ TOOL_CALL = "tool/call"
 TOOL_APPROVAL = "tool/approval"
 TOOL_RESULT = "tool/result"
 SUBAGENT_START = "subagent/start"
+SUBAGENT_PROGRESS = "subagent/progress"
 SUBAGENT_END = "subagent/end"
 
 # --- 5. Context evolution ---
@@ -72,6 +73,7 @@ ALL_EVENT_TYPES: frozenset[str] = frozenset(
         TOOL_APPROVAL,
         TOOL_RESULT,
         SUBAGENT_START,
+        SUBAGENT_PROGRESS,
         SUBAGENT_END,
         CONTEXT_INJECTED,
         COMPACTION_SUMMARY,

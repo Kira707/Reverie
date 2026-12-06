@@ -16,11 +16,17 @@
         "type": "array",
         "minItems": 1,
         "items": {
-          "type": "string",
-          "minLength": 1,
-          "pattern": "\\S"
+          "type": "object",
+          "properties": {
+            "observation": {"type": "string", "minLength": 1, "pattern": "\\S", "maxLength": 1000},
+            "tool_call_id": {"type": "string", "minLength": 1},
+            "event_seq": {"type": "integer", "minimum": 0}
+          },
+          "required": ["observation"],
+          "additionalProperties": false
         },
-        "description": "Concrete verification evidence (file paths, test results, artifacts, or cited lines)."
+        "maxItems": 12,
+        "description": "Each observation must reference an actual successful verification tool result from this turn by tool_call_id or event_seq."
       }
     },
     "required": [

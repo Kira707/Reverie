@@ -160,6 +160,7 @@ async def test_tables_schema_and_constraints() -> None:
         "memory_entries",
         "memory_revisions",
         "memory_proposals",
+        "message_feedback",
     }
     assert tables == expected_tables
 

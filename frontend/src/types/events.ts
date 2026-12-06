@@ -24,6 +24,7 @@ export const EVENT_TYPES = {
   TOOL_APPROVAL: 'tool/approval',
   TOOL_RESULT: 'tool/result',
   SUBAGENT_START: 'subagent/start',
+  SUBAGENT_PROGRESS: 'subagent/progress',
   SUBAGENT_END: 'subagent/end',
   // 5. Context evolution
   CONTEXT_INJECTED: 'context/injected',
@@ -75,7 +76,7 @@ export type EventFilterCategory =
   | 'tool_subagent'
   | 'context_control';
 
-export type UsagePurpose = 'step' | 'compaction' | 'subagent' | 'goal_report' | 'memory_discovery';
+export type UsagePurpose = 'step' | 'compaction' | 'subagent' | 'goal_report' | 'memory_discovery' | 'title';
 
 export interface InteractionQuestion {
   id: string;
@@ -226,6 +227,7 @@ export type UserMessageEvent = SessionEventBase<
     content: string;
     attachments?: UserAttachment[];
     is_synthetic?: boolean;
+    turn_id?: string;
   }
 >;
 
@@ -244,6 +246,7 @@ export type AssistantMessageEvent = SessionEventBase<
     reasoning?: string | null;
     tool_calls?: OpenAIToolCall[];
     finish_reason?: string | null;
+    turn_id?: string;
   }
 >;
 
@@ -277,6 +280,7 @@ export type ToolCallEvent = SessionEventBase<
     batch_seq?: number;
     read_wave_start?: number;
     read_wave_size?: number;
+    subagent_wave_size?: number;
   }
 >;
 
@@ -331,10 +335,25 @@ export type SubagentStartEvent = SessionEventBase<
     subagent_session_id?: string;
     agent?: string;
     agent_role?: string;
+    agent_label?: string;
+    call_id?: string;
+    max_steps?: number;
+    batch_seq?: number | null;
     task?: string;
     [key: string]: unknown;
   }
 >;
+
+export type SubagentProgressEvent = SessionEventBase<
+  typeof EVENT_TYPES.SUBAGENT_PROGRESS,
+  { child_session_id: string; call_id: string; steps: number; total_tokens: number }
+>;
+
+export interface SubagentSummary {
+  findings: string;
+  complete: boolean;
+  references?: { path: string; start_line?: number | null; end_line?: number | null }[];
+}
 
 export type SubagentEndEvent = SessionEventBase<
   typeof EVENT_TYPES.SUBAGENT_END,
@@ -342,6 +361,8 @@ export type SubagentEndEvent = SessionEventBase<
     child_session_id?: string;
     subagent_session_id?: string;
     agent?: string;
+    agent_label?: string;
+    call_id?: string;
     steps?: number;
     timed_out?: boolean;
     status?: string;
@@ -355,7 +376,7 @@ export type SubagentEndEvent = SessionEventBase<
       total_tokens?: number;
       cost_usd?: number;
     };
-    summary?: string;
+    summary?: SubagentSummary | string;
     [key: string]: unknown;
   }
 >;
@@ -456,6 +477,12 @@ export type InteractionConsumedEvent = SessionEventBase<
   }
 >;
 
+export interface GoalEvidenceReference {
+  observation: string;
+  tool_call_id: string;
+  event_seq: number;
+}
+
 export type GoalCompletionEvent = SessionEventBase<
   typeof EVENT_TYPES.GOAL_COMPLETION,
   {
@@ -463,7 +490,7 @@ export type GoalCompletionEvent = SessionEventBase<
     mode_epoch_id?: string | null;
     call_id?: string;
     summary: string;
-    evidence: string[];
+    evidence: (GoalEvidenceReference | string)[];
     report_status: 'pending' | 'reported' | 'fallback' | 'truncated' | 'incomplete';
   }
 >;
@@ -502,6 +529,7 @@ export type SessionEvent =
   | ToolApprovalEvent
   | ToolResultEvent
   | SubagentStartEvent
+  | SubagentProgressEvent
   | SubagentEndEvent
   | ContextInjectedEvent
   | CompactionSummaryEvent
@@ -531,6 +559,7 @@ export const EVENT_CATEGORY_MAP: Record<EventType, EventFilterCategory> = {
   'tool/approval': 'tool_subagent',
   'tool/result': 'tool_subagent',
   'subagent/start': 'tool_subagent',
+  'subagent/progress': 'tool_subagent',
   'subagent/end': 'tool_subagent',
   'context/injected': 'context_control',
   'compaction/summary': 'context_control',

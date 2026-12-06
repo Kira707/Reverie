@@ -719,7 +719,17 @@ export interface ProjectTreeResponse {
   projects: ProjectWithSessionsOut[];
 }
 
+export type FeedbackCategory = 'fact_or_citation' | 'clarification' | 'tool_retry' | 'memory_preference' | 'delivery_quality';
+
+export interface MessageFeedbackCreate {
+  turn_id: string;
+  head_seq: number;
+  category: FeedbackCategory;
+  expectation: string;
+}
+
 export interface SessionDetailOut extends SessionOut {
+  parent_title?: string | null;
   usage: SessionUsageSummary;
   latest_seq: number;
   goal_progress: GoalProgressOut | null;

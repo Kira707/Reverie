@@ -171,6 +171,7 @@ async def test_plan_mode_readonly_lock_and_approval_unlock(tmp_path: Path) -> No
 
 
 async def test_goal_mode_stop_guard_continuation_complete_goal_and_breakers(tmp_path: Path) -> None:
+    (tmp_path / "report.md").write_text("Verified findings", encoding="utf-8")
     store = MemoryEventStore()
     reg = build_runtime_registry(include_sandbox=False, include_workflow=True)
     contract = GoalContract(
@@ -195,11 +196,14 @@ async def test_goal_mode_stop_guard_continuation_complete_goal_and_breakers(tmp_
             LLMResult(
                 content="Verified all criteria.",
                 tool_calls=[
+                    LLMToolCall("report", "read", '{"path":"report.md"}'),
                     LLMToolCall(
                         id="c_done",
                         name="complete_goal",
                         arguments=json.dumps(
-                            {"summary": "Report verified", "evidence": ["report.md:1-10"]}
+                            {"summary": "Report verified", "evidence": [
+                                {"tool_call_id": "report", "observation": "Inspected the report"},
+                            ]}
                         ),
                     )
                 ],

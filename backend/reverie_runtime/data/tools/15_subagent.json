@@ -1,6 +1,6 @@
 {
   "name": "subagent",
-  "description": "Delegate a focused task with a concrete deliverable to an isolated child context. The child shares workspace files and runs with a bounded step budget and no interactive approvals.",
+  "description": "Delegate independent read-only work to explore (locate evidence) or review (audit findings and changes). Issue up to two subagent tool calls together for parallel execution. Children can only inspect workspace files and search the enabled project knowledge base.",
   "permission": "read",
   "stops_turn": false,
   "parameters": {
@@ -8,7 +8,7 @@
     "properties": {
       "agent_role": {
         "type": "string",
-        "description": "Short role name for the child agent (e.g., 'researcher', 'reviewer', 'analyst').",
+        "description": "Use explore for evidence gathering or review for independent scrutiny.",
         "minLength": 1,
         "pattern": "\\S"
       },
@@ -22,7 +22,7 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 12,
-        "description": "Maximum reasoning steps for this subagent (default: 6, capped by parent policy)."
+        "description": "Maximum reasoning steps for this subagent (default: 4, capped by parent policy)."
       }
     },
     "required": [

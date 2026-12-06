@@ -526,7 +526,7 @@ async def test_1m_profile_drives_soft_compaction_and_hysteresis(tmp_path, monkey
 
 
 def test_b21_event_baseline_and_legacy_llm_error() -> None:
-    assert len(ALL_EVENT_TYPES) == 27
+    assert len(ALL_EVENT_TYPES) == 28
     assert {"plan/approved", "interaction/consumed"} <= ALL_EVENT_TYPES
     assert {INTERACTION_QUESTION, INTERACTION_RESOLVED, GOAL_COMPLETION} <= ALL_EVENT_TYPES
     legacy = LLMError("legacy", status_code=502)

@@ -449,9 +449,10 @@ export const useSessionStore = create<SessionState>((set, get) => {
       });
 
       try {
-        const [detail, page] = await Promise.all([
+        const [detail, page, status] = await Promise.all([
           getSessionDetailApi(sessionId),
           getEventsPageApi(sessionId, { limit: 200, conversation_only: false }),
+          getSessionStatusApi(sessionId).catch(() => null),
         ]);
 
         if (get().activeSessionId !== sessionId) return;
@@ -464,7 +465,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
         const providerId = detail.provider_id || defaults.providerId;
         const modelId = detail.model_id || defaults.modelId;
         const effort: ThinkingEffort = detail.thinking_effort ?? defaults.thinkingEffort;
-        const approvalMode: ApprovalMode = detail.approval_mode ?? defaults.approvalMode;
+        const approvalMode: ApprovalMode = status?.approval_mode ?? detail.approval_mode ?? defaults.approvalMode;
 
         const rawOverrides = detail.model_overrides_json ?? {};
         const restoredContract =
@@ -477,6 +478,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
 
         set({
           activeSessionDetail: detail,
+          sessionStatus: status,
           events: mergeSortedEvents([], page.events),
           eventsHasMore: page.has_more,
           eventsNextBefore: page.next_before,
@@ -493,10 +495,9 @@ export const useSessionStore = create<SessionState>((set, get) => {
           void get().markSessionRead(sessionId);
         }
 
-        void get().refreshSessionStatus(sessionId);
         void get().refreshTurnsSummary(sessionId);
 
-        if (detail.status === 'running') {
+        if ((status?.status ?? detail.status) === 'running') {
           const latestSeq =
             page.events.length > 0 ? (page.events[page.events.length - 1]?.seq ?? -1) : -1;
           const controller = new AbortController();
@@ -610,6 +611,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
           ? {
               ...s.activeSessionDetail,
               status: payload.status,
+              title: payload.title ?? s.activeSessionDetail.title,
               task_state: payload.task_state,
               has_unread: payload.has_unread,
               updated_at: payload.updated_at || s.activeSessionDetail.updated_at,

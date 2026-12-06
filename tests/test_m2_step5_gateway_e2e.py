@@ -295,7 +295,9 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
                 LLMToolCall(
                     "g_done",
                     "complete_goal",
-                    json.dumps({"summary": "Verified 94.2% via RAG + subagent", "evidence": ["kb_search"]}),
+                    json.dumps({"summary": "Verified 94.2% via RAG + subagent", "evidence": [
+                        {"tool_call_id": "g_kb", "observation": "The knowledge base reports the measured hit rate"},
+                    ]}),
                 )
             ],
             finish_reason="tool_calls",

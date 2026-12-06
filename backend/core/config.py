@@ -60,6 +60,7 @@ class Settings(BaseSettings):
     default_llm_api_key: str = ""
     default_llm_model: str = "deepseek-chat"
     default_llm_models: list[str] = Field(default_factory=list)
+    session_title_polish: bool = False
 
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
     admin_bootstrap_invite: str = ""

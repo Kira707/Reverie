@@ -298,6 +298,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
             ? {
                 ...item,
                 status: payload.status,
+                title: payload.title ?? item.title,
                 task_state: payload.task_state,
                 has_unread: payload.has_unread,
                 updated_at: payload.updated_at || item.updated_at,

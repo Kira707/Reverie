@@ -69,6 +69,13 @@ def tool_step(name, cost, **arguments):
     )
 
 
+def verified_goal_step(cost):
+    completion = tool_step("complete_goal", cost, summary="Verified", evidence=[
+        {"tool_call_id": "call-glob", "observation": "Inspected the workspace"},
+    ])
+    return replace(completion, tool_calls=[*tool_step("glob", 0, pattern="*").tool_calls, *completion.tool_calls])
+
+
 @asynccontextmanager
 async def gateway(tmp_path, model, *, balance="0.010000", sessions=1):
     db = DatabaseManager.from_url(f"sqlite+aiosqlite:///{(tmp_path / 'r2.sqlite').as_posix()}")
@@ -124,7 +131,7 @@ async def test_platform_quota_blocks_next_physical_call(tmp_path, case, expected
         ]
     elif case == "goal_report":
         mode = "goal"
-        steps = [tool_step("complete_goal", 0.01, summary="Verified", evidence=["fixture"])]
+        steps = [verified_goal_step(0.01)]
     elif case == "l2_denied":
         steps = [LLMError("Upstream context overflow", kind="context_overflow", usage=LLMUsage(cost_usd=0.01))]
     elif case == "retry":
@@ -197,7 +204,7 @@ async def test_platform_admission_serializes_two_sessions_until_usage_commits(tm
 
 
 async def test_cross_turn_goal_contract_and_mode_are_tail_injected(tmp_path):
-    goal = tool_step("complete_goal", 0, summary="Verified", evidence=["fixture"])
+    goal = verified_goal_step(0)
     model = ScriptedModel([goal, LLMResult(content="Report 1"), goal, LLMResult(content="Report 2"),
                            LLMResult(content="Standard reply")])
     turns = [
@@ -234,7 +241,7 @@ async def test_cross_turn_goal_contract_and_mode_are_tail_injected(tmp_path):
 
 @pytest.mark.parametrize("stage", ["model", "goal_report", "transport", "initialize"])
 async def test_interrupt_unblocks_silent_model_or_mcp_and_persists_once(tmp_path, monkeypatch, stage):
-    steps = [tool_step("complete_goal", 0, summary="Verified", evidence=["fixture"])] if stage == "goal_report" else []
+    steps = [verified_goal_step(0)] if stage == "goal_report" else []
     model = ScriptedModel(steps, block_call=2 if stage == "goal_report" else 1)
     async with gateway(tmp_path, model) as (_db, manager, store, user_id, [sid]):
         closed = []

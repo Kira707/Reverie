@@ -21,7 +21,9 @@ from backend.routers.deps import (
     get_quota_service,
     get_session_service,
     get_turn_manager,
+    require_admin,
 )
+from backend.schemas.feedback import FeedbackCreate, FeedbackReceipt, RedactedFeedbackPage
 from backend.schemas.sessions import (
     ApprovalRequest,
     ApprovalResolution,
@@ -45,6 +47,7 @@ from backend.schemas.sessions import (
 from backend.services.project_service import ProjectService
 from backend.services.quota_service import QuotaService
 from backend.services.session_service import SessionService
+from backend.services.session_titles import fallback_title
 from backend.services.turn_manager import TurnManager
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
@@ -54,17 +57,6 @@ _SSE_HEADERS = {
     "Connection": "keep-alive",
     "X-Accel-Buffering": "no",
 }
-
-
-def _derive_quick_title(content: str) -> str:
-    clean = " ".join(content.strip().split())
-    for prefix in ("/plan ", "/goal ", "/standard "):
-        if clean.lower().startswith(prefix):
-            clean = clean[len(prefix) :].strip()
-            break
-    if not clean:
-        return "New Session"
-    return clean[:48] + ("..." if len(clean) > 48 else "")
 
 
 @router.get("", response_model=list[SessionOut])
@@ -106,7 +98,7 @@ async def quick_start_session(
         user.id,
         SessionCreate(
             project_id=payload.project_id,
-            title=payload.title or _derive_quick_title(payload.content),
+            title=payload.title or fallback_title(payload.content),
             mode=payload.mode or "standard",
             preset_id=payload.preset_id,
             provider_id=payload.provider_id,
@@ -115,6 +107,7 @@ async def quick_start_session(
             model_overrides_json=payload.model_overrides or {},
         ),
         project_service=project_service,
+        auto_title=payload.title is None,
     )
     await turn_manager.start_turn(
         user_id=user.id,
@@ -140,6 +133,28 @@ async def quick_start_session(
         media_type="text/event-stream",
         headers=headers,
     )
+
+
+@router.get("/feedback/redacted", response_model=RedactedFeedbackPage)
+async def list_redacted_feedback(
+    after: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    _: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+    session_service: SessionService = Depends(get_session_service),
+) -> RedactedFeedbackPage:
+    return await session_service.export_redacted_feedback(db, after, limit)
+
+
+@router.post("/{session_id}/feedback", response_model=FeedbackReceipt)
+async def record_feedback(
+    session_id: uuid.UUID,
+    payload: FeedbackCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    session_service: SessionService = Depends(get_session_service),
+) -> FeedbackReceipt:
+    return await session_service.record_feedback(db, user.id, session_id, payload)
 
 
 @router.get("/{session_id}", response_model=SessionDetailOut)

@@ -94,13 +94,13 @@ export const useAuthStore = create<AuthState>((set, get) => {
     error: null,
 
     hydrate: async () => {
-      if (get().initialized) return;
+      if (get().initialized || get().loading) return;
       set({ loading: true });
       try {
         const user = await getMeApi();
         syncUserThemePref(user);
         set({ user, initialized: true, loading: false, error: null });
-        await Promise.allSettled([get().refreshQuota(), get().refreshProviders()]);
+        if (user) await Promise.allSettled([get().refreshQuota(), get().refreshProviders()]);
       } catch {
         set({
           user: null,

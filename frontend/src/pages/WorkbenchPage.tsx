@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { subscribeUserEvents } from '@/api/userEvents';
 import { Composer } from '@/components/chat/Composer';
@@ -23,6 +23,7 @@ import type { EdgeAuraState } from '@/types/ui';
 
 export function WorkbenchPage() {
   const navigate = useNavigate();
+  const requestedSession = useRef<string | null>(null);
   const { projectId: routeProjectId, sessionId: routeSessionId } = useParams<{
     projectId?: string;
     sessionId?: string;
@@ -178,17 +179,20 @@ export function WorkbenchPage() {
   }, [authUserId, routeProjectId, fetchProjectTree]);
 
   useEffect(() => {
-    if (activeSessionId && routeSessionId !== activeSessionId &&
+    if (!loadingSession && activeSessionId && routeSessionId !== activeSessionId &&
         useSessionStore.getState().activeSessionId === activeSessionId) {
       const targetProj =
         projectTree.find((p) => p.sessions.some((s) => s.id === activeSessionId))?.id ??
         (activeSessionDetail?.id === activeSessionId ? activeSessionDetail.project_id : activeProjectId);
       if (targetProj) {
-        navigate(`/workbench/${targetProj}/${activeSessionId}`, { replace: true });
+        const replace = requestedSession.current !== activeSessionId;
+        requestedSession.current = null;
+        navigate(`/workbench/${targetProj}/${activeSessionId}`, { replace });
       }
     }
   }, [
     activeSessionId,
+    loadingSession,
     activeSessionDetail?.id,
     activeSessionDetail?.project_id,
     activeProjectId,
@@ -198,31 +202,24 @@ export function WorkbenchPage() {
   ]);
 
   const handleNewSessionWelcome = () => {
+    requestedSession.current = null;
     enterWelcomeMode();
     navigate('/workbench');
   };
 
   const handleSelectSessionObj = (session: SessionOut) => {
     selectProject(session.project_id);
-    void selectSession(session.id);
-    navigate(`/workbench/${session.project_id}/${session.id}`);
+    handleSelectSessionById(session.id);
   };
 
   const handleSelectSessionById = (sessionId: string) => {
-    const found = projectTree.flatMap((p) => p.sessions).find((s) => s.id === sessionId);
-    if (found) {
-      handleSelectSessionObj(found);
-      return;
-    }
+    requestedSession.current = sessionId === routeSessionId ? null : sessionId;
     void selectSession(sessionId);
-    if (activeProjectId) {
-      navigate(`/workbench/${activeProjectId}/${sessionId}`);
-    }
   };
 
   const handleCreateSessionInProject = async (projectId: string) => {
     try {
-      const created = await createSession({ project_id: projectId, title: '新会话', mode: 'standard' });
+      const created = await createSession({ project_id: projectId, mode: 'standard' });
       navigate(`/workbench/${created.project_id}/${created.id}`);
     } catch (err) {
       useUiStore.getState().showToast(err instanceof Error ? err.message : '创建会话失败', 'error');
@@ -263,7 +260,7 @@ export function WorkbenchPage() {
 
   const allSessions = useMemo(() => projectTree.flatMap((p) => p.sessions), [projectTree]);
   const parentSessionTitle = activeSessionDetail?.parent_id
-    ? (allSessions.find((s) => s.id === activeSessionDetail.parent_id)?.title ?? null)
+    ? (allSessions.find((s) => s.id === activeSessionDetail.parent_id)?.title ?? activeSessionDetail.parent_title ?? null)
     : null;
 
   const mergedCitations = useMemo(
@@ -323,6 +320,7 @@ export function WorkbenchPage() {
               passiveMemoryCard={passiveMemory && <MemoryProposalCard key={passiveMemory.id}
                 proposal={passiveMemory} review={memory.review} passive onResolved={requestComposerFocus} />}
               hasActiveSession={Boolean(activeSessionId)}
+              sessionId={activeSessionId}
               streamItems={projected.streamItems}
               todos={projected.todos}
               citationsByChunkId={mergedCitations}

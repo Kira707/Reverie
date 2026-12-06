@@ -24,6 +24,7 @@ import type { CompactionDividerItem, GoalCompletionReport, RenderTurn, StreamIte
 import { AskUserCard } from './AskUserCard';
 import { GoalBanner } from './GoalBanner';
 import { HitlApprovalCard } from './HitlApprovalCard';
+import { MessageFeedback } from './MessageFeedback';
 import { NavigatorRail } from './NavigatorRail';
 import { PlanCard } from './PlanCard';
 import { ReasoningBlock } from './ReasoningBlock';
@@ -61,6 +62,7 @@ interface MessageStreamProps {
   passiveMemoryCard?: React.ReactNode;
   project: ProjectOut | null;
   hasActiveSession: boolean;
+  sessionId?: string | null;
   streamItems: StreamItem[];
   todos: TodoItem[];
   citationsByChunkId: Record<string, RagCitation>;
@@ -174,7 +176,9 @@ function GoalCompletionCard({ report }: { report: GoalCompletionReport }) {
             <ul className="list-disc space-y-1 pl-4 text-[12.5px]" style={{ color: 'var(--fg-secondary)' }}>
               {report.evidence.map((item, idx) => (
                 <li key={idx} className="break-words">
-                  {item}
+                  {typeof item === 'string' ? item : (
+                    <>{item.observation} <span className="tabular-nums text-[var(--fg-muted)]">· 事件 #{item.event_seq}</span></>
+                  )}
                 </li>
               ))}
             </ul>
@@ -303,6 +307,7 @@ function StreamingFeatherMarkdown({
 }
 
 export interface TurnViewProps {
+  sessionId?: string | null;
   turn: RenderTurn;
   isLastUserMessage?: boolean;
   citationsByChunkId: Record<string, RagCitation>;
@@ -326,6 +331,7 @@ export interface TurnViewProps {
 
 export function TurnView({
   turn,
+  sessionId,
   isLastUserMessage = false,
   citationsByChunkId,
   primaryPendingApprovalId = null,
@@ -394,7 +400,9 @@ export function TurnView({
           className="flex items-center gap-1.5 py-0.5 text-[12px]"
           style={{ color: 'var(--fg-muted)' }}
         >
-          <span>已加载上下文：{inj.key || inj.source}</span>
+          <span>{inj.key === 'standard_write_verification'
+            ? '已提醒助手核验本轮改动'
+            : `已加载上下文：${inj.key || inj.source}`}</span>
         </div>
       ))}
 
@@ -421,17 +429,19 @@ export function TurnView({
                     const wave = tc.readWave;
                     if (wave && step.toolCalls[index - 1]?.readWave?.key !== wave.key) {
                       const batch = step.toolCalls.filter((item) => item.readWave?.key === wave.key);
-                      const completed = batch.filter((item) => item.status !== 'running').length;
+                      const completed = batch.filter((item) => item.subagentStatus || item.status !== 'running').length;
                       return (
                         <Fragment key={tc.id}>
                           {turn.isRunning && completed < wave.size && (
                             <div role="status" className="flex items-center gap-1.5 px-2 py-0.5 text-[11.5px]"
                               style={{ color: 'var(--fg-secondary)' }}>
                               <Loader2 size={12} className="animate-rev-spin" aria-hidden="true" />
-                              并行读取 <span className="tabular-nums">{completed}/{wave.size}</span>
+                              {wave.delegated ? '正在并行探索' : '并行读取'}
+                              <span className="tabular-nums">{completed}/{wave.size}{wave.delegated ? ' 完成' : ''}</span>
                             </div>
                           )}
-                          <ToolCallCard item={tc} onOpenFilePreview={onOpenFilePreview} />
+                          <ToolCallCard item={tc} onOpenFilePreview={onOpenFilePreview}
+                            onOpenSubagentSession={onOpenSubagentSession} />
                         </Fragment>
                       );
                     }
@@ -550,6 +560,9 @@ export function TurnView({
                         <ThumbsDown size={14} strokeWidth={1.7} />
                       </button>
 
+                      {sessionId && turn.turnId && step.assistantMessageSeq !== null && !step.assistantUsedTools && (
+                        <MessageFeedback sessionId={sessionId} turnId={turn.turnId} headSeq={step.assistantMessageSeq} />
+                      )}
                       <span className="tabular-nums ml-1.5 text-[12px]" style={{ color: 'var(--fg-muted)' }}>
                         {formatRelativeTime(turn.userTimeMs, true)}
                       </span>
@@ -642,6 +655,7 @@ export function TurnView({
 }
 
 export function MessageStream({
+  sessionId,
   passiveMemoryCard,
   hasActiveSession,
   streamItems,
@@ -967,6 +981,7 @@ export function MessageStream({
                     <TurnView
                       key={item.turn.id}
                       turn={item.turn}
+                      sessionId={sessionId}
                       isLastUserMessage={item.turn.userSeq === lastNonSyntheticUserSeq}
                       citationsByChunkId={citationsByChunkId}
                       primaryPendingApprovalId={primaryPendingApprovalId}

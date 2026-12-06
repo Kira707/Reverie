@@ -509,6 +509,8 @@ def _project(
                 external = provenance is not None and provenance["source_kind"] != "runtime"
                 if external and spotlight_enabled:
                     tool_content = spotlight(tool_content, provenance)
+                if res_ev is not None and res_ev.data.get("goal_evidence_reference"):
+                    tool_content = f"[Verification result event_seq={res_ev.seq}]\n{tool_content}"
 
                 messages.append(
                     {
