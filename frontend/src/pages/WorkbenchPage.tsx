@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { subscribeUserEvents } from '@/api/userEvents';
 import { Composer } from '@/components/chat/Composer';
@@ -163,10 +163,16 @@ export function WorkbenchPage() {
 
   useEffect(() => {
     if (routeSessionId) {
+      if (requestedSession.current && requestedSession.current !== routeSessionId) {
+        return;
+      }
+      if (requestedSession.current === routeSessionId) {
+        requestedSession.current = null;
+      }
       if (useSessionStore.getState().activeSessionId !== routeSessionId) {
         void selectSession(routeSessionId);
       }
-    } else if (useSessionStore.getState().activeSessionId !== null) {
+    } else if (useSessionStore.getState().activeSessionId !== null && !requestedSession.current) {
       enterWelcomeMode();
     }
   }, [routeSessionId, enterWelcomeMode, selectSession]);
@@ -209,10 +215,19 @@ export function WorkbenchPage() {
 
   const handleSelectSessionObj = (session: SessionOut) => {
     selectProject(session.project_id);
-    handleSelectSessionById(session.id);
+    requestedSession.current = session.id === routeSessionId ? null : session.id;
+    void selectSession(session.id);
+    if (routeProjectId !== session.project_id || routeSessionId !== session.id) {
+      navigate(`/workbench/${session.project_id}/${session.id}`);
+    }
   };
 
   const handleSelectSessionById = (sessionId: string) => {
+    const found = projectTree.flatMap((p) => p.sessions).find((s) => s.id === sessionId);
+    if (found) {
+      handleSelectSessionObj(found);
+      return;
+    }
     requestedSession.current = sessionId === routeSessionId ? null : sessionId;
     void selectSession(sessionId);
   };
@@ -246,6 +261,12 @@ export function WorkbenchPage() {
     projectTree[0] ??
     null;
   const workspaceProjectId = routeProjectId ?? activeProject?.id ?? null;
+  const handleOpenFilePreview = useCallback(
+    (path: string, start?: number, end?: number) => {
+      openFileTab(path, start, end, workspaceProjectId);
+    },
+    [openFileTab, workspaceProjectId],
+  );
   const memory = useMemory(workspaceProjectId, memoryRevision);
   const memoryEnabled = useAuthStore((s) => s.user?.preferences?.memory_enabled ?? true);
   const latestTurnId = projected.turns.at(-1)?.turnId;
@@ -349,7 +370,7 @@ export function WorkbenchPage() {
               }
               onPlanRequestModify={handlePlanRequestModify}
               onOpenSubagentSession={handleSelectSessionById}
-              onOpenFilePreview={(path, start, end) => openFileTab(path, start, end, workspaceProjectId)}
+              onOpenFilePreview={handleOpenFilePreview}
             />
 
             <Composer

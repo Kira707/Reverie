@@ -500,7 +500,10 @@ export function LeftSidebar({
                             key={session.id}
                             data-testid={`session-item-${session.id}`}
                             data-task-state={session.task_state}
-                            className="group/sess relative flex items-center gap-2 rounded-[9px] px-2.5 py-1.5 transition-colors"
+                            onClick={() => {
+                              if (!isRenamingSess) onSelectSession(session);
+                            }}
+                            className="group/sess relative flex cursor-pointer items-center gap-2 rounded-[9px] px-2.5 py-1.5 transition-colors"
                             style={{
                               backgroundColor: isActive ? 'var(--bg-active)' : 'transparent',
                             }}
@@ -517,7 +520,10 @@ export function LeftSidebar({
                           >
                             <button
                               type="button"
-                              onClick={() => onSelectSession(session)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (!isRenamingSess) onSelectSession(session);
+                              }}
                               className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                             >
                               {session.is_pinned && (

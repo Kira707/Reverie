@@ -1,4 +1,4 @@
-import { Children, cloneElement, isValidElement, useMemo, type ReactNode } from 'react';
+import { Children, cloneElement, isValidElement, useMemo, useRef, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { parseRagRefTokens } from '@/core/parsers';
@@ -97,6 +97,9 @@ export function SafeMarkdown({
   citationsByChunkId = {},
   onJumpToCitation,
 }: SafeMarkdownProps) {
+  const latestRef = useRef({ citationsByChunkId, onJumpToCitation, isStreaming });
+  latestRef.current = { citationsByChunkId, onJumpToCitation, isStreaming };
+
   const components = useMemo<Components>(
     () => ({
       a: ({ href, children }) => {
@@ -110,18 +113,22 @@ export function SafeMarkdown({
           </a>
         );
       },
-      p: ({ children }) => (
-        <p>{hydrateRagRefs(children, citationsByChunkId, onJumpToCitation)}</p>
-      ),
-      li: ({ children }) => (
-        <li>{hydrateRagRefs(children, citationsByChunkId, onJumpToCitation)}</li>
-      ),
-      blockquote: ({ children }) => (
-        <blockquote>{hydrateRagRefs(children, citationsByChunkId, onJumpToCitation)}</blockquote>
-      ),
-      td: ({ children }) => (
-        <td>{hydrateRagRefs(children, citationsByChunkId, onJumpToCitation)}</td>
-      ),
+      p: ({ children }) => {
+        const { citationsByChunkId: cites, onJumpToCitation: jump } = latestRef.current;
+        return <p>{hydrateRagRefs(children, cites, jump)}</p>;
+      },
+      li: ({ children }) => {
+        const { citationsByChunkId: cites, onJumpToCitation: jump } = latestRef.current;
+        return <li>{hydrateRagRefs(children, cites, jump)}</li>;
+      },
+      blockquote: ({ children }) => {
+        const { citationsByChunkId: cites, onJumpToCitation: jump } = latestRef.current;
+        return <blockquote>{hydrateRagRefs(children, cites, jump)}</blockquote>;
+      },
+      td: ({ children }) => {
+        const { citationsByChunkId: cites, onJumpToCitation: jump } = latestRef.current;
+        return <td>{hydrateRagRefs(children, cites, jump)}</td>;
+      },
       table: ({ children }) => (
         <div
           className="rev-scroll rev-markdown-table my-2.5 w-full max-w-full overflow-x-auto"
@@ -141,12 +148,12 @@ export function SafeMarkdown({
           <CollapsibleCodeBlock
             code={payload.code}
             language={payload.language}
-            isStreaming={isStreaming}
+            isStreaming={latestRef.current.isStreaming}
           />
         );
       },
     }),
-    [citationsByChunkId, onJumpToCitation, isStreaming],
+    [],
   );
 
   return (
