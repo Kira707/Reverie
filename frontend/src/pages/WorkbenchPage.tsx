@@ -235,6 +235,7 @@ export function WorkbenchPage() {
   const handleCreateSessionInProject = async (projectId: string) => {
     try {
       const created = await createSession({ project_id: projectId, mode: 'standard' });
+      useUiStore.getState().setMode('standard');
       navigate(`/workbench/${created.project_id}/${created.id}`);
     } catch (err) {
       useUiStore.getState().showToast(err instanceof Error ? err.message : '创建会话失败', 'error');
