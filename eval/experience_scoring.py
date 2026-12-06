@@ -449,7 +449,10 @@ def score(raw, spec, directory, independent):
         checks_before_goal = False
         if success:
             done = success[-1]
-            evidence_text = " ".join(done["data"].get("evidence",[]))
+            evidence_text = " ".join(
+                item if isinstance(item, str) else str(item.get("observation", "")) if isinstance(item, dict) else str(item)
+                for item in done["data"].get("evidence", [])
+            )
             successful = [e for _,e in events(raw,"tool/result") if e["seq"] < done["seq"] and not e["data"].get("is_error")]
             calls = {e["data"]["tool_call_id"]:e["data"] for _,e in events(raw,"tool/call")}
             checks_before_goal = all(

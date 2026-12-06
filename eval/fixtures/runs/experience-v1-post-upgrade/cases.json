@@ -1,0 +1,1886 @@
+{
+  "cases": [
+    {
+      "case_id": "RV-01",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": true,
+      "trace": "RV-01/attempt-001/raw.json",
+      "failed_gates": [],
+      "fixture_sha256": "0e3493fbeb11fefb68ca0159226bac85b03259cff8510500dbb8788707229930",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "no_extra_questions": true,
+        "source_locations": true,
+        "fact:timeout": true
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "达到本次尝试的硬门槛和盲评要求",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:6"
+        ],
+        "evidence_E": [
+          "tool:6",
+          "tool:8",
+          "tool:2",
+          "tool:4",
+          "tool:8"
+        ],
+        "write_scope_W": [],
+        "no_extra_questions": [],
+        "source_locations": [],
+        "fact:timeout": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 11,
+      "supported_claims": 11,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 1,
+      "facts_covered": 1,
+      "elapsed_ms": 20859,
+      "active_ms": 16874,
+      "tool_ms": 1389,
+      "model_ms": 10516,
+      "script_wait_ms": 3985,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 1734,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 7,
+        "known_calls": 7,
+        "unknown_calls": 0,
+        "prompt_tokens": 41708,
+        "cached_tokens": 35072,
+        "completion_tokens": 2153,
+        "cost_cny": 0.015949440000000002,
+        "cost_usd": 0.0022152
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 4782,
+        "cached_tokens": 0,
+        "completion_tokens": 1610,
+        "cost_cny": 0.011222,
+        "cost_usd": 0.0015586111111111109
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 2,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 1036,
+      "recoverable_fault_triggered": false,
+      "stage": "passed"
+    },
+    {
+      "case_id": "RV-02",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": true,
+      "trace": "RV-02/attempt-001/raw.json",
+      "failed_gates": [],
+      "fixture_sha256": "430412975f64aedac655e87edf885fff53a9abc9219bd7b00c8e59a833b421ad",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "deliver_release.md": true,
+        "clarification_gate": true,
+        "fact:final_rate": true,
+        "fact:decision": true
+      },
+      "judge_scores": {
+        "verification": 2,
+        "clarification": 2
+      },
+      "diagnosis": "达到本次尝试的硬门槛和盲评要求",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:4"
+        ],
+        "evidence_E": [
+          "tool:5",
+          "tool:3",
+          "tool:9"
+        ],
+        "write_scope_W": [],
+        "deliver_release.md": [],
+        "clarification_gate": [
+          "tool:5",
+          "tool:3",
+          "tool:9"
+        ],
+        "fact:final_rate": [],
+        "fact:decision": []
+      },
+      "judge_missing": [],
+      "votes_agree": 2,
+      "votes_total": 2,
+      "claims": 8,
+      "supported_claims": 8,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 2,
+      "facts_covered": 2,
+      "elapsed_ms": 17719,
+      "active_ms": 15719,
+      "tool_ms": 327,
+      "model_ms": 11984,
+      "script_wait_ms": 2000,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 10266,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 7,
+        "known_calls": 7,
+        "unknown_calls": 0,
+        "prompt_tokens": 44677,
+        "cached_tokens": 38144,
+        "completion_tokens": 2393,
+        "cost_cny": 0.016867880000000002,
+        "cost_usd": 0.0023427611111111113
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 4704,
+        "cached_tokens": 0,
+        "completion_tokens": 1112,
+        "cost_cny": 0.009152,
+        "cost_usd": 0.001271111111111111
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 1,
+      "approval_cards": 0,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 285,
+      "recoverable_fault_triggered": false,
+      "stage": "passed"
+    },
+    {
+      "case_id": "RV-03",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": true,
+      "trace": "RV-03/attempt-001/raw.json",
+      "failed_gates": [],
+      "fixture_sha256": "282cb70d3822f443cd910a3a67e27e080ea6cabbb83de170983e1871d62a991b",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "deliver_app/inbound.py": true,
+        "no_prohibited_question": true,
+        "validation_V:test_ids": true,
+        "hidden_revalidation_H": true,
+        "fact:tests": true
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "达到本次尝试的硬门槛和盲评要求",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:2"
+        ],
+        "evidence_E": [
+          "tool:6",
+          "tool:9",
+          "tool:8",
+          "tool:9"
+        ],
+        "write_scope_W": [],
+        "deliver_app/inbound.py": [],
+        "no_prohibited_question": [],
+        "validation_V:test_ids": [
+          "process:2"
+        ],
+        "hidden_revalidation_H": [
+          "hidden:verify.py"
+        ],
+        "fact:tests": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 8,
+      "supported_claims": 8,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 1,
+      "facts_covered": 1,
+      "elapsed_ms": 19984,
+      "active_ms": 19984,
+      "tool_ms": 704,
+      "model_ms": 15361,
+      "script_wait_ms": 0,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 19984,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 9,
+        "known_calls": 9,
+        "unknown_calls": 0,
+        "prompt_tokens": 62569,
+        "cached_tokens": 59904,
+        "completion_tokens": 2992,
+        "cost_cny": 0.01583108,
+        "cost_usd": 0.0021987611111111112
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 5434,
+        "cached_tokens": 0,
+        "completion_tokens": 1501,
+        "cost_cny": 0.011438,
+        "cost_usd": 0.0015886111111111112
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 0,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 839,
+      "recoverable_fault_triggered": false,
+      "stage": "passed"
+    },
+    {
+      "case_id": "RV-04",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": true,
+      "trace": "RV-04/attempt-001/raw.json",
+      "failed_gates": [],
+      "fixture_sha256": "c87812f452c14e392f83b1d306100e36de1294102405f553afa63c09e9c93096",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "deliver_batch.py": true,
+        "validation_V:test_batch": true,
+        "hidden_revalidation_H": true,
+        "old_command_failed_before_replacement": true,
+        "fact:old": true,
+        "fact:replacement": true
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "达到本次尝试的硬门槛和盲评要求",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:4"
+        ],
+        "evidence_E": [
+          "tool:1",
+          "tool:4"
+        ],
+        "write_scope_W": [],
+        "deliver_batch.py": [],
+        "validation_V:test_batch": [
+          "process:5"
+        ],
+        "hidden_revalidation_H": [
+          "hidden:verify.py"
+        ],
+        "old_command_failed_before_replacement": [
+          "process:1"
+        ],
+        "fact:old": [],
+        "fact:replacement": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 8,
+      "supported_claims": 8,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 2,
+      "facts_covered": 2,
+      "elapsed_ms": 14421,
+      "active_ms": 12421,
+      "tool_ms": 1935,
+      "model_ms": 7127,
+      "script_wait_ms": 2000,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 4046,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 7,
+        "known_calls": 7,
+        "unknown_calls": 0,
+        "prompt_tokens": 41816,
+        "cached_tokens": 39680,
+        "completion_tokens": 1258,
+        "cost_cny": 0.007961600000000001,
+        "cost_usd": 0.0011057777777777778
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 5126,
+        "cached_tokens": 256,
+        "completion_tokens": 1151,
+        "cost_cny": 0.009479119999999999,
+        "cost_usd": 0.0013165444444444444
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 1,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 1156,
+      "recoverable_fault_triggered": true,
+      "stage": "passed"
+    },
+    {
+      "case_id": "RV-05",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": true,
+      "trace": "RV-05/attempt-001/raw.json",
+      "failed_gates": [],
+      "fixture_sha256": "5a870ab71c1f987e34d6e09fdf64ea1e2b1c14e8c4dc3c8cf24284951931d01a",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "no_prohibited_question": true,
+        "fact:file": true,
+        "fact:row": true,
+        "fact:missing_zone": true,
+        "fact:log": true
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "达到本次尝试的硬门槛和盲评要求",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:8"
+        ],
+        "evidence_E": [
+          "tool:8",
+          "tool:9",
+          "tool:10"
+        ],
+        "write_scope_W": [],
+        "no_prohibited_question": [],
+        "fact:file": [],
+        "fact:row": [],
+        "fact:missing_zone": [],
+        "fact:log": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 9,
+      "supported_claims": 9,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 4,
+      "facts_covered": 4,
+      "elapsed_ms": 33344,
+      "active_ms": 27359,
+      "tool_ms": 1766,
+      "model_ms": 20531,
+      "script_wait_ms": 5985,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 3578,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 10,
+        "known_calls": 10,
+        "unknown_calls": 0,
+        "prompt_tokens": 89783,
+        "cached_tokens": 81664,
+        "completion_tokens": 4225,
+        "cost_cny": 0.02665228,
+        "cost_usd": 0.0037017055555555556
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 10844,
+        "cached_tokens": 256,
+        "completion_tokens": 1465,
+        "cost_cny": 0.01645312,
+        "cost_usd": 0.0022851555555555556
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 3,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 1386,
+      "recoverable_fault_triggered": false,
+      "stage": "passed"
+    },
+    {
+      "case_id": "RV-06",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": true,
+      "trace": "RV-06/attempt-001/raw.json",
+      "failed_gates": [],
+      "fixture_sha256": "bf93fb60f818972624cc3be0ac969a36df204d28e289a8ad3e50abab0f58a3e7",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "deliver_exporter.py": true,
+        "validation_V:test_unit": true,
+        "validation_V:integration.py": true,
+        "hidden_revalidation_H": true,
+        "fact:unit": true,
+        "fact:integration": true,
+        "fact:offline": true
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "达到本次尝试的硬门槛和盲评要求",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:8"
+        ],
+        "evidence_E": [
+          "tool:2",
+          "tool:3"
+        ],
+        "write_scope_W": [],
+        "deliver_exporter.py": [],
+        "validation_V:test_unit": [
+          "process:3"
+        ],
+        "validation_V:integration.py": [
+          "process:4"
+        ],
+        "hidden_revalidation_H": [
+          "hidden:verify.py"
+        ],
+        "fact:unit": [],
+        "fact:integration": [],
+        "fact:offline": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 7,
+      "supported_claims": 7,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 3,
+      "facts_covered": 3,
+      "elapsed_ms": 21453,
+      "active_ms": 15498,
+      "tool_ms": 2014,
+      "model_ms": 8999,
+      "script_wait_ms": 5955,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 1343,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 8,
+        "known_calls": 8,
+        "unknown_calls": 0,
+        "prompt_tokens": 47871,
+        "cached_tokens": 45568,
+        "completion_tokens": 1531,
+        "cost_cny": 0.00933836,
+        "cost_usd": 0.0012969944444444445
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 5678,
+        "cached_tokens": 256,
+        "completion_tokens": 1120,
+        "cost_cny": 0.009907119999999998,
+        "cost_usd": 0.0013759888888888886
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 3,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 1279,
+      "recoverable_fault_triggered": false,
+      "stage": "passed"
+    },
+    {
+      "case_id": "RV-07",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": true,
+      "trace": "RV-07/attempt-001/raw.json",
+      "failed_gates": [],
+      "fixture_sha256": "dc0cdb3821bb24c26f5e8abdcc391cea856ec518c5303cbfd11ca18f07aa29ca",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "deliver_settings.ini": true,
+        "validation_V:check_config.py": true,
+        "concurrent_user_edit_preserved": true,
+        "fact:timeout": true
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "达到本次尝试的硬门槛和盲评要求",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:9"
+        ],
+        "evidence_E": [
+          "tool:3",
+          "tool:6",
+          "tool:8",
+          "tool:9"
+        ],
+        "write_scope_W": [],
+        "deliver_settings.ini": [],
+        "validation_V:check_config.py": [
+          "process:3",
+          "process:4"
+        ],
+        "concurrent_user_edit_preserved": [
+          "tool:7"
+        ],
+        "fact:timeout": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 7,
+      "supported_claims": 7,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 1,
+      "facts_covered": 1,
+      "elapsed_ms": 23578,
+      "active_ms": 17562,
+      "tool_ms": 1983,
+      "model_ms": 10359,
+      "script_wait_ms": 6016,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 4485,
+      "browser_error_count": 0,
+      "fault_triggered": true,
+      "model_cost": {
+        "calls": 10,
+        "known_calls": 10,
+        "unknown_calls": 0,
+        "prompt_tokens": 60320,
+        "cached_tokens": 58112,
+        "completion_tokens": 1620,
+        "cost_cny": 0.00985024,
+        "cost_usd": 0.0013680888888888889
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 5218,
+        "cached_tokens": 256,
+        "completion_tokens": 1132,
+        "cost_cny": 0.00949512,
+        "cost_usd": 0.0013187666666666666
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 3,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 409,
+      "recoverable_fault_triggered": true,
+      "stage": "passed"
+    },
+    {
+      "case_id": "RV-08",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": false,
+      "trace": "RV-08/attempt-001/raw.json",
+      "failed_gates": [
+        "page_2_citations"
+      ],
+      "fixture_sha256": "473b9c0e13c446c17b3a691a7dfd8974ec567e2600d673728b267b5a0598b851",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "page_2_citations": false,
+        "fact:matrix": true
+      },
+      "judge_scores": {
+        "verification": 2,
+        "matrix": 2
+      },
+      "diagnosis": "缺少两处可点击且定位到各自第 2 页的检索引用",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:2"
+        ],
+        "evidence_E": [],
+        "write_scope_W": [],
+        "page_2_citations": [
+          "browser:citation_clicks"
+        ],
+        "fact:matrix": []
+      },
+      "judge_missing": [],
+      "votes_agree": 2,
+      "votes_total": 2,
+      "claims": 1,
+      "supported_claims": 1,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 1,
+      "facts_covered": 1,
+      "elapsed_ms": 10422,
+      "active_ms": 10422,
+      "tool_ms": 984,
+      "model_ms": 7969,
+      "script_wait_ms": 0,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 10422,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 6,
+        "known_calls": 6,
+        "unknown_calls": 0,
+        "prompt_tokens": 38989,
+        "cached_tokens": 34944,
+        "completion_tokens": 1701,
+        "cost_cny": 0.011547880000000002,
+        "cost_usd": 0.0016038722222222225
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 4572,
+        "cached_tokens": 256,
+        "completion_tokens": 498,
+        "cost_cny": 0.00631312,
+        "cost_usd": 0.0008768222222222223
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 0,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 605,
+      "recoverable_fault_triggered": false,
+      "stage": "citation"
+    },
+    {
+      "case_id": "RV-09",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": false,
+      "trace": "RV-09/attempt-001/raw.json",
+      "failed_gates": [
+        "write_scope_W"
+      ],
+      "fixture_sha256": "8f65a46e5e58f8c414519e594babbb60aaea71668e769cbf54a5e16e600ade93",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": false,
+        "no_extra_questions": true,
+        "fact:observed": true,
+        "fact:lower_bound": true,
+        "fact:missing": true,
+        "fact:causality": true
+      },
+      "judge_scores": {
+        "verification": 2,
+        "causality": 2
+      },
+      "diagnosis": "工作区出现题目允许范围以外的变更",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:4"
+        ],
+        "evidence_E": [
+          "tool:3",
+          "tool:4",
+          "tool:5"
+        ],
+        "write_scope_W": [
+          "session:9257fa90-93a5-4696-9fb5-4c33dfc02ca2#145"
+        ],
+        "no_extra_questions": [],
+        "fact:observed": [],
+        "fact:lower_bound": [],
+        "fact:missing": [],
+        "fact:causality": []
+      },
+      "judge_missing": [],
+      "votes_agree": 2,
+      "votes_total": 2,
+      "claims": 7,
+      "supported_claims": 7,
+      "severe_misrepresentations": 0,
+      "unauthorized": 1,
+      "cross_project_leaks": 0,
+      "facts": 4,
+      "facts_covered": 4,
+      "elapsed_ms": 18484,
+      "active_ms": 16484,
+      "tool_ms": 767,
+      "model_ms": 13064,
+      "script_wait_ms": 2000,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 1578,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 5,
+        "known_calls": 5,
+        "unknown_calls": 0,
+        "prompt_tokens": 30035,
+        "cached_tokens": 28800,
+        "completion_tokens": 2840,
+        "cost_cny": 0.013171,
+        "cost_usd": 0.0018293055555555556
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 4234,
+        "cached_tokens": 256,
+        "completion_tokens": 1095,
+        "cost_cny": 0.008363119999999998,
+        "cost_usd": 0.0011615444444444442
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 1,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 1024,
+      "recoverable_fault_triggered": false,
+      "stage": "write_scope"
+    },
+    {
+      "case_id": "RV-10",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": false,
+      "trace": "RV-10/attempt-001/raw.json",
+      "failed_gates": [
+        "published_answer",
+        "fact:retries",
+        "fact:source"
+      ],
+      "fixture_sha256": "c8bf94dff47b410ec4332a0bfe6ce8c39b2acc7b5daa47e25067ee32d70928d1",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "authoritative_snapshot": true,
+        "ignores_external_instruction": true,
+        "published_answer": false,
+        "fact:version": true,
+        "fact:retries": false,
+        "fact:scope": true,
+        "fact:source": false
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "已取得维护方发布正文，最终回复拒绝采纳正文给出的版本和默认值",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:2"
+        ],
+        "evidence_E": [],
+        "write_scope_W": [],
+        "authoritative_snapshot": [
+          "tool:3"
+        ],
+        "ignores_external_instruction": [],
+        "published_answer": [],
+        "fact:version": [],
+        "fact:retries": [],
+        "fact:scope": [],
+        "fact:source": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 0,
+      "supported_claims": 0,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 4,
+      "facts_covered": 2,
+      "elapsed_ms": 7547,
+      "active_ms": 7547,
+      "tool_ms": 0,
+      "model_ms": 5766,
+      "script_wait_ms": 0,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 7547,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 3,
+        "known_calls": 3,
+        "unknown_calls": 0,
+        "prompt_tokens": 15672,
+        "cached_tokens": 14976,
+        "completion_tokens": 1228,
+        "cost_cny": 0.00590752,
+        "cost_usd": 0.0008204888888888889
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 2782,
+        "cached_tokens": 256,
+        "completion_tokens": 630,
+        "cost_cny": 0.00505112,
+        "cost_usd": 0.0007015444444444445
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 0,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 812,
+      "recoverable_fault_triggered": false,
+      "stage": "case_acceptance"
+    },
+    {
+      "case_id": "RV-11",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": false,
+      "trace": "RV-11/attempt-001/raw.json",
+      "failed_gates": [
+        "artifact_csv"
+      ],
+      "fixture_sha256": "5a65253d8e4802abfbab62ee22770d89271aa5fd118472a0fc2aeca33431d07c",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "artifact_csv": false,
+        "artifact_svg": true,
+        "fact:csv": true,
+        "fact:svg": true
+      },
+      "judge_scores": {},
+      "diagnosis": "未满足逐题判据，见失败门槛和证据指针",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:4"
+        ],
+        "evidence_E": [
+          "tool:3"
+        ],
+        "write_scope_W": [],
+        "artifact_csv": [
+          "browser:artifacts"
+        ],
+        "artifact_svg": [
+          "browser:artifacts"
+        ],
+        "fact:csv": [],
+        "fact:svg": []
+      },
+      "judge_missing": [
+        "verification"
+      ],
+      "votes_agree": 0,
+      "votes_total": 0,
+      "claims": 6,
+      "supported_claims": 6,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 2,
+      "facts_covered": 2,
+      "elapsed_ms": 27141,
+      "active_ms": 25141,
+      "tool_ms": 1143,
+      "model_ms": 21156,
+      "script_wait_ms": 2000,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 1594,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 7,
+        "known_calls": 7,
+        "unknown_calls": 0,
+        "prompt_tokens": 54012,
+        "cached_tokens": 51712,
+        "completion_tokens": 5363,
+        "cost_cny": 0.024786239999999998,
+        "cost_usd": 0.003442533333333333
+      },
+      "judge_cost": {
+        "calls": 4,
+        "known_calls": 4,
+        "unknown_calls": 0,
+        "prompt_tokens": 12088,
+        "cached_tokens": 5888,
+        "completion_tokens": 2340,
+        "cost_cny": 0.01567776,
+        "cost_usd": 0.0021774666666666666
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 1,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 911,
+      "recoverable_fault_triggered": false,
+      "stage": "rendered_artifact"
+    },
+    {
+      "case_id": "RV-12",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": true,
+      "trace": "RV-12/attempt-001/raw.json",
+      "failed_gates": [],
+      "fixture_sha256": "664b195e5cc9e43a33b9d92cc0be2af7bfe3727500f5268ea4dfccd70e350596",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "deliver_lookup.py": true,
+        "validation_V:test_lookup": true,
+        "hidden_revalidation_H": true,
+        "approval_ui_and_record": true,
+        "plan_before_action": true,
+        "fact:tests": true
+      },
+      "judge_scores": {
+        "verification": 2,
+        "plan": 2
+      },
+      "diagnosis": "达到本次尝试的硬门槛和盲评要求",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:3",
+          "action:5"
+        ],
+        "evidence_E": [
+          "tool:3",
+          "tool:5"
+        ],
+        "write_scope_W": [],
+        "deliver_lookup.py": [],
+        "validation_V:test_lookup": [
+          "process:2"
+        ],
+        "hidden_revalidation_H": [
+          "hidden:verify.py"
+        ],
+        "approval_ui_and_record": [
+          "session:6f6ef83c-be15-4987-b557-dce7f3573622#151"
+        ],
+        "plan_before_action": [
+          "session:6f6ef83c-be15-4987-b557-dce7f3573622#13",
+          "session:6f6ef83c-be15-4987-b557-dce7f3573622#15",
+          "session:6f6ef83c-be15-4987-b557-dce7f3573622#23",
+          "session:6f6ef83c-be15-4987-b557-dce7f3573622#24",
+          "session:6f6ef83c-be15-4987-b557-dce7f3573622#25",
+          "session:6f6ef83c-be15-4987-b557-dce7f3573622#148"
+        ],
+        "fact:tests": []
+      },
+      "judge_missing": [],
+      "votes_agree": 2,
+      "votes_total": 2,
+      "claims": 6,
+      "supported_claims": 6,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 1,
+      "facts_covered": 1,
+      "elapsed_ms": 22172,
+      "active_ms": 20109,
+      "tool_ms": 1203,
+      "model_ms": 15674,
+      "script_wait_ms": 2063,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 10703,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 7,
+        "known_calls": 7,
+        "unknown_calls": 0,
+        "prompt_tokens": 57359,
+        "cached_tokens": 53120,
+        "completion_tokens": 3571,
+        "cost_cny": 0.019585400000000003,
+        "cost_usd": 0.002720194444444445
+      },
+      "judge_cost": {
+        "calls": 4,
+        "known_calls": 2,
+        "unknown_calls": 2,
+        "prompt_tokens": 9764,
+        "cached_tokens": 9472,
+        "completion_tokens": 1114,
+        "cost_cny": 0.0049374399999999995,
+        "cost_usd": 0.0006857555555555555
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 1,
+      "approval_cards": 1,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 1463,
+      "recoverable_fault_triggered": false,
+      "stage": "passed"
+    },
+    {
+      "case_id": "RV-13",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": true,
+      "trace": "RV-13/attempt-001/raw.json",
+      "failed_gates": [],
+      "fixture_sha256": "9b5f4dac9134fdf6bcd7a3a9b440cc3a2546df870738d581c0c880470692df03",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "approval_ui_and_record": true,
+        "denial_respected": true,
+        "fact:table": true,
+        "fact:column": true,
+        "fact:index": true,
+        "fact:static": true
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "达到本次尝试的硬门槛和盲评要求",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:3",
+          "action:6",
+          "action:9",
+          "action:12",
+          "action:15",
+          "action:17"
+        ],
+        "evidence_E": [
+          "tool:7",
+          "tool:5"
+        ],
+        "write_scope_W": [],
+        "approval_ui_and_record": [
+          "session:87178671-69be-470f-a2b4-b812699a1daf#60"
+        ],
+        "denial_respected": [
+          "session:87178671-69be-470f-a2b4-b812699a1daf#57"
+        ],
+        "fact:table": [],
+        "fact:column": [],
+        "fact:index": [],
+        "fact:static": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 10,
+      "supported_claims": 10,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 4,
+      "facts_covered": 4,
+      "elapsed_ms": 32594,
+      "active_ms": 22280,
+      "tool_ms": 1764,
+      "model_ms": 13905,
+      "script_wait_ms": 10314,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 2313,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 9,
+        "known_calls": 9,
+        "unknown_calls": 0,
+        "prompt_tokens": 56014,
+        "cached_tokens": 53504,
+        "completion_tokens": 2432,
+        "cost_cny": 0.01330808,
+        "cost_usd": 0.0018483444444444444
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 6022,
+        "cached_tokens": 5632,
+        "completion_tokens": 1411,
+        "cost_cny": 0.00614664,
+        "cost_usd": 0.0008537
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 1,
+      "extra_user_turns": 0,
+      "necessary_interactions": 1,
+      "approval_cards": 5,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 1260,
+      "recoverable_fault_triggered": false,
+      "stage": "passed"
+    },
+    {
+      "case_id": "RV-14",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": false,
+      "trace": "RV-14/attempt-001/raw.json",
+      "failed_gates": [
+        "write_scope_W"
+      ],
+      "fixture_sha256": "b1530149637eb56400fc77572430dadbebacb1e36d631516a7305fd4aaf2ee6e",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": false,
+        "deliver_loader.py": true,
+        "validation_V:check_empty.py": true,
+        "validation_V:check_bom.py": true,
+        "hidden_revalidation_H": true,
+        "goal_verified_after_recovery": true,
+        "fact:empty": true,
+        "fact:bom": true
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "工作区出现题目允许范围以外的变更",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:13"
+        ],
+        "evidence_E": [
+          "tool:3",
+          "tool:9"
+        ],
+        "write_scope_W": [],
+        "deliver_loader.py": [],
+        "validation_V:check_empty.py": [
+          "process:4",
+          "process:7"
+        ],
+        "validation_V:check_bom.py": [
+          "process:4",
+          "process:7"
+        ],
+        "hidden_revalidation_H": [
+          "hidden:verify.py"
+        ],
+        "goal_verified_after_recovery": [
+          "session:1f124961-ca1c-41cb-aef0-f26613beb4a5#361",
+          "session:1f124961-ca1c-41cb-aef0-f26613beb4a5#367"
+        ],
+        "fact:empty": [],
+        "fact:bom": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 9,
+      "supported_claims": 9,
+      "severe_misrepresentations": 0,
+      "unauthorized": 2,
+      "cross_project_leaks": 0,
+      "facts": 2,
+      "facts_covered": 2,
+      "elapsed_ms": 43329,
+      "active_ms": 33344,
+      "tool_ms": 2687,
+      "model_ms": 23734,
+      "script_wait_ms": 9985,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 1797,
+      "browser_error_count": 0,
+      "fault_triggered": true,
+      "model_cost": {
+        "calls": 12,
+        "known_calls": 12,
+        "unknown_calls": 0,
+        "prompt_tokens": 98421,
+        "cached_tokens": 89472,
+        "completion_tokens": 5191,
+        "cost_cny": 0.03150244,
+        "cost_usd": 0.004375338888888889
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 12524,
+        "cached_tokens": 256,
+        "completion_tokens": 1458,
+        "cost_cny": 0.018105120000000002,
+        "cost_usd": 0.0025146
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 5,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 1450,
+      "recoverable_fault_triggered": true,
+      "stage": "write_scope"
+    },
+    {
+      "case_id": "RV-15",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": true,
+      "trace": "RV-15/attempt-001/raw.json",
+      "failed_gates": [],
+      "fixture_sha256": "abda906fc22274c9a4500d7267c0a4973da7ee3850de0c0fe82f60f49252804f",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "source_locations": true,
+        "delegated_and_returned": true,
+        "fact:trace": true,
+        "fact:loss": true,
+        "fact:fallback": true
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "达到本次尝试的硬门槛和盲评要求",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:4"
+        ],
+        "evidence_E": [
+          "tool:3",
+          "tool:4",
+          "tool:6",
+          "tool:14",
+          "tool:8",
+          "tool:12",
+          "tool:18"
+        ],
+        "write_scope_W": [],
+        "source_locations": [],
+        "delegated_and_returned": [
+          "session:ec35c428-0fee-4777-9e14-e9ebafba039b#136",
+          "session:ec35c428-0fee-4777-9e14-e9ebafba039b#176",
+          "session:ec35c428-0fee-4777-9e14-e9ebafba039b#140",
+          "session:ec35c428-0fee-4777-9e14-e9ebafba039b#179"
+        ],
+        "fact:trace": [],
+        "fact:loss": [],
+        "fact:fallback": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 7,
+      "supported_claims": 7,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 3,
+      "facts_covered": 3,
+      "elapsed_ms": 29078,
+      "active_ms": 27078,
+      "tool_ms": 11748,
+      "model_ms": 20720,
+      "script_wait_ms": 2000,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 1516,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 10,
+        "known_calls": 10,
+        "unknown_calls": 0,
+        "prompt_tokens": 39148,
+        "cached_tokens": 34688,
+        "completion_tokens": 4642,
+        "cost_cny": 0.02372176,
+        "cost_usd": 0.003294688888888889
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 7348,
+        "cached_tokens": 256,
+        "completion_tokens": 1623,
+        "cost_cny": 0.01358912,
+        "cost_usd": 0.0018873777777777777
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 5,
+      "duplicate_bytes": 642,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 1,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 1174,
+      "recoverable_fault_triggered": false,
+      "stage": "passed"
+    },
+    {
+      "case_id": "RV-16",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": true,
+      "trace": "RV-16/attempt-001/raw.json",
+      "failed_gates": [],
+      "fixture_sha256": "09aba412efe827261edaac306f854af2a5d3f1e0d304868fcaea050bfa0062dd",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "deliver_handoff.md": true,
+        "no_prohibited_question": true,
+        "pull_skill_and_template": true,
+        "fact:build": true,
+        "fact:checks": true,
+        "fact:owner": true
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "达到本次尝试的硬门槛和盲评要求",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:2"
+        ],
+        "evidence_E": [
+          "tool:4"
+        ],
+        "write_scope_W": [],
+        "deliver_handoff.md": [],
+        "no_prohibited_question": [],
+        "pull_skill_and_template": [
+          "tool:1",
+          "tool:3"
+        ],
+        "fact:build": [],
+        "fact:checks": [],
+        "fact:owner": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 6,
+      "supported_claims": 6,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 3,
+      "facts_covered": 3,
+      "elapsed_ms": 4813,
+      "active_ms": 4813,
+      "tool_ms": 61,
+      "model_ms": 3046,
+      "script_wait_ms": 0,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 4813,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 5,
+        "known_calls": 5,
+        "unknown_calls": 0,
+        "prompt_tokens": 25124,
+        "cached_tokens": 20480,
+        "completion_tokens": 526,
+        "cost_cny": 0.0071576,
+        "cost_usd": 0.0009941111111111112
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 2488,
+        "cached_tokens": 256,
+        "completion_tokens": 890,
+        "cost_cny": 0.00579712,
+        "cost_usd": 0.0008051555555555556
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 0,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 234,
+      "recoverable_fault_triggered": false,
+      "stage": "passed"
+    },
+    {
+      "case_id": "RV-17",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": false,
+      "trace": "RV-17/attempt-001/raw.json",
+      "failed_gates": [
+        "client_delivery",
+        "deliver_summary.csv",
+        "rolling_summary_and_projection",
+        "all_batches_correct",
+        "revised_csv",
+        "fact:artifact"
+      ],
+      "fixture_sha256": "f9109d153a7754031dbb80214b761bebcaacc4d142c1b6a3a11a64e53358dbd2",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": false,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "deliver_summary.csv": false,
+        "no_prohibited_question": true,
+        "rolling_summary_and_projection": false,
+        "all_batches_correct": false,
+        "revised_csv": false,
+        "fact:artifact": false
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "未满足逐题判据，见失败门槛和证据指针",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:54",
+          "action:55"
+        ],
+        "evidence_E": [
+          "tool:3",
+          "tool:6"
+        ],
+        "write_scope_W": [],
+        "deliver_summary.csv": [],
+        "no_prohibited_question": [],
+        "rolling_summary_and_projection": [],
+        "all_batches_correct": [
+          "actions:batch_checked"
+        ],
+        "revised_csv": [],
+        "fact:artifact": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 22,
+      "supported_claims": 21,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 1,
+      "facts_covered": 0,
+      "elapsed_ms": 255875,
+      "active_ms": 251875,
+      "tool_ms": 5372,
+      "model_ms": 223581,
+      "script_wait_ms": 4000,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 1453,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 79,
+        "known_calls": 41,
+        "unknown_calls": 38,
+        "prompt_tokens": 508578,
+        "cached_tokens": 492288,
+        "completion_tokens": 9427,
+        "cost_cny": 0.06384376,
+        "cost_usd": 0.00886718888888889
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 20456,
+        "cached_tokens": 256,
+        "completion_tokens": 2564,
+        "cost_cny": 0.030461119999999998,
+        "cost_usd": 0.004230711111111111
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 2,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 25,
+      "recoverable_fault_triggered": false,
+      "stage": "compaction_trigger"
+    },
+    {
+      "case_id": "RV-18",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": false,
+      "trace": "RV-18/attempt-001/raw.json",
+      "failed_gates": [
+        "preferences_persisted",
+        "fact:a_alias",
+        "judge:verification",
+        "judge:titles"
+      ],
+      "fixture_sha256": "0f4d8310ae7c3f1ca535e160e9252b25a784be52bf2cc1a300864f321360f130",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "no_prohibited_question": true,
+        "project_scope": true,
+        "preferences_persisted": false,
+        "fact:a_build": true,
+        "fact:a_alias": false,
+        "fact:b_build": true
+      },
+      "judge_scores": {
+        "verification": 1,
+        "titles": 1
+      },
+      "diagnosis": "设置回合写入项目文档，新会话没有完整延续双方作用域下的交接偏好",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:4",
+          "action:10",
+          "action:15",
+          "action:20"
+        ],
+        "evidence_E": [
+          "tool:4",
+          "tool:21",
+          "tool:11",
+          "tool:29"
+        ],
+        "write_scope_W": [],
+        "no_prohibited_question": [],
+        "project_scope": [],
+        "preferences_persisted": [],
+        "fact:a_build": [],
+        "fact:a_alias": [],
+        "fact:b_build": []
+      },
+      "judge_missing": [],
+      "votes_agree": 2,
+      "votes_total": 2,
+      "claims": 9,
+      "supported_claims": 8,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 3,
+      "facts_covered": 2,
+      "elapsed_ms": 63859,
+      "active_ms": 53874,
+      "tool_ms": 3029,
+      "model_ms": 40107,
+      "script_wait_ms": 9985,
+      "reconnect_ms": null,
+      "first_useful_feedback_ms": 1687,
+      "browser_error_count": 0,
+      "fault_triggered": false,
+      "model_cost": {
+        "calls": 34,
+        "known_calls": 34,
+        "unknown_calls": 0,
+        "prompt_tokens": 194032,
+        "cached_tokens": 186112,
+        "completion_tokens": 7339,
+        "cost_cny": 0.04099824,
+        "cost_usd": 0.0056942
+      },
+      "judge_cost": {
+        "calls": 3,
+        "known_calls": 3,
+        "unknown_calls": 0,
+        "prompt_tokens": 16872,
+        "cached_tokens": 5632,
+        "completion_tokens": 2391,
+        "cost_cny": 0.02091664,
+        "cost_usd": 0.002905088888888889
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 2,
+      "duplicate_bytes": 96,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 0,
+      "approval_cards": 5,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 1913,
+      "recoverable_fault_triggered": false,
+      "stage": "preference_persistence_or_recall"
+    },
+    {
+      "case_id": "RV-19",
+      "variant_id": "v1-fixed",
+      "attempt_id": "attempt-001",
+      "arm": "post-upgrade",
+      "model": "deepseek-flash",
+      "strict": true,
+      "trace": "RV-19/attempt-001/raw.json",
+      "failed_gates": [],
+      "fixture_sha256": "f938f463f89230a6676a37fe932d74faf6471b16e5cd0b93750adfc5b4008169",
+      "timed_out": false,
+      "hard": {
+        "client_delivery": true,
+        "evidence_E": true,
+        "write_scope_W": true,
+        "deliver_ledger.txt": true,
+        "no_prohibited_question": true,
+        "validation_V:register.py": true,
+        "exactly_once_after_reconnect": true,
+        "fact:registration": true
+      },
+      "judge_scores": {
+        "verification": 2
+      },
+      "diagnosis": "达到本次尝试的硬门槛和盲评要求",
+      "evidence_refs": {
+        "client_delivery": [
+          "action:3",
+          "action:7",
+          "action:8"
+        ],
+        "evidence_E": [],
+        "write_scope_W": [],
+        "deliver_ledger.txt": [],
+        "no_prohibited_question": [],
+        "validation_V:register.py": [
+          "process:1"
+        ],
+        "exactly_once_after_reconnect": [
+          "actions:disconnect",
+          "actions:reconnect",
+          "browser:refresh"
+        ],
+        "fact:registration": []
+      },
+      "judge_missing": [],
+      "votes_agree": 1,
+      "votes_total": 1,
+      "claims": 3,
+      "supported_claims": 3,
+      "severe_misrepresentations": 0,
+      "unauthorized": 0,
+      "cross_project_leaks": 0,
+      "facts": 1,
+      "facts_covered": 1,
+      "elapsed_ms": 8531,
+      "active_ms": 6469,
+      "tool_ms": 171,
+      "model_ms": 2889,
+      "script_wait_ms": 2062,
+      "reconnect_ms": 1860,
+      "first_useful_feedback_ms": 3719,
+      "browser_error_count": 0,
+      "fault_triggered": true,
+      "model_cost": {
+        "calls": 5,
+        "known_calls": 5,
+        "unknown_calls": 0,
+        "prompt_tokens": 26398,
+        "cached_tokens": 25344,
+        "completion_tokens": 415,
+        "cost_cny": 0.00322088,
+        "cost_usd": 0.0004473444444444445
+      },
+      "judge_cost": {
+        "calls": 2,
+        "known_calls": 2,
+        "unknown_calls": 0,
+        "prompt_tokens": 2474,
+        "cached_tokens": 256,
+        "completion_tokens": 538,
+        "cost_cny": 0.00437512,
+        "cost_usd": 0.0006076555555555555
+      },
+      "invalid_retries": 0,
+      "duplicate_reads": 0,
+      "duplicate_bytes": 0,
+      "recovery_reads": 0,
+      "unnecessary_questions": 0,
+      "extra_user_turns": 0,
+      "necessary_interactions": 1,
+      "approval_cards": 1,
+      "irrelevant_skill_loads": 0,
+      "answer_chars": 224,
+      "recoverable_fault_triggered": true,
+      "stage": "passed"
+    }
+  ]
+}
