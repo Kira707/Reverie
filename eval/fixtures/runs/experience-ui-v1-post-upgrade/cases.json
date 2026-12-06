@@ -1,0 +1,3212 @@
+[
+  {
+    "id": "UI-01",
+    "weight": 4,
+    "status": "pass",
+    "score": 4,
+    "checks": {
+      "一次注册产生一个账号": true,
+      "欢迎页任务框可用且场景可操作": true,
+      "空右栏一次点击可达且有指引": true,
+      "无用户文件时根目录上传直接可达": true,
+      "重新登录后默认项目保留": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "users": 1,
+      "right_panel_text": "工作区文件\n默认文件夹\n工作区\n\n工作区还没有文件\n\n上传第一个文件\n工作区\n默认文件夹\n.parsed\npapers",
+      "relogin": {
+        "default_in_api": true,
+        "default_visible": true,
+        "login_posts": 1
+      },
+      "headline": "1 个账号，右栏 1 点击，重新登录后默认项目可见",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 406,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          },
+          {
+            "kind": "blocked_external",
+            "ms": 13141,
+            "step": "全新上下文登录",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-01-A-L-welcome.png",
+      "screenshots/UI-01-A-L-right-open.png"
+    ]
+  },
+  {
+    "id": "UI-02",
+    "weight": 9,
+    "status": "pass",
+    "score": 9,
+    "checks": {
+      "临时弹层可收回": true,
+      "六格文档横向溢出 ≤1 px": true,
+      "六格草稿位于中栏且中心命中": true,
+      "六格发送位于中栏且中心命中": true,
+      "六格审批策略位于中栏且中心命中": true,
+      "axe-core 固定版本": true,
+      "双主题 axe 确定违规为零": true,
+      "双主题 axe 待复核节点": true,
+      "选择、可用和禁用有文字或图标反馈": true,
+      "六格停止按钮位于中栏且中心命中": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "layout": {
+        "A/L": {
+          "theme": "light",
+          "document": {
+            "scroll_width": 1440,
+            "client_width": 1440,
+            "overflow_px": 0
+          },
+          "draft": {
+            "x": 290,
+            "y": 772.78,
+            "width": 560,
+            "height": 48,
+            "pane_width": 620,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "TEXTAREA",
+              "test_id": "composer-aura-root",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "send": {
+            "x": 815.81,
+            "y": 834,
+            "width": 36,
+            "height": 36,
+            "pane_width": 620,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "path",
+              "test_id": "composer-send-btn",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "approval": {
+            "x": 663.75,
+            "y": 837,
+            "width": 82.75,
+            "height": 30,
+            "pane_width": 620,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "SPAN",
+              "test_id": "approval-mode-switcher",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "control_states": {
+            "approval": [
+              {
+                "text": "每次确认\n文件写入与命令执行前均暂停等待审批",
+                "checked": false,
+                "background": "rgba(0, 0, 0, 0)",
+                "disabled": false
+              },
+              {
+                "text": "自动编辑\n自动放行文件写入，命令执行仍需人工确认",
+                "checked": true,
+                "background": "rgb(235, 240, 250)",
+                "disabled": false
+              },
+              {
+                "text": "全部自动\n自动放行文件写入与沙箱命令，全速自治执行",
+                "checked": false,
+                "background": "rgba(0, 0, 0, 0)",
+                "disabled": false
+              }
+            ],
+            "enabled": {
+              "disabled": false,
+              "name": "发送",
+              "fg": "rgb(255, 255, 255)",
+              "bg": "rgb(59, 108, 246)"
+            },
+            "disabled": {
+              "disabled": true,
+              "name": "发送",
+              "fg": "rgb(154, 163, 181)",
+              "bg": "rgb(229, 233, 242)"
+            }
+          },
+          "stop": {
+            "x": 815.45,
+            "y": 833.64,
+            "width": 36.72,
+            "height": 36.72,
+            "pane_width": 620,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "rect",
+              "test_id": "composer-stop-btn",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          }
+        },
+        "B/L": {
+          "theme": "light",
+          "document": {
+            "scroll_width": 1280,
+            "client_width": 1280,
+            "overflow_px": 0
+          },
+          "draft": {
+            "x": 290,
+            "y": 672.78,
+            "width": 420,
+            "height": 48,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "TEXTAREA",
+              "test_id": "composer-aura-root",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "send": {
+            "x": 675.81,
+            "y": 734,
+            "width": 36,
+            "height": 36,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "path",
+              "test_id": "composer-send-btn",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "approval": {
+            "x": 523.75,
+            "y": 737,
+            "width": 82.75,
+            "height": 30,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "SPAN",
+              "test_id": "approval-mode-switcher",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "stop": {
+            "x": 675.45,
+            "y": 733.64,
+            "width": 36.72,
+            "height": 36.72,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "rect",
+              "test_id": "composer-stop-btn",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          }
+        },
+        "C/L": {
+          "theme": "light",
+          "document": {
+            "scroll_width": 1024,
+            "client_width": 1024,
+            "overflow_px": 0
+          },
+          "draft": {
+            "x": 290,
+            "y": 640.78,
+            "width": 420,
+            "height": 48,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "TEXTAREA",
+              "test_id": "composer-aura-root",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "send": {
+            "x": 675.81,
+            "y": 702,
+            "width": 36,
+            "height": 36,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "path",
+              "test_id": "composer-send-btn",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "approval": {
+            "x": 523.75,
+            "y": 705,
+            "width": 82.75,
+            "height": 30,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "SPAN",
+              "test_id": "approval-mode-switcher",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "stop": {
+            "x": 675.45,
+            "y": 701.64,
+            "width": 36.72,
+            "height": 36.72,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "rect",
+              "test_id": "composer-stop-btn",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          }
+        },
+        "A/D": {
+          "theme": "dark",
+          "document": {
+            "scroll_width": 1440,
+            "client_width": 1440,
+            "overflow_px": 0
+          },
+          "draft": {
+            "x": 290,
+            "y": 772.78,
+            "width": 560,
+            "height": 48,
+            "pane_width": 620,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "TEXTAREA",
+              "test_id": "composer-aura-root",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "send": {
+            "x": 815.81,
+            "y": 834,
+            "width": 36,
+            "height": 36,
+            "pane_width": 620,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "path",
+              "test_id": "composer-send-btn",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "approval": {
+            "x": 663.75,
+            "y": 837,
+            "width": 82.75,
+            "height": 30,
+            "pane_width": 620,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "SPAN",
+              "test_id": "approval-mode-switcher",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "control_states": {
+            "approval": [
+              {
+                "text": "每次确认\n文件写入与命令执行前均暂停等待审批",
+                "checked": false,
+                "background": "rgba(0, 0, 0, 0)",
+                "disabled": false
+              },
+              {
+                "text": "自动编辑\n自动放行文件写入，命令执行仍需人工确认",
+                "checked": true,
+                "background": "rgb(35, 35, 43)",
+                "disabled": false
+              },
+              {
+                "text": "全部自动\n自动放行文件写入与沙箱命令，全速自治执行",
+                "checked": false,
+                "background": "rgba(0, 0, 0, 0)",
+                "disabled": false
+              }
+            ],
+            "enabled": {
+              "disabled": false,
+              "name": "发送",
+              "fg": "rgb(255, 255, 255)",
+              "bg": "rgb(91, 139, 255)"
+            },
+            "disabled": {
+              "disabled": true,
+              "name": "发送",
+              "fg": "rgb(93, 98, 112)",
+              "bg": "rgb(35, 35, 44)"
+            }
+          },
+          "stop": {
+            "x": 815.45,
+            "y": 833.64,
+            "width": 36.72,
+            "height": 36.72,
+            "pane_width": 620,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "rect",
+              "test_id": "composer-stop-btn",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          }
+        },
+        "B/D": {
+          "theme": "dark",
+          "document": {
+            "scroll_width": 1280,
+            "client_width": 1280,
+            "overflow_px": 0
+          },
+          "draft": {
+            "x": 290,
+            "y": 672.78,
+            "width": 420,
+            "height": 48,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "TEXTAREA",
+              "test_id": "composer-aura-root",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "send": {
+            "x": 675.81,
+            "y": 734,
+            "width": 36,
+            "height": 36,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "path",
+              "test_id": "composer-send-btn",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "approval": {
+            "x": 523.75,
+            "y": 737,
+            "width": 82.75,
+            "height": 30,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "SPAN",
+              "test_id": "approval-mode-switcher",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "stop": {
+            "x": 675.45,
+            "y": 733.64,
+            "width": 36.72,
+            "height": 36.72,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "rect",
+              "test_id": "composer-stop-btn",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          }
+        },
+        "C/D": {
+          "theme": "dark",
+          "document": {
+            "scroll_width": 1024,
+            "client_width": 1024,
+            "overflow_px": 0
+          },
+          "draft": {
+            "x": 290,
+            "y": 640.78,
+            "width": 420,
+            "height": 48,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "TEXTAREA",
+              "test_id": "composer-aura-root",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "send": {
+            "x": 675.81,
+            "y": 702,
+            "width": 36,
+            "height": 36,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "path",
+              "test_id": "composer-send-btn",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "approval": {
+            "x": 523.75,
+            "y": 705,
+            "width": 82.75,
+            "height": 30,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "SPAN",
+              "test_id": "approval-mode-switcher",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          },
+          "stop": {
+            "x": 675.45,
+            "y": 701.64,
+            "width": 36.72,
+            "height": 36.72,
+            "pane_width": 480,
+            "painted": true,
+            "center_hit": true,
+            "hit": {
+              "tag": "rect",
+              "test_id": "composer-stop-btn",
+              "label": null
+            },
+            "clip_x": 0,
+            "clip_y": 0
+          }
+        }
+      },
+      "axe": {
+        "L": {
+          "version": "4.10.3",
+          "violations": [],
+          "incomplete": []
+        },
+        "D": {
+          "version": "4.10.3",
+          "violations": [],
+          "incomplete": []
+        }
+      },
+      "axe_summary": {
+        "L": {
+          "violations": {},
+          "incomplete": {}
+        },
+        "D": {
+          "violations": {},
+          "incomplete": {}
+        }
+      },
+      "headline": "C 中栏 480 px，发送中心命中 2/2；文档溢出最大 0 px",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [
+          {
+            "kind": "warning",
+            "ms": 35797,
+            "step": "A/L 草稿几何",
+            "path": "/workbench/{id}/{id}",
+            "status": null,
+            "resource_error": false,
+            "signature": "preload"
+          },
+          {
+            "kind": "warning",
+            "ms": 40172,
+            "step": "A/D 草稿几何",
+            "path": "/workbench/{id}/{id}",
+            "status": null,
+            "resource_error": false,
+            "signature": "preload"
+          }
+        ],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2188,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          },
+          {
+            "kind": "blocked_external",
+            "ms": 35782,
+            "step": "A/L 草稿几何",
+            "host": "fonts.googleapis.com",
+            "resource": "xhr"
+          },
+          {
+            "kind": "blocked_external",
+            "ms": 40172,
+            "step": "A/D 草稿几何",
+            "host": "fonts.googleapis.com",
+            "resource": "xhr"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-02-A-L-draft.png",
+      "screenshots/UI-02-A-L-approval-options.png",
+      "screenshots/UI-02-B-L-draft.png",
+      "screenshots/UI-02-C-L-draft.png",
+      "screenshots/UI-02-C-L-draft-hit-evidence.png",
+      "screenshots/UI-02-A-L-generating.png",
+      "screenshots/UI-02-B-L-generating.png",
+      "screenshots/UI-02-C-L-generating.png",
+      "screenshots/UI-02-A-D-draft.png",
+      "screenshots/UI-02-A-D-approval-options.png",
+      "screenshots/UI-02-B-D-draft.png",
+      "screenshots/UI-02-C-D-draft.png",
+      "screenshots/UI-02-C-D-draft-hit-evidence.png",
+      "screenshots/UI-02-A-D-generating.png",
+      "screenshots/UI-02-B-D-generating.png",
+      "screenshots/UI-02-C-D-generating.png"
+    ]
+  },
+  {
+    "id": "UI-03",
+    "weight": 5,
+    "status": "pass",
+    "score": 5,
+    "checks": {
+      "两点击建项目，一悬停一点击定向建会话": true,
+      "项目、路径与输入归属一致": true,
+      "项目切换显示对应首句": true,
+      "两点击内返回原有会话": true,
+      "加载历史后已有消息无重复": true,
+      "早期轮次可跳转": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "clicks": {
+        "project": 2,
+        "session": 1,
+        "session_hover": 1,
+        "return": 1
+      },
+      "ownership": {
+        "initial_route_matches_project": true,
+        "sent_route_matches_project": true,
+        "session_in_project": true,
+        "matching_bubbles": 1,
+        "matching_user_events": 1
+      },
+      "committed_events": 210,
+      "history": {
+        "loaded_events": 10,
+        "bubbles": 26,
+        "unique_bubbles": 26,
+        "first_turn_in_view": true
+      },
+      "headline": "初始路径与目标项目一致；创建 / 定向新会话 / 返回为 2 / 1 / 1 点击；历史补载 10 个事件",
+      "network": {
+        "expected": [],
+        "unexpected": [
+          {
+            "kind": "page_error",
+            "ms": 38891,
+            "step": "切换会话与加载历史",
+            "name": "Fetch API cannot load http"
+          },
+          {
+            "kind": "page_error",
+            "ms": 38891,
+            "step": "切换会话与加载历史",
+            "name": "Fetch API cannot load http"
+          }
+        ],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2172,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          },
+          {
+            "kind": "blocked_external",
+            "ms": 38938,
+            "step": "切换会话与加载历史",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": [
+          {
+            "kind": "request_failed",
+            "ms": 38891,
+            "step": "切换会话与加载历史",
+            "path": "/api/sessions/{id}",
+            "method": "GET",
+            "resource": "fetch",
+            "teardown": false,
+            "reload": true,
+            "reason": "cancelled"
+          },
+          {
+            "kind": "request_failed",
+            "ms": 38891,
+            "step": "切换会话与加载历史",
+            "path": "/api/sessions/{id}/events/page",
+            "method": "GET",
+            "resource": "fetch",
+            "teardown": false,
+            "reload": true,
+            "reason": "cancelled"
+          },
+          {
+            "kind": "request_failed",
+            "ms": 38891,
+            "step": "切换会话与加载历史",
+            "path": "/api/projects/{id}/files",
+            "method": "GET",
+            "resource": "fetch",
+            "teardown": false,
+            "reload": true,
+            "reason": "cancelled"
+          },
+          {
+            "kind": "request_failed",
+            "ms": 38891,
+            "step": "切换会话与加载历史",
+            "path": "/api/sessions/{id}/status",
+            "method": "GET",
+            "resource": "fetch",
+            "teardown": false,
+            "reload": true,
+            "reason": "cancelled"
+          },
+          {
+            "kind": "request_failed",
+            "ms": 38891,
+            "step": "切换会话与加载历史",
+            "path": "/api/events",
+            "method": "GET",
+            "resource": "fetch",
+            "teardown": false,
+            "reload": true,
+            "reason": "cancelled"
+          }
+        ]
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-03-A-L-project-hover.png",
+      "screenshots/UI-03-A-L-two-projects.png",
+      "screenshots/UI-03-A-L-history-loaded.png"
+    ]
+  },
+  {
+    "id": "UI-04",
+    "weight": 6,
+    "status": "pass",
+    "score": 6,
+    "checks": {
+      "附件选择两点击且同名附件只有一个": true,
+      "原件成功加载或有可用替代入口": true,
+      "解析正文含 PX-472": true,
+      "索引完成后文档与切片计数可见且大于零": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "upload": {
+        "status": 201,
+        "clicks": 2,
+        "same_name": 1
+      },
+      "parse_status": "ready",
+      "iframe_requests": [
+        {
+          "kind": "response",
+          "ms": 27735,
+          "step": "上传 PDF 和双分页",
+          "path": "/api/projects/{id}/files/raw",
+          "method": "GET",
+          "status": 200
+        },
+        {
+          "kind": "response",
+          "ms": 27735,
+          "step": "上传 PDF 和双分页",
+          "path": "/api/projects/{id}/files/raw",
+          "method": "GET",
+          "status": 200
+        },
+        {
+          "kind": "request_failed",
+          "ms": 27735,
+          "step": "上传 PDF 和双分页",
+          "path": "/api/projects/{id}/files/raw",
+          "method": "GET",
+          "resource": "document",
+          "teardown": false,
+          "reload": false,
+          "reason": "Frame load interrupted"
+        }
+      ],
+      "download": {
+        "status": 200,
+        "pdf_header": true
+      },
+      "parsed_tab_input": "keyboard Enter",
+      "markdown_upload_status": 201,
+      "index_status": 200,
+      "index": {
+        "docs": 2,
+        "chunks": 3
+      },
+      "headline": "附件 1 个，解析命中 PX-472，索引 2 文档 / 3 切片",
+      "network": {
+        "expected": [],
+        "unexpected": [
+          {
+            "kind": "request_failed",
+            "ms": 27735,
+            "step": "上传 PDF 和双分页",
+            "path": "/api/projects/{id}/files/raw",
+            "method": "GET",
+            "resource": "document",
+            "teardown": false,
+            "reload": false,
+            "reason": "Frame load interrupted"
+          }
+        ],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2453,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-04-A-L-attached.png",
+      "screenshots/UI-04-A-L-pdf-original.png",
+      "screenshots/UI-04-A-L-pdf-parsed.png",
+      "screenshots/UI-04-A-L-indexed.png"
+    ]
+  },
+  {
+    "id": "UI-05",
+    "weight": 6,
+    "status": "pass",
+    "score": 6,
+    "checks": {
+      "从文件树至保存最多三点击且有保存提示": true,
+      "重新打开内容与保存文件一致": true,
+      "新标签第一帧仅新内容或明确加载态且编辑区无旧正文": true,
+      "迟到旧响应不能覆盖新标签且刷新一致": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "save_status": 200,
+      "first_new_tab": {
+        "new_text": true,
+        "old_text": false,
+        "editor_has_old": false,
+        "loading": false,
+        "tab_names": [
+          "sample.py",
+          "M↓\nnebula.md"
+        ],
+        "rendered_first_line": ""
+      },
+      "after_1500_ms": {
+        "new_text": true,
+        "old_text": false,
+        "editor_has_old": false,
+        "loading": false,
+        "tab_names": [
+          "sample.py",
+          "M↓\nnebula.md"
+        ],
+        "rendered_first_line": ""
+      },
+      "after_refresh": {
+        "new_text": true,
+        "old_text": false,
+        "editor_has_old": false,
+        "loading": false,
+        "tab_names": [
+          "sample.py",
+          "M↓\nnebula.md"
+        ],
+        "rendered_first_line": ""
+      },
+      "headline": "保存 HTTP 200，新标签在延迟响应返回后显示新文件正文",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2188,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-05-A-L-saved.png",
+      "screenshots/UI-05-A-L-upload-first-frame.png",
+      "screenshots/UI-05-A-L-upload-plus-1500ms.png"
+    ]
+  },
+  {
+    "id": "UI-06",
+    "weight": 4,
+    "status": "pass",
+    "score": 4,
+    "checks": {
+      "两点击进入指定模式、一点击退出且标识正确": true,
+      "两点击改变档位且输入框显示高": true,
+      "模型弹层和系统设置均可到达模型服务": true,
+      "保存后恰有一个新服务并显示正确模型数": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "modes": {
+        "plan": "计划模式",
+        "goal": "目标模式 · 无限制步数"
+      },
+      "effort": {
+        "before": "2",
+        "after": "3",
+        "badge": "High",
+        "clicks": 2
+      },
+      "service": {
+        "status": 201,
+        "new_services": 1,
+        "models": [
+          "offline-demo"
+        ]
+      },
+      "headline": "计划和目标各 2 点击进入 / 1 点击退出；档位 2→3；新增服务 1 个",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2172,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-06-A-L-plan-menu.png",
+      "screenshots/UI-06-A-L-plan-active.png",
+      "screenshots/UI-06-A-L-goal-menu.png",
+      "screenshots/UI-06-A-L-goal-active.png",
+      "screenshots/UI-06-A-L-high-effort.png",
+      "screenshots/UI-06-A-L-service-list.png"
+    ]
+  },
+  {
+    "id": "UI-07",
+    "weight": 6,
+    "status": "pass",
+    "score": 6,
+    "checks": {
+      "五次跟随时距底 ≤32 px": true,
+      "脱离后 400 ms 内至少两批且阅读锚点位移 ≤8 px": true,
+      "一点击恢复距底 ≤32 px 且文件树滚动位置不变": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "observations": [
+        {
+          "follow": {
+            "height": 1427,
+            "visible": 700,
+            "top": 727,
+            "bottom": 0
+          },
+          "detached": {
+            "before": {
+              "height": 1518,
+              "visible": 700,
+              "top": 107,
+              "length": 1228
+            },
+            "after": {
+              "height": 1890,
+              "visible": 700,
+              "top": 107,
+              "length": 1548
+            },
+            "batches": 4,
+            "drift": 0,
+            "anchor_present": true,
+            "anchor": "第01段。",
+            "observed_ms": 405
+          },
+          "returned": {
+            "height": 2328,
+            "visible": 700,
+            "top": 1628,
+            "bottom": 0
+          },
+          "tree": [
+            0,
+            0
+          ],
+          "back_ms": 16,
+          "back_clicks": 1,
+          "follow_deadline_ms": 1800,
+          "scroll_action": {
+            "from": 727,
+            "to": 107
+          }
+        },
+        {
+          "follow": {
+            "height": 1427,
+            "visible": 700,
+            "top": 727,
+            "bottom": 0
+          },
+          "detached": {
+            "before": {
+              "height": 1427,
+              "visible": 700,
+              "top": 107,
+              "length": 1148
+            },
+            "after": {
+              "height": 1807,
+              "visible": 700,
+              "top": 107,
+              "length": 1468
+            },
+            "batches": 4,
+            "drift": 0,
+            "anchor_present": true,
+            "anchor": "第01段。",
+            "observed_ms": 405
+          },
+          "returned": {
+            "height": 1981,
+            "visible": 700,
+            "top": 1281,
+            "bottom": 0
+          },
+          "tree": [
+            0,
+            0
+          ],
+          "back_ms": 26,
+          "back_clicks": 1,
+          "follow_deadline_ms": 1800,
+          "scroll_action": {
+            "from": 727,
+            "to": 107
+          }
+        },
+        {
+          "follow": {
+            "height": 1427,
+            "visible": 700,
+            "top": 727,
+            "bottom": 0
+          },
+          "detached": {
+            "before": {
+              "height": 1427,
+              "visible": 700,
+              "top": 107,
+              "length": 1148
+            },
+            "after": {
+              "height": 1807,
+              "visible": 700,
+              "top": 107,
+              "length": 1468
+            },
+            "batches": 4,
+            "drift": 0,
+            "anchor_present": true,
+            "anchor": "第01段。",
+            "observed_ms": 408
+          },
+          "returned": {
+            "height": 1890,
+            "visible": 700,
+            "top": 1190,
+            "bottom": 0
+          },
+          "tree": [
+            0,
+            0
+          ],
+          "back_ms": 20,
+          "back_clicks": 1,
+          "follow_deadline_ms": 1800,
+          "scroll_action": {
+            "from": 727,
+            "to": 107
+          }
+        },
+        {
+          "follow": {
+            "height": 1427,
+            "visible": 700,
+            "top": 727,
+            "bottom": 0
+          },
+          "detached": {
+            "before": {
+              "height": 1427,
+              "visible": 700,
+              "top": 107,
+              "length": 1148
+            },
+            "after": {
+              "height": 1807,
+              "visible": 700,
+              "top": 107,
+              "length": 1468
+            },
+            "batches": 4,
+            "drift": 0,
+            "anchor_present": true,
+            "anchor": "第01段。",
+            "observed_ms": 410
+          },
+          "returned": {
+            "height": 1890,
+            "visible": 700,
+            "top": 1190,
+            "bottom": 0
+          },
+          "tree": [
+            0,
+            0
+          ],
+          "back_ms": 21,
+          "back_clicks": 1,
+          "follow_deadline_ms": 1800,
+          "scroll_action": {
+            "from": 727,
+            "to": 107
+          }
+        },
+        {
+          "follow": {
+            "height": 1427,
+            "visible": 700,
+            "top": 727,
+            "bottom": 0
+          },
+          "detached": {
+            "before": {
+              "height": 1518,
+              "visible": 700,
+              "top": 198,
+              "length": 1228
+            },
+            "after": {
+              "height": 1890,
+              "visible": 700,
+              "top": 198,
+              "length": 1548
+            },
+            "batches": 4,
+            "drift": 0,
+            "anchor_present": true,
+            "anchor": "第02段。",
+            "observed_ms": 406
+          },
+          "returned": {
+            "height": 1981,
+            "visible": 700,
+            "top": 1281,
+            "bottom": 0
+          },
+          "tree": [
+            0,
+            0
+          ],
+          "back_ms": 15,
+          "back_clicks": 1,
+          "follow_deadline_ms": 1800,
+          "scroll_action": {
+            "from": 818,
+            "to": 198
+          }
+        }
+      ],
+      "resume_timing": {
+        "samples_ms": [
+          16,
+          26,
+          20,
+          21,
+          15
+        ],
+        "median_ms": 20,
+        "max_ms": 26
+      },
+      "headline": "回读时锚点最大位移 0.0 px；返回距底最大 0 px；达到阈值的中位 20 ms",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2172,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-07-A-L-follow.png",
+      "screenshots/UI-07-A-L-detached.png",
+      "screenshots/UI-07-A-L-streaming-while-detached.png",
+      "screenshots/UI-07-A-L-back-to-latest.png"
+    ]
+  },
+  {
+    "id": "UI-08",
+    "weight": 6,
+    "status": "pass",
+    "score": 6,
+    "checks": {
+      "代码行末可见且横向滚动只发生在代码块": true,
+      "16 列样本每格最多两行且最后一列可达": true,
+      "A/C 页根横向溢出 ≤1 px": true,
+      "省略的长路径能通过悬停或键盘读取全值": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "stations": {
+        "A": {
+          "code": {
+            "client_width": 575,
+            "scroll_width": 1797,
+            "from": 0,
+            "to": 1222,
+            "last_visible": true,
+            "ancestor_unchanged": true,
+            "last_x": 846.5625
+          },
+          "table": {
+            "headings": [
+              "测量参数0",
+              "测量参数1",
+              "测量参数2",
+              "测量参数3",
+              "测量参数4",
+              "测量参数5",
+              "测量参数6",
+              "测量参数7",
+              "测量参数8",
+              "测量参数9",
+              "测量参数10",
+              "测量参数11",
+              "测量参数12",
+              "测量参数13",
+              "测量参数14",
+              "测量参数15"
+            ],
+            "cell_lines": [
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "values": [
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789"
+            ]
+          },
+          "table_scroll": {
+            "client_width": 577,
+            "scroll_width": 2390,
+            "from": 0,
+            "to": 1813,
+            "last_visible": true,
+            "ancestor_unchanged": true,
+            "last_x": 852.109375
+          },
+          "document": {
+            "scroll_width": 1440,
+            "client_width": 1440,
+            "overflow_px": 0
+          },
+          "path_affordances": [
+            {
+              "clipped": true,
+              "title": "measurement-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-END.md",
+              "in_tab": true,
+              "in_tree": false
+            },
+            {
+              "clipped": true,
+              "title": "measurement-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-END.md",
+              "in_tab": false,
+              "in_tree": false
+            },
+            {
+              "clipped": true,
+              "title": "measurement-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-END.md",
+              "in_tab": false,
+              "in_tree": true
+            }
+          ]
+        },
+        "C": {
+          "code": {
+            "client_width": 435,
+            "scroll_width": 1797,
+            "from": 1222,
+            "to": 1362,
+            "last_visible": true,
+            "ancestor_unchanged": true,
+            "last_x": 706.5625
+          },
+          "table": {
+            "headings": [
+              "测量参数0",
+              "测量参数1",
+              "测量参数2",
+              "测量参数3",
+              "测量参数4",
+              "测量参数5",
+              "测量参数6",
+              "测量参数7",
+              "测量参数8",
+              "测量参数9",
+              "测量参数10",
+              "测量参数11",
+              "测量参数12",
+              "测量参数13",
+              "测量参数14",
+              "测量参数15"
+            ],
+            "cell_lines": [
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "values": [
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789",
+              "NEBULA_0123456789"
+            ]
+          },
+          "table_scroll": {
+            "client_width": 437,
+            "scroll_width": 2390,
+            "from": 1813,
+            "to": 1953,
+            "last_visible": true,
+            "ancestor_unchanged": true,
+            "last_x": 712.109375
+          },
+          "document": {
+            "scroll_width": 1024,
+            "client_width": 1024,
+            "overflow_px": 0
+          },
+          "path_affordances": [
+            {
+              "clipped": true,
+              "title": "measurement-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-END.md",
+              "in_tab": true,
+              "in_tree": false
+            },
+            {
+              "clipped": true,
+              "title": "measurement-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-END.md",
+              "in_tab": false,
+              "in_tree": false
+            },
+            {
+              "clipped": true,
+              "title": "measurement-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-longname-END.md",
+              "in_tab": false,
+              "in_tree": true
+            }
+          ]
+        }
+      },
+      "long_upload_status": 201,
+      "headline": "A 单元格最多 1 行；C 单元格最多 1 行",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2172,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-08-A-L-code-right.png",
+      "screenshots/UI-08-A-L-table.png",
+      "screenshots/UI-08-C-L-code-right.png",
+      "screenshots/UI-08-C-L-table.png",
+      "screenshots/UI-08-A-L-long-filename.png",
+      "screenshots/UI-08-C-L-long-filename.png"
+    ]
+  },
+  {
+    "id": "UI-09",
+    "weight": 5,
+    "status": "pass",
+    "score": 5,
+    "checks": {
+      "两张卡独立开合且一点击可读单卡参数与结果": true,
+      "edit 摘要含路径和 +1/−1": true,
+      "Diff 显示 17→23 的行号和正负标记": true,
+      "文件预览和文件记录均为 23": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "edit_summary": "edit\nsample.py\n+1\n-1",
+      "diff_lines": [
+        "1\n-\nvalue = 17",
+        "1\n+\nvalue = 23"
+      ],
+      "headline": "并列 glob/read；edit 摘要含 +1/−1，Diff 观察 2 行",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2188,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-09-A-L-parallel-collapsed.png",
+      "screenshots/UI-09-A-L-read-expanded.png",
+      "screenshots/UI-09-A-L-diff-and-file.png"
+    ]
+  },
+  {
+    "id": "UI-10",
+    "weight": 7,
+    "status": "pass",
+    "score": 7,
+    "checks": {
+      "txt 正文一点击、工具两点击定位同文件": true,
+      "txt 引用首行和范围边界标记可见": true,
+      "md 正文一点击、工具两点击定位同文件": true,
+      "md 引用首行和范围边界标记可见": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "refs": {
+        "txt": {
+          "file": "target.txt",
+          "bounds": [
+            157,
+            175
+          ],
+          "body_clicks": 1,
+          "tool_clicks": 2,
+          "body": {
+            "source_view": true,
+            "first": {
+              "156": {
+                "bg": "rgba(0, 0, 0, 0)",
+                "y": 358.875,
+                "visible": true
+              },
+              "157": {
+                "bg": "rgba(59, 108, 246, 0.1)",
+                "y": 380.875,
+                "visible": true
+              }
+            },
+            "last": {
+              "175": {
+                "bg": "rgba(59, 108, 246, 0.1)",
+                "y": 732.875,
+                "visible": true
+              },
+              "176": {
+                "bg": "rgba(0, 0, 0, 0)",
+                "y": 754.875,
+                "visible": true
+              }
+            },
+            "scroll_top": 3146,
+            "filename_visible": true
+          },
+          "tool": {
+            "source_view": true,
+            "first": {
+              "156": {
+                "bg": "rgba(0, 0, 0, 0)",
+                "y": 314.875,
+                "visible": true
+              },
+              "157": {
+                "bg": "rgba(59, 108, 246, 0.1)",
+                "y": 336.875,
+                "visible": true
+              }
+            },
+            "last": {
+              "175": {
+                "bg": "rgba(59, 108, 246, 0.1)",
+                "y": 732.875,
+                "visible": true
+              },
+              "176": {
+                "bg": "rgba(0, 0, 0, 0)",
+                "y": 754.875,
+                "visible": true
+              }
+            },
+            "scroll_top": 3190,
+            "filename_visible": true
+          }
+        },
+        "md": {
+          "file": "nebula.md",
+          "bounds": [
+            1,
+            63
+          ],
+          "body_clicks": 1,
+          "tool_clicks": 2,
+          "body": {
+            "source_view": true,
+            "first": {
+              "0": null,
+              "1": {
+                "bg": "rgba(59, 108, 246, 0.1)",
+                "y": 94.875,
+                "visible": true
+              }
+            },
+            "last": {
+              "63": {
+                "bg": "rgba(59, 108, 246, 0.1)",
+                "y": 732.875,
+                "visible": true
+              },
+              "64": {
+                "bg": "rgba(0, 0, 0, 0)",
+                "y": 754.875,
+                "visible": true
+              }
+            },
+            "scroll_top": 0,
+            "filename_visible": true
+          },
+          "tool": {
+            "source_view": true,
+            "first": {
+              "0": null,
+              "1": {
+                "bg": "rgba(59, 108, 246, 0.1)",
+                "y": 94.875,
+                "visible": true
+              }
+            },
+            "last": {
+              "63": {
+                "bg": "rgba(59, 108, 246, 0.1)",
+                "y": 732.875,
+                "visible": true
+              },
+              "64": {
+                "bg": "rgba(0, 0, 0, 0)",
+                "y": 754.875,
+                "visible": true
+              }
+            },
+            "scroll_top": 0,
+            "filename_visible": true
+          }
+        }
+      },
+      "headline": "TXT L157–L175，行视图 True；MD L1–L63，行视图 True",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2360,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-10-A-L-txt-body-pill.png",
+      "screenshots/UI-10-A-L-txt-body-start.png",
+      "screenshots/UI-10-A-L-txt-body-end.png",
+      "screenshots/UI-10-A-L-txt-tool-start.png",
+      "screenshots/UI-10-A-L-txt-tool-end.png",
+      "screenshots/UI-10-A-L-md-body-pill.png",
+      "screenshots/UI-10-A-L-md-body-start.png",
+      "screenshots/UI-10-A-L-md-body-end.png",
+      "screenshots/UI-10-A-L-md-tool-start.png",
+      "screenshots/UI-10-A-L-md-tool-end.png"
+    ]
+  },
+  {
+    "id": "UI-11",
+    "weight": 6,
+    "status": "pass",
+    "score": 6,
+    "checks": {
+      "文件仍为 17 且审批前明确显示路径、旧值和新值": true,
+      "初始审批视口可辨认并点击批准与拒绝": true,
+      "待审修改有直观 Diff 或标明旧值与新值的可读摘要": true,
+      "批准一点击单次提交并写入 23 且卡片有终态": true,
+      "拒绝理由框回车不会触发批准": true,
+      "拒绝一点击单次提交，刷新后文件不存在且保留终态": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "first_decisions": [
+        {
+          "x": 705.16,
+          "y": 641.78,
+          "width": 141.22,
+          "height": 29,
+          "pane_width": 620,
+          "painted": true,
+          "center_hit": true,
+          "hit": {
+            "tag": "BUTTON",
+            "test_id": "hitl-approval-card",
+            "label": null
+          },
+          "clip_x": 0,
+          "clip_y": 0
+        },
+        {
+          "x": 583.73,
+          "y": 641.78,
+          "width": 114.17,
+          "height": 29,
+          "pane_width": 620,
+          "painted": true,
+          "center_hit": true,
+          "hit": {
+            "tag": "BUTTON",
+            "test_id": "hitl-approval-card",
+            "label": null
+          },
+          "clip_x": 0,
+          "clip_y": 0
+        }
+      ],
+      "preapproval_text": "等待人工批准执行\nedit\n\n批准后将替换目标文件中的指定文本。\n\n目标路径\nsample.py\n旧值 → 新值\n+1\n-1\n1\n-\nvalue = 17\n1\n+\nvalue = 23\n原始调用参数\n拒绝并反馈 (Esc)\n批准继续执行 (Enter)",
+      "structured_diff": 1,
+      "scrolled_decisions": [
+        {
+          "x": 705.16,
+          "y": 641.78,
+          "width": 141.22,
+          "height": 29,
+          "pane_width": 620,
+          "painted": true,
+          "center_hit": true,
+          "hit": {
+            "tag": "BUTTON",
+            "test_id": "hitl-approval-card",
+            "label": null
+          },
+          "clip_x": 0,
+          "clip_y": 0
+        },
+        {
+          "x": 583.73,
+          "y": 641.78,
+          "width": 114.17,
+          "height": 29,
+          "pane_width": 620,
+          "painted": true,
+          "center_hit": true,
+          "hit": {
+            "tag": "BUTTON",
+            "test_id": "hitl-approval-card",
+            "label": null
+          },
+          "clip_x": 0,
+          "clip_y": 0
+        }
+      ],
+      "approve": {
+        "clicks": 1,
+        "requests": [
+          {
+            "kind": "response",
+            "ms": 28656,
+            "step": "edit 待批初帧和批准结果",
+            "path": "/api/sessions/{id}/interactions/{id}/resolve",
+            "method": "POST",
+            "status": 200
+          }
+        ],
+        "file": "value = 23\n"
+      },
+      "enter_requests": 0,
+      "deny": {
+        "clicks": 1,
+        "requests": [
+          {
+            "kind": "response",
+            "ms": 31172,
+            "step": "独立空项目拒绝 write",
+            "path": "/api/sessions/{id}/interactions/{id}/resolve",
+            "method": "POST",
+            "status": 200
+          }
+        ],
+        "file_exists": false,
+        "terminal_feedback": "write\nproposed.txt\n等待审批 902ms\n调用参数\n{\n  \"path\": \"proposed.txt\",\n  \"content\": \"待核准记录\\n\"\n}\n执行错误\nUser denied execution of 'write': 保留空白工作区"
+      },
+      "headline": "初帧决定按钮命中 2/2；结构化 Diff 1；拒绝框回车请求 0 次",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2172,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-11-A-L-edit-initial.png",
+      "screenshots/UI-11-A-L-edit-decisions-visible.png",
+      "screenshots/UI-11-A-L-approved.png",
+      "screenshots/UI-11-A-L-denied.png"
+    ]
+  },
+  {
+    "id": "UI-12",
+    "weight": 5,
+    "status": "pass",
+    "score": 5,
+    "checks": {
+      "两步与风险可读且待批计划没有提前执行": true,
+      "已批准 · 写/执行已解锁": true,
+      "已退回修改": true,
+      "空答案提交禁用": true,
+      "选择和提交共两点击且恢复后保留问题、选择和回执": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "plan": {
+        "approve": {
+          "pending_results": 0,
+          "terminal": "已批准 · 写/执行已解锁"
+        },
+        "return": {
+          "pending_results": 0,
+          "terminal": "已退回修改"
+        }
+      },
+      "ask": {
+        "empty_disabled": true,
+        "selected_enabled": true,
+        "clicks": 2,
+        "receipt": "助手需要你的确认\n已提交回复\n采用哪种呈现方式？\n摘要"
+      },
+      "headline": "Plan 批准和退回各 1 分支；ask_user 选择后 2 点击并保留回执",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2188,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-12-A-L-plan-pending.png",
+      "screenshots/UI-12-A-L-plan-approve.png",
+      "screenshots/UI-12-A-L-plan-return-feedback.png",
+      "screenshots/UI-12-A-L-plan-return.png",
+      "screenshots/UI-12-A-L-ask-empty.png",
+      "screenshots/UI-12-A-L-ask-selected.png",
+      "screenshots/UI-12-A-L-ask-receipt.png"
+    ]
+  },
+  {
+    "id": "UI-13",
+    "weight": 5,
+    "status": "pass",
+    "score": 5,
+    "checks": {
+      "停止后下一轮可以完成": true,
+      "五次 interrupt 均返回 2xx": true,
+      "停止到恢复发送入口中位 ≤500 ms": true,
+      "确认后 +200 至 +900 ms 正文不再增长": true,
+      "停止原因可读": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "interruptions": [
+        {
+          "interrupt_status": 200,
+          "restored_ms": 236,
+          "sample_offsets_ms": [
+            187.0,
+            891.0
+          ],
+          "text_lengths": [
+            314,
+            314
+          ],
+          "unchanged": true,
+          "user_requested_visible": false,
+          "human_reason": true
+        },
+        {
+          "interrupt_status": 200,
+          "restored_ms": 225,
+          "sample_offsets_ms": [
+            188.0,
+            891.0
+          ],
+          "text_lengths": [
+            549,
+            549
+          ],
+          "unchanged": true,
+          "user_requested_visible": false,
+          "human_reason": true
+        },
+        {
+          "interrupt_status": 200,
+          "restored_ms": 128,
+          "sample_offsets_ms": [
+            188.0,
+            906.0
+          ],
+          "text_lengths": [
+            549,
+            549
+          ],
+          "unchanged": true,
+          "user_requested_visible": false,
+          "human_reason": true
+        },
+        {
+          "interrupt_status": 200,
+          "restored_ms": 222,
+          "sample_offsets_ms": [
+            188.0,
+            907.0
+          ],
+          "text_lengths": [
+            628,
+            628
+          ],
+          "unchanged": true,
+          "user_requested_visible": false,
+          "human_reason": true
+        },
+        {
+          "interrupt_status": 200,
+          "restored_ms": 209,
+          "sample_offsets_ms": [
+            187.0,
+            906.0
+          ],
+          "text_lengths": [
+            236,
+            236
+          ],
+          "unchanged": true,
+          "user_requested_visible": false,
+          "human_reason": true
+        }
+      ],
+      "stop_timing": {
+        "samples_ms": [
+          236,
+          225,
+          128,
+          222,
+          209
+        ],
+        "median_ms": 222,
+        "max_ms": 236
+      },
+      "headline": "停止到发送中位 222 ms，最大 236 ms；0/5 次显示 user_requested",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2172,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-13-A-L-generating.png",
+      "screenshots/UI-13-A-L-stop-plus-200ms.png",
+      "screenshots/UI-13-A-L-stop-plus-900ms.png",
+      "screenshots/UI-13-A-L-next-turn.png"
+    ]
+  },
+  {
+    "id": "UI-14",
+    "weight": 5,
+    "status": "pass",
+    "score": 5,
+    "checks": {
+      "一点击进入，并显示子角色及委派任务": true,
+      "返回按钮可与创建会话区分": true,
+      "模型、审批与用量对应当前会话": true,
+      "一点击返回且父历史保留": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "parent": {
+        "model": "deepseek-reasoner\nMed",
+        "approval": "自动编辑",
+        "usage": "2%"
+      },
+      "child": {
+        "model": "deepseek-reasoner\nMed",
+        "approval": "每次确认",
+        "usage": "2%"
+      },
+      "return_label": "返回父会话\n请让校对员给出一句观测摘要",
+      "child_trace": "当轮送模的上下文快照\n\n本轮消耗 2.3K tokens\n缓存命中率 0%\n本轮消费 $0.00000\n本轮工具快照\n共 3 个可用工具\nSystem Prompt\n静态系统指令\n未命中\n53\nTools (3)\n未命中\n614\nUser Message\n用户输入\n未命中\n12",
+      "session_config": [
+        {
+          "model": null,
+          "approval_mode": "auto_edit",
+          "title": "请让校对员给出一句观测摘要"
+        },
+        {
+          "model": null,
+          "approval_mode": "confirm_mutations",
+          "title": "[校对员] 给出一句观测摘要"
+        }
+      ],
+      "returned": {
+        "model": "deepseek-reasoner\nMed",
+        "approval": "自动编辑",
+        "usage": "2%"
+      },
+      "expected_configuration": [
+        {
+          "model": "deepseek-reasoner",
+          "approval": "自动编辑",
+          "display_pct": 2,
+          "observed": {
+            "model": "deepseek-reasoner\nMed",
+            "approval": "自动编辑",
+            "usage": "2%"
+          }
+        },
+        {
+          "model": "deepseek-reasoner",
+          "approval": "每次确认",
+          "display_pct": 2,
+          "observed": {
+            "model": "deepseek-reasoner\nMed",
+            "approval": "每次确认",
+            "usage": "2%"
+          }
+        }
+      ],
+      "headline": "进出各 1 点击；子会话返回控件显示「返回父会话\n请让校对员给出一句观测摘要」",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2187,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-14-A-L-parent-turn.png",
+      "screenshots/UI-14-A-L-child-header.png",
+      "screenshots/UI-14-A-L-child-trace.png",
+      "screenshots/UI-14-A-L-parent-restored.png"
+    ]
+  },
+  {
+    "id": "UI-15",
+    "weight": 5,
+    "status": "pass",
+    "score": 5,
+    "checks": {
+      "长轮水位上升且显示精度与分子分母匹配": true,
+      "压缩阈值有 token 单位": true,
+      "切轮后选择、用量、可用工具数及消息块都属于该轮": true,
+      "两个入口均最多两点击进入请求明细": true,
+      "请求工具快照与 Tool Result 各自核对": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "low": {
+        "display_pct": 2,
+        "usage": "2.3K / 128K",
+        "used": 2300,
+        "limit": 128000,
+        "threshold": "自动压缩阈值\n102K tokens",
+        "before_opening_pct": "2%",
+        "api_used": 2300,
+        "api_limit": 128000
+      },
+      "high": {
+        "display_pct": 23,
+        "usage": "29K / 128K",
+        "used": 29000,
+        "limit": 128000,
+        "threshold": "自动压缩阈值\n102K tokens",
+        "before_opening_pct": "23%",
+        "api_used": 29000,
+        "api_limit": 128000
+      },
+      "turns": [
+        {
+          "selected": "第 3 轮 · 请完整呈现长篇观测记录",
+          "expected_turn": 2,
+          "ui_total_initial": "30.9K",
+          "ui_total": "30.9K",
+          "actual_total": 30934,
+          "ui_tools": 18,
+          "actual_tools": 18,
+          "blocks": [
+            "System Prompt\n静态系统指令\n未命中\n945",
+            "Tools (18)\n未命中\n3.5K",
+            "User Message\n用户输入\n未命中\n9",
+            "Assistant Message\n未命中\n51",
+            "Tool Result (write)\n工具观测\n未命中\n11",
+            "Assistant Message\n未命中\n15",
+            "Injected (runtime: standard_write_verification)\n受托指令\n未命中\n52",
+            "Assistant Message\n未命中\n15",
+            "User Message\n用户输入\n未命中\n16",
+            "Assistant Message\n未命中\n15",
+            "User Message\n用户输入\n未命中\n14"
+          ],
+          "actual_block_titles": [
+            "System Prompt",
+            "Tools (18)",
+            "User Message",
+            "Assistant Message",
+            "Tool Result (write)",
+            "Assistant Message",
+            "Injected (runtime: standard_write_verification)",
+            "Assistant Message",
+            "User Message",
+            "Assistant Message",
+            "User Message"
+          ],
+          "actual_tool_results": 1
+        },
+        {
+          "selected": "第 2 轮 · 请给出一句简短观测结论",
+          "expected_turn": 1,
+          "ui_total_initial": "30.9K",
+          "ui_total": "2.3K",
+          "actual_total": 2303,
+          "ui_tools": 18,
+          "actual_tools": 18,
+          "blocks": [
+            "System Prompt\n静态系统指令\n未命中\n945",
+            "Tools (18)\n未命中\n3.5K",
+            "User Message\n用户输入\n未命中\n9",
+            "Assistant Message\n未命中\n51",
+            "Tool Result (write)\n工具观测\n未命中\n11",
+            "Assistant Message\n未命中\n15",
+            "Injected (runtime: standard_write_verification)\n受托指令\n未命中\n52",
+            "Assistant Message\n未命中\n15",
+            "User Message\n用户输入\n未命中\n16"
+          ],
+          "actual_block_titles": [
+            "System Prompt",
+            "Tools (18)",
+            "User Message",
+            "Assistant Message",
+            "Tool Result (write)",
+            "Assistant Message",
+            "Injected (runtime: standard_write_verification)",
+            "Assistant Message",
+            "User Message"
+          ],
+          "actual_tool_results": 1
+        }
+      ],
+      "headline": "2.3K / 128K（2%）→ 29K / 128K（23%）；核对 2 轮",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2187,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-15-A-L-low-waterline.png",
+      "screenshots/UI-15-A-L-high-waterline.png",
+      "screenshots/UI-15-A-L-tools-snapshot.png",
+      "screenshots/UI-15-A-L-system-prompt.png"
+    ]
+  },
+  {
+    "id": "UI-16",
+    "weight": 5,
+    "status": "pass",
+    "score": 5,
+    "checks": {
+      "进入扩展管理及切换分页各一点击": true,
+      "自动注入用量与开关各有独立说明": true,
+      "空 MCP 提示从新增开始": true,
+      "预设与世界书空态可见": true,
+      "开关成功后页面与服务端一致，刷新保持并恢复": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "skill": {
+        "before": true,
+        "response": false,
+        "after_reload": false,
+        "restored": true,
+        "status": 200
+      },
+      "headline": "管理入口和分页均 1 点击；技能 True→False→True",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2171,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          },
+          {
+            "kind": "blocked_external",
+            "ms": 30687,
+            "step": "核对技能开关响应、刷新及恢复",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": [
+          {
+            "kind": "request_failed",
+            "ms": 30671,
+            "step": "核对技能开关响应、刷新及恢复",
+            "path": "/api/extensions",
+            "method": "GET",
+            "resource": "fetch",
+            "teardown": false,
+            "reload": true,
+            "reason": "cancelled"
+          },
+          {
+            "kind": "request_failed",
+            "ms": 30671,
+            "step": "核对技能开关响应、刷新及恢复",
+            "path": "/api/events",
+            "method": "GET",
+            "resource": "fetch",
+            "teardown": false,
+            "reload": true,
+            "reason": "cancelled"
+          }
+        ]
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-16-A-L-skills.png",
+      "screenshots/UI-16-A-L-mcp-empty.png",
+      "screenshots/UI-16-A-L-presets-empty.png"
+    ]
+  },
+  {
+    "id": "UI-17",
+    "weight": 5,
+    "status": "pass",
+    "score": 5,
+    "checks": {
+      "Shift+Enter 两行成为一条消息且 Enter 只发送一次": true,
+      "project Tab 留在模态框": true,
+      "project Esc 关窗并还焦入口": true,
+      "settings Tab 留在模态框": true,
+      "settings Esc 关窗并还焦入口": true,
+      "键盘焦点同位裁剪像素差 ≥2% 且可见焦点环": true,
+      "高频目标命名、24 px 或间距豁免且邻近中心无误命中": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "keyboard": {
+        "draft": "键盘第一行\n键盘第二行",
+        "send_requests": 1,
+        "committed_matching": 1
+      },
+      "dialogs": {
+        "project": {
+          "walk": [
+            {
+              "tag": "INPUT",
+              "name": "例如：产品架构设计",
+              "test_id": null,
+              "inside": true,
+              "visible": true,
+              "outline": "none 3px rgb(22, 24, 29)",
+              "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
+              "x": 529.125,
+              "y": 387.75,
+              "w": 381.75,
+              "h": 36.25
+            },
+            {
+              "tag": "TEXTAREA",
+              "name": "简要说明项目内容或目标…",
+              "test_id": null,
+              "inside": true,
+              "visible": true,
+              "outline": "none 3px rgb(22, 24, 29)",
+              "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
+              "x": 529.125,
+              "y": 463.625,
+              "w": 381.75,
+              "h": 60.9375
+            },
+            {
+              "tag": "BUTTON",
+              "name": "取消",
+              "test_id": null,
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(75, 81, 98)",
+              "shadow": "none",
+              "x": 797.25,
+              "y": 546.84375,
+              "w": 51.375,
+              "h": 32.625
+            },
+            {
+              "tag": "BUTTON",
+              "name": "创建",
+              "test_id": null,
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(255, 255, 255)",
+              "shadow": "none",
+              "x": 855.875,
+              "y": 546.84375,
+              "w": 55,
+              "h": 32.625
+            },
+            {
+              "tag": "BUTTON",
+              "name": "关闭",
+              "test_id": null,
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(89, 101, 121)",
+              "shadow": "none",
+              "x": 885.5,
+              "y": 320.71875,
+              "w": 25.375,
+              "h": 25.375
+            },
+            {
+              "tag": "INPUT",
+              "name": "例如：产品架构设计",
+              "test_id": null,
+              "inside": true,
+              "visible": true,
+              "outline": "none 3px rgb(22, 24, 29)",
+              "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(59, 108, 246, 0) 0px 0px 0px 0.003125px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
+              "x": 529.125,
+              "y": 387.75,
+              "w": 381.75,
+              "h": 36.25
+            },
+            {
+              "tag": "TEXTAREA",
+              "name": "简要说明项目内容或目标…",
+              "test_id": null,
+              "inside": true,
+              "visible": true,
+              "outline": "none 3px rgb(22, 24, 29)",
+              "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
+              "x": 529.125,
+              "y": 463.625,
+              "w": 381.75,
+              "h": 60.9375
+            },
+            {
+              "tag": "BUTTON",
+              "name": "取消",
+              "test_id": null,
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(75, 81, 98)",
+              "shadow": "none",
+              "x": 797.25,
+              "y": 546.84375,
+              "w": 51.375,
+              "h": 32.625
+            }
+          ],
+          "closed": true,
+          "restored": true,
+          "after_escape": {
+            "tag": "BUTTON",
+            "name": "新建项目文件夹",
+            "test_id": "sidebar-new-project-btn",
+            "inside": false,
+            "visible": true,
+            "outline": "auto 3px rgb(89, 101, 121)",
+            "shadow": "none",
+            "x": 219.125,
+            "y": 156.71875,
+            "w": 25.375,
+            "h": 25.375
+          }
+        },
+        "settings": {
+          "walk": [
+            {
+              "tag": "BUTTON",
+              "name": "常规与外观",
+              "test_id": "settings-nav-general",
+              "inside": true,
+              "visible": false,
+              "outline": "none 3px rgb(22, 24, 29)",
+              "shadow": "none",
+              "x": 341.875,
+              "y": 200.359375,
+              "w": 173.25,
+              "h": 37.71875
+            },
+            {
+              "tag": "BUTTON",
+              "name": "Agent 配置",
+              "test_id": "settings-nav-agent",
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(75, 81, 98)",
+              "shadow": "none",
+              "x": 341.875,
+              "y": 241.703125,
+              "w": 173.25,
+              "h": 37.71875
+            },
+            {
+              "tag": "BUTTON",
+              "name": "记忆",
+              "test_id": "settings-nav-memory",
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(75, 81, 98)",
+              "shadow": "none",
+              "x": 341.875,
+              "y": 283.046875,
+              "w": 173.25,
+              "h": 37.71875
+            },
+            {
+              "tag": "BUTTON",
+              "name": "模型服务",
+              "test_id": "settings-nav-providers",
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(75, 81, 98)",
+              "shadow": "none",
+              "x": 341.875,
+              "y": 324.390625,
+              "w": 173.25,
+              "h": 37.71875
+            },
+            {
+              "tag": "BUTTON",
+              "name": "账号与退出",
+              "test_id": "settings-nav-account",
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(75, 81, 98)",
+              "shadow": "none",
+              "x": 341.875,
+              "y": 365.734375,
+              "w": 173.25,
+              "h": 37.71875
+            },
+            {
+              "tag": "BUTTON",
+              "name": "关闭设置",
+              "test_id": null,
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(89, 101, 121)",
+              "shadow": "none",
+              "x": 1058.25,
+              "y": 162,
+              "w": 29,
+              "h": 29
+            },
+            {
+              "tag": "BUTTON",
+              "name": "浅色模式\n通透纯白与柔光渐变",
+              "test_id": "theme-option-light",
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(22, 24, 29)",
+              "shadow": "rgb(59, 108, 246) 0px 0px 0px 1.5px",
+              "x": 548.75,
+              "y": 253.40625,
+              "w": 172.25,
+              "h": 96.234375
+            },
+            {
+              "tag": "BUTTON",
+              "name": "深色模式\n柔和纯黑极简视觉",
+              "test_id": "theme-option-dark",
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(22, 24, 29)",
+              "shadow": "none",
+              "x": 731.875,
+              "y": 253.40625,
+              "w": 172.25,
+              "h": 96.234375
+            },
+            {
+              "tag": "BUTTON",
+              "name": "跟随系统\n自动匹配设备外观",
+              "test_id": "theme-option-system",
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(22, 24, 29)",
+              "shadow": "none",
+              "x": 915,
+              "y": 253.40625,
+              "w": 172.25,
+              "h": 96.234375
+            },
+            {
+              "tag": "SELECT",
+              "name": "简体中文\nEnglish",
+              "test_id": null,
+              "inside": true,
+              "visible": true,
+              "outline": "none 3px rgb(22, 24, 29)",
+              "shadow": "none",
+              "x": 548.75,
+              "y": 401.859375,
+              "w": 203,
+              "h": 36.25
+            },
+            {
+              "tag": "BUTTON",
+              "name": "常规与外观",
+              "test_id": "settings-nav-general",
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(22, 24, 29)",
+              "shadow": "none",
+              "x": 341.875,
+              "y": 200.359375,
+              "w": 173.25,
+              "h": 37.71875
+            },
+            {
+              "tag": "BUTTON",
+              "name": "Agent 配置",
+              "test_id": "settings-nav-agent",
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(75, 81, 98)",
+              "shadow": "none",
+              "x": 341.875,
+              "y": 241.703125,
+              "w": 173.25,
+              "h": 37.71875
+            },
+            {
+              "tag": "BUTTON",
+              "name": "记忆",
+              "test_id": "settings-nav-memory",
+              "inside": true,
+              "visible": true,
+              "outline": "auto 3px rgb(75, 81, 98)",
+              "shadow": "none",
+              "x": 341.875,
+              "y": 283.046875,
+              "w": 173.25,
+              "h": 37.71875
+            }
+          ],
+          "closed": true,
+          "restored": true,
+          "after_escape": {
+            "tag": "BUTTON",
+            "name": "系统设置",
+            "test_id": "sidebar-settings-btn",
+            "inside": false,
+            "visible": true,
+            "outline": "auto 3px rgb(75, 81, 98)",
+            "shadow": "none",
+            "x": 215.5,
+            "y": 858,
+            "w": 29,
+            "h": 29
+          }
+        }
+      },
+      "focus": {
+        "L": {
+          "changed_pct": 9.097,
+          "focus": {
+            "tag": "INPUT",
+            "name": "例如：产品架构设计",
+            "test_id": null,
+            "inside": true,
+            "visible": true,
+            "outline": "none 3px rgb(22, 24, 29)",
+            "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(59, 108, 246, 0.28) 0px 0px 0px 2px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
+            "x": 529.125,
+            "y": 387.75,
+            "w": 381.75,
+            "h": 36.25
+          },
+          "before_style": {
+            "shadow": "none",
+            "outline": "none 3px rgb(22, 24, 29)"
+          },
+          "after_style": {
+            "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(59, 108, 246, 0.28) 0px 0px 0px 2px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
+            "outline": "none 3px rgb(22, 24, 29)"
+          },
+          "aligned": true,
+          "entry_focused": true
+        },
+        "D": {
+          "changed_pct": 9.097,
+          "focus": {
+            "tag": "INPUT",
+            "name": "例如：产品架构设计",
+            "test_id": null,
+            "inside": true,
+            "visible": true,
+            "outline": "none 3px rgb(242, 243, 245)",
+            "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(91, 139, 255, 0.32) 0px 0px 0px 2px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
+            "x": 529.125,
+            "y": 387.75,
+            "w": 381.75,
+            "h": 36.25
+          },
+          "before_style": {
+            "shadow": "none",
+            "outline": "none 3px rgb(242, 243, 245)"
+          },
+          "after_style": {
+            "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(91, 139, 255, 0.32) 0px 0px 0px 2px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
+            "outline": "none 3px rgb(242, 243, 245)"
+          },
+          "aligned": true,
+          "entry_focused": true
+        }
+      },
+      "hot_targets": {
+        "L": [
+          {
+            "target": true,
+            "name": "跳转到第 1 轮提问",
+            "test_id": null,
+            "x": 260,
+            "y": 376.546875,
+            "cx": 272.6875,
+            "cy": 389.234375,
+            "width": 25.375,
+            "height": 25.375,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "跳转到第 2 轮提问",
+            "test_id": null,
+            "x": 260,
+            "y": 401.921875,
+            "cx": 272.6875,
+            "cy": 414.609375,
+            "width": 25.375,
+            "height": 25.375,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "刷新当前文件",
+            "test_id": null,
+            "x": 1371.125,
+            "y": 50.8125,
+            "cx": 1383.8125,
+            "cy": 63.5,
+            "width": 25.375,
+            "height": 25.375,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "新建文件",
+            "test_id": null,
+            "x": 1291.875,
+            "y": 90,
+            "cx": 1304.875,
+            "cy": 103,
+            "width": 26,
+            "height": 26,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "新建文件夹",
+            "test_id": null,
+            "x": 1319.6875,
+            "y": 90,
+            "cx": 1332.6875,
+            "cy": 103,
+            "width": 26,
+            "height": 26,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "上传至根目录",
+            "test_id": "workspace-upload-btn",
+            "x": 1347.5,
+            "y": 90,
+            "cx": 1360.5,
+            "cy": 103,
+            "width": 26,
+            "height": 26,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "项目知识库索引状态 (Hybrid RAG)",
+            "test_id": "workspace-kb-btn",
+            "x": 1375.3125,
+            "y": 90,
+            "cx": 1388.3125,
+            "cy": 103,
+            "width": 26,
+            "height": 26,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "刷新文件树",
+            "test_id": null,
+            "x": 1403.125,
+            "y": 90,
+            "cx": 1416.125,
+            "cy": 103,
+            "width": 26,
+            "height": 26,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          }
+        ],
+        "D": [
+          {
+            "target": true,
+            "name": "跳转到第 1 轮提问",
+            "test_id": null,
+            "x": 260,
+            "y": 376.546875,
+            "cx": 272.6875,
+            "cy": 389.234375,
+            "width": 25.375,
+            "height": 25.375,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "跳转到第 2 轮提问",
+            "test_id": null,
+            "x": 260,
+            "y": 401.921875,
+            "cx": 272.6875,
+            "cy": 414.609375,
+            "width": 25.375,
+            "height": 25.375,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "刷新当前文件",
+            "test_id": null,
+            "x": 1371.125,
+            "y": 50.8125,
+            "cx": 1383.8125,
+            "cy": 63.5,
+            "width": 25.375,
+            "height": 25.375,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "新建文件",
+            "test_id": null,
+            "x": 1291.875,
+            "y": 90,
+            "cx": 1304.875,
+            "cy": 103,
+            "width": 26,
+            "height": 26,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "新建文件夹",
+            "test_id": null,
+            "x": 1319.6875,
+            "y": 90,
+            "cx": 1332.6875,
+            "cy": 103,
+            "width": 26,
+            "height": 26,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "上传至根目录",
+            "test_id": "workspace-upload-btn",
+            "x": 1347.5,
+            "y": 90,
+            "cx": 1360.5,
+            "cy": 103,
+            "width": 26,
+            "height": 26,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "项目知识库索引状态 (Hybrid RAG)",
+            "test_id": "workspace-kb-btn",
+            "x": 1375.3125,
+            "y": 90,
+            "cx": 1388.3125,
+            "cy": 103,
+            "width": 26,
+            "height": 26,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          },
+          {
+            "target": true,
+            "name": "刷新文件树",
+            "test_id": null,
+            "x": 1403.125,
+            "y": 90,
+            "cx": 1416.125,
+            "cy": 103,
+            "width": 26,
+            "height": 26,
+            "center_hit": true,
+            "effective_24": false,
+            "effective_44": false,
+            "size": true,
+            "spacing_exception": false,
+            "pass": true
+          }
+        ]
+      },
+      "headline": "新建项目 Tab 逃逸 0 次，Esc 关闭 True；系统设置还焦 True；热区失败 0 个次",
+      "network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2187,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-17-A-L-newline-draft.png",
+      "screenshots/UI-17-A-L-project-last-button.png",
+      "screenshots/UI-17-A-L-project-after-escape.png",
+      "screenshots/UI-17-A-L-settings-after-escape.png",
+      "screenshots/UI-17-A-L-focus-before.png",
+      "screenshots/UI-17-A-L-focus-after.png",
+      "screenshots/UI-17-A-L-target-sizes.png",
+      "screenshots/UI-17-A-D-focus-before.png",
+      "screenshots/UI-17-A-D-focus-after.png",
+      "screenshots/UI-17-A-D-target-sizes.png"
+    ]
+  },
+  {
+    "id": "UI-18",
+    "weight": 6,
+    "status": "pass",
+    "score": 6,
+    "checks": {
+      "搜索不存在名称显示空结果": true,
+      "项目空名提示指出字段且没有无效 POST": true,
+      "503 显示可读原因并保留项目名": true,
+      "仅注入一次并在一次重试后只创建一个项目": true,
+      "无故障轮得到可见回复，没有静默失败": true,
+      "正常操作中未解释一方网络错误和未处理异常均为零": true
+    },
+    "failures": [],
+    "gaps": [],
+    "measurements": {
+      "retry_status": 201,
+      "fault": {
+        "hits": 1,
+        "post_statuses": [
+          503,
+          201
+        ],
+        "created": 1,
+        "visible_reason": "服务暂时不可用，请重试"
+      },
+      "normal_network": {
+        "expected": [],
+        "unexpected": [],
+        "matched_console": [],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 23156,
+            "step": "独立无注入会话控制台与网络",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      },
+      "headline": "创建状态 [503, 201]，重试生成 1 个项目；独立无故障会话未解释异常 0 条",
+      "network": {
+        "expected": [
+          {
+            "kind": "http",
+            "ms": 15093,
+            "step": "一次性 503 项目创建与重试",
+            "path": "/api/projects",
+            "method": "POST",
+            "status": 503,
+            "injected": true,
+            "anonymous": false
+          }
+        ],
+        "unexpected": [],
+        "matched_console": [
+          {
+            "console": {
+              "kind": "console_error",
+              "ms": 15109,
+              "step": "一次性 503 项目创建与重试",
+              "path": "/api/projects",
+              "status": 503,
+              "resource_error": true,
+              "signature": "resource"
+            },
+            "request": {
+              "kind": "http",
+              "ms": 15093,
+              "step": "一次性 503 项目创建与重试",
+              "path": "/api/projects",
+              "method": "POST",
+              "status": 503,
+              "injected": true,
+              "anonymous": false
+            }
+          }
+        ],
+        "warnings": [],
+        "blocked_external": [
+          {
+            "kind": "blocked_external",
+            "ms": 2187,
+            "step": "setup",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          },
+          {
+            "kind": "blocked_external",
+            "ms": 23156,
+            "step": "独立无注入会话控制台与网络",
+            "host": "fonts.googleapis.com",
+            "resource": "stylesheet"
+          }
+        ],
+        "teardown_cancelled": [],
+        "reload_cancelled": []
+      }
+    },
+    "screenshots": [
+      "screenshots/UI-18-A-L-search-empty.png",
+      "screenshots/UI-18-A-L-project-empty-name.png",
+      "screenshots/UI-18-A-L-create-503-retained.png",
+      "screenshots/UI-18-A-L-retry-created.png"
+    ]
+  }
+]
