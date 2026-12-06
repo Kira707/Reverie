@@ -177,6 +177,7 @@ def make_l3_artifact_offload_hook(
             archive_line = 2 if first_row_clipped else min(len(rows) + 1, len(selected) + 2)
             unit = "entries" if source.get("directory") else "lines"
             preview = format_read_page(source["path"], unit, start, end, output.read_total_lines, selected)
+            source["archive_end_line"] = source["end_line"]
             source["end_line"] = end
             if end < output.source["end_line"]:
                 source.pop("end_page", None)

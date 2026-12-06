@@ -78,6 +78,7 @@ class ToolOutput:
     output_omitted_bytes: int = 0
     archive_slot: tuple[int, int] | None = None
     read_total_lines: int | None = None
+    todos: list[dict[str, str]] | None = None
 
 
 @dataclass(slots=True)

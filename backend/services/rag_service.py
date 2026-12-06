@@ -28,9 +28,11 @@ from backend.services.workspace_files import (
 )
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+|[\u4e00-\u9fff]")
-_PAGE_MARKER_RE = re.compile(r"^(?:-----+|<!--\s*page\s*(\d+)\s*-->)$", re.IGNORECASE)
+_PAGE_MARKER_RE = re.compile(r"^<!--\s*page\s*(\d+)\s*-->$", re.IGNORECASE)
+_LEGACY_PAGE_END_RE = re.compile(r"^--- end of page=(\d+) ---$", re.IGNORECASE)
 _RRF_K = 60.0
 _EMBEDDING_BATCH_SIZE = 64
+_CHUNK_FORMAT_VERSION = 2
 IndexMode = Literal["incremental", "rebuild"]
 
 
@@ -91,11 +93,16 @@ def chunk_parsed_markdown(
         return []
 
     chunks: list[MarkdownChunk] = []
-    cur_lines: list[tuple[int, str, int]] = []  # (1-based line_no, text, page_no)
+    is_pdf = doc_name.casefold().endswith(".pdf")
+    explicit_pages = is_pdf and any(_PAGE_MARKER_RE.fullmatch(line.strip()) for line in lines)
+    legacy_pages = is_pdf and not explicit_pages and any(
+        _LEGACY_PAGE_END_RE.fullmatch(line.strip()) or re.fullmatch(r"-{5,}", line.strip()) for line in lines
+    )
+    cur_lines: list[tuple[int, str, int | None]] = []  # (1-based line_no, text, page_no)
     cur_chars = 0
-    page_no = 1
+    page_no = 1 if not is_pdf or explicit_pages or legacy_pages else None
 
-    def _flush() -> None:
+    def _flush(*, keep_overlap: bool = True) -> None:
         nonlocal cur_lines, cur_chars
         non_empty = [item for item in cur_lines if item[1].strip()]
         if not non_empty:
@@ -117,7 +124,7 @@ def chunk_parsed_markdown(
                 content=body,
             )
         )
-        if overlap_lines > 0 and len(cur_lines) > overlap_lines:
+        if keep_overlap and overlap_lines > 0 and len(cur_lines) > overlap_lines:
             cur_lines = cur_lines[-overlap_lines:]
             cur_chars = sum(len(item[1]) + 1 for item in cur_lines)
         else:
@@ -125,11 +132,19 @@ def chunk_parsed_markdown(
             cur_chars = 0
 
     for idx, line in enumerate(lines, start=1):
-        m = _PAGE_MARKER_RE.match(line.strip())
+        marker = line.strip()
+        m = _PAGE_MARKER_RE.fullmatch(marker) if explicit_pages else None
         if m:
-            _flush()
-            page_no = int(m.group(1)) if m.group(1) else page_no + 1
+            _flush(keep_overlap=False)
+            page_no = int(m.group(1))
             continue
+        if legacy_pages:
+            # PyMuPDF's older end marker contains its zero-based physical page index.
+            legacy_end = _LEGACY_PAGE_END_RE.fullmatch(marker)
+            if legacy_end or re.fullmatch(r"-{5,}", marker):
+                _flush(keep_overlap=False)
+                page_no = int(legacy_end.group(1)) + 2 if legacy_end else (page_no or 1) + 1
+                continue
 
         # Flush cleanly before a major Markdown heading when buffer already holds substantial text.
         if line.startswith("#") and cur_chars >= max_chars // 3:
@@ -498,11 +513,12 @@ class RAGService:
                 for rel, digest, metadata in rows:
                     existing.setdefault(rel, set()).add((
                         digest, metadata.get("parsed_path"), metadata.get("content_sha256"),
+                        metadata.get("chunk_format_version"),
                     ))
 
         unchanged = {
             rel for rel, source in sources.items()
-            if existing.get(rel) == {(source.sha256, source.content_path, source.content_sha256)}
+            if existing.get(rel) == {(source.sha256, source.content_path, source.content_sha256, _CHUNK_FORMAT_VERSION)}
         }
         pending = [source for rel, source in sources.items() if rel not in unchanged]
 
@@ -556,6 +572,7 @@ class RAGService:
                         metadata_json={
                             "doc_name": chunk.doc_name, "parsed_path": chunk.parsed_path,
                             "content_sha256": source.content_sha256, "page_no": chunk.page_no,
+                            "chunk_format_version": _CHUNK_FORMAT_VERSION,
                             "start_line": chunk.start_line, "end_line": chunk.end_line,
                         },
                     ))

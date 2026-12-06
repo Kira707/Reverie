@@ -16,6 +16,7 @@ import {
   type PlanPhase,
   type RagCitation,
   type SessionEvent,
+  type TodoItem,
   type ToolSource,
 } from '@/types/events';
 import type {
@@ -411,6 +412,8 @@ export function projectSessionUiState(
 
   // Pass 2: fold active events into RenderTurn[], CompactionDivider[], citations, and Goal/Plan state.
   const streamItems: StreamItem[] = [];
+  let todos: TodoItem[] = [];
+  let todoSeq = -1;
   const turns: RenderTurn[] = [];
   const toolIndex = new Map<string, ToolCallItem>();
   const toolBySuspensionId = new Map<string, ToolCallItem>();
@@ -908,6 +911,19 @@ export function projectSessionUiState(
 
       case EVENT_TYPES.TOOL_RESULT: {
         const callId = ev.data.tool_call_id;
+        if (ev.data.name === 'todo_write' && !ev.data.is_error) {
+          const legacy = ev.data.content?.startsWith('Updated todo list:\n');
+          const snapshot = ev.data.todos ?? (legacy ? [...ev.data.content.matchAll(
+            /^\[( |~|x)\] \(([^\n]*?)\) ([^\n]*)$/gm,
+          )].map((match): TodoItem => ({
+            id: match[2] ?? '', content: match[3] ?? '',
+            status: match[1] === 'x' ? 'completed' : match[1] === '~' ? 'in_progress' : 'pending',
+          })) : null);
+          if (snapshot) {
+            todos = snapshot;
+            todoSeq = ev.seq;
+          }
+        }
         unresolvedApprovals.delete(callId);
         const citations = Array.isArray(ev.data.citations) ? ev.data.citations : [];
         for (const c of citations) {
@@ -1053,12 +1069,17 @@ export function projectSessionUiState(
             ? Object.keys(rawPruned).length
             : 0;
         const summary = ev.data.summary ?? '';
+        if (Array.isArray(ev.data.todos) && coversToSeq >= todoSeq) {
+          todos = ev.data.todos;
+          todoSeq = coversToSeq;
+        }
         const divider: CompactionDividerItem = {
           id: `compaction-${ev.seq}`,
           seq: ev.seq,
           coversToSeq,
           prunedCount,
           summary,
+          tier: ev.data.tier,
           timeMs: ev.time_ms,
         };
         streamItems.push({ kind: 'compaction', compaction: divider });
@@ -1235,6 +1256,7 @@ export function projectSessionUiState(
 
   return {
     streamItems,
+    todos,
     turns,
     annotatedEvents,
     rolledBackRanges,

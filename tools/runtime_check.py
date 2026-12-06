@@ -63,6 +63,7 @@ from backend.reverie_runtime.sandbox import (
     contained_path,
     validate_sandbox_argv,
 )
+from backend.reverie_runtime.session.compaction import HANDOFF_SECTIONS
 from backend.reverie_runtime.session import (
     MemoryEventStore,
     build_structured_prompt_view,
@@ -444,7 +445,9 @@ async def check_plan_goal_modes_and_compaction() -> str:
         assert g_evs[-1].data["goal_progress"]["completed"] is True
 
         # L2 compaction preserves static prefix.
-        c_model = _ScriptedModel([LLMResult(content="Compacted summary.")])
+        c_model = _ScriptedModel([LLMResult(
+            content="\n\n".join(f"## {section}\nCompacted summary." for section in HANDOFF_SECTIONS),
+        )])
         c_ctx = RuntimeContext(
             session_id="chk-goal",
             project_id="p",

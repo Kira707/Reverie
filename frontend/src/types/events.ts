@@ -298,6 +298,12 @@ export type ToolApprovalEvent = SessionEventBase<
   }
 >;
 
+export interface TodoItem {
+  id: string;
+  content: string;
+  status: 'pending' | 'in_progress' | 'completed';
+}
+
 export type ToolResultEvent = SessionEventBase<
   typeof EVENT_TYPES.TOOL_RESULT,
   {
@@ -311,6 +317,7 @@ export type ToolResultEvent = SessionEventBase<
     stops_turn?: boolean;
     ui_diff?: string;
     citations?: RagCitation[];
+    todos?: TodoItem[];
     source_kind?: ToolSource['source_kind'];
     source?: ToolSource;
   }
@@ -373,6 +380,9 @@ export type CompactionSummaryEvent = SessionEventBase<
     covered_to_seq?: number;
     pruned_calls?: Record<string, string> | string[];
     summary: string;
+    tier?: 'l1' | 'l2';
+    todos?: TodoItem[] | null;
+    active_skills?: string[];
   }
 >;
 

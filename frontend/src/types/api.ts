@@ -248,6 +248,23 @@ export interface ProjectUpdate {
   settings_json?: Record<string, unknown>;
 }
 
+export type ProjectSkillStatus = 'experimental' | 'active' | 'disabled';
+
+export interface ProjectSkillOut {
+  name: string;
+  description: string;
+  path: string;
+  status: ProjectSkillStatus;
+  revision: string;
+  document_sha256: string;
+  resources: string[];
+}
+
+export interface ProjectSkillsOut {
+  skills: ProjectSkillOut[];
+  diagnostics: string[];
+}
+
 export interface ProjectOut {
   id: string;
   owner_id: string;
@@ -313,6 +330,9 @@ export interface FilePreviewResponse {
   parse_status: ParseStatus;
   parse_error: string | null;
   parsed_content: string | null;
+  first_line?: number | null;
+  last_line?: number | null;
+  total_lines?: number | null;
 }
 
 export interface FileUpdateRequest {

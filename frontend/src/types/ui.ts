@@ -10,6 +10,7 @@ import type {
   PlanPhase,
   RagCitation,
   SessionEvent,
+  TodoItem,
   ToolArtifact,
   ToolSource,
   UserAttachment,
@@ -188,6 +189,7 @@ export interface CompactionDividerItem {
   prunedCount: number;
   summary: string;
   timeMs: number;
+  tier?: 'l1' | 'l2';
 }
 
 export type StreamItem =
@@ -226,6 +228,7 @@ export interface AnnotatedEvent {
 
 export interface ProjectedSessionState {
   streamItems: StreamItem[];
+  todos: TodoItem[];
   turns: RenderTurn[];
   annotatedEvents: AnnotatedEvent[];
   rolledBackRanges: RolledBackRange[];

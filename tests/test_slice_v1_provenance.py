@@ -79,4 +79,5 @@ async def test_tool_sources_report_redirect_and_parsed_location(tmp_path):
     assert document.source == {
         "source_kind": "document", "path": companion, "parsed_path": companion,
         "original_path": "manual.pdf", "start_line": 3, "end_line": 3, "start_page": 2, "end_page": 2,
+        "total_lines": 3,
     }

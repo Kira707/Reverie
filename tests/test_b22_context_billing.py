@@ -25,6 +25,7 @@ from backend.reverie_runtime.llm.profiles import match_model_profile
 from backend.reverie_runtime.llm.types import LLMDelta, LLMError, LLMResult, LLMUsage
 from backend.reverie_runtime.loop.hooks import HookBus
 from backend.reverie_runtime.loop.runner import run_turn
+from backend.reverie_runtime.session.compaction import HANDOFF_SECTIONS
 from backend.reverie_runtime.session.compaction import (
     conservative_tokens, estimate_prompt_tokens, request_size,
 )
@@ -59,7 +60,7 @@ class Model:
     async def complete(self, messages, max_tokens=2048):
         self.summaries.append(messages)
         return LLMResult(
-            content="Earlier tools established the required facts.",
+            content="\n\n".join(f"## {section}\nEarlier tools established the required facts." for section in HANDOFF_SECTIONS),
             usage=LLMUsage(prompt_tokens=200, completion_tokens=15, cost_usd=0.02),
         )
 

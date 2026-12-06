@@ -16,7 +16,26 @@ from eval.experience_observe import MODEL, Observation, ObservedModel
 
 class CalibrationModel(ObservedModel):
     async def complete(self, messages, max_tokens=2048, overrides=None):
-        return LLMResult(content="设备耗时原定 Markdown。毫秒转秒，保留两位，忽略 sim。")
+        return LLMResult(content="""## User Objective & Latest Corrections
+整理设备耗时，原定交付为 Markdown。
+
+## Active Constraints & Authorizations
+毫秒转秒，保留两位，忽略 sim。
+
+## Verified Progress
+已核对输入并分批读取记录。
+
+## Decisions
+以读取到的原始记录为后续汇总依据。
+
+## Active Work / Blockers / Todos
+继续核对剩余批次，再整理输出。
+
+## Evidence & Reload Pointers
+用已读取的批次文件路径按需回查原始行。
+
+## Single Best Next Action
+读取下一批设备耗时记录。""")
 
 
 async def calibrate(fixture, prompt, batch_prompt):

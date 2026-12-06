@@ -40,12 +40,17 @@ from backend.reverie_runtime.loop import (
     resume_turn,
     run_turn,
 )
+from backend.reverie_runtime.session.compaction import HANDOFF_SECTIONS
 from backend.reverie_runtime.session import (
     MemoryEventStore,
     compact_session,
     derive_messages,
 )
 from backend.reverie_runtime.tools import build_runtime_registry
+
+
+def _handoff(text: str) -> str:
+    return "\n\n".join(f"## {section}\n{text}" for section in HANDOFF_SECTIONS)
 
 
 class _ScriptedModel:
@@ -82,7 +87,7 @@ class _ScriptedModel:
         self.complete_calls.append(messages)
         if self._complete:
             return self._complete.pop(0)
-        return LLMResult(content="Rolling summary: preserved key findings and keep_hint.")
+        return LLMResult(content=_handoff("Rolling summary preserves key findings and keep_hint."))
 
 
 async def test_plan_mode_readonly_lock_and_approval_unlock(tmp_path: Path) -> None:
@@ -363,7 +368,7 @@ async def test_three_tier_compaction_l1_l2_deterministic_and_api_route(tmp_path:
             LLMResult(content="A2", finish_reason="stop"),
         ],
         complete_steps=[LLMResult(
-            content="API compacted summary preserving keep_hint.",
+            content=_handoff("API compacted summary preserving keep_hint."),
             usage=LLMUsage(prompt_tokens=150, completion_tokens=20, cost_usd=0.04),
         )],
     )

@@ -51,12 +51,14 @@ class ContextInjectionEngine:
         lorebook_entries: tuple[LorebookEntry, ...] | list[LorebookEntry] = (),
         auto_inject_skills: bool = True,
         max_injections_per_turn: int = 8,
+        tail_skill_catalogue: str | None = None,
     ) -> None:
         self._skills_dir = Path(skills_dir) if skills_dir is not None else None
         self._resolved_skills = tuple(skills) if skills is not None else None
         self._lorebook = tuple(lorebook_entries)
         self._auto_inject_skills = auto_inject_skills
         self._max_per_turn = max(1, max_injections_per_turn)
+        self._tail_skill_catalogue = tail_skill_catalogue
 
     async def __call__(self, ctx: RuntimeContext, user_text: str) -> list[dict[str, Any]]:
         active = _filter_rolled_back(await read_context(ctx.store, ctx.session_id))
@@ -102,6 +104,13 @@ class ContextInjectionEngine:
             if source in ("skill", "lorebook") and key
             and (source, key) not in candidates and not payload.get("revoked")
         ]
+        catalogue = visible.get(("skill_catalogue", "effective"))
+        if self._tail_skill_catalogue is not None:
+            content = "Use this current skill catalogue for new loads. It supersedes the static index.\n" + self._tail_skill_catalogue
+            if catalogue is None or catalogue.get("content_hash") != context_content_hash(content):
+                injections.append(make_context_injected_data("skill_catalogue", "effective", content))
+        elif catalogue and not catalogue.get("revoked"):
+            injections.append(make_context_injected_data("skill_catalogue", "effective", "", revoked=True))
         added = 0
         for (source, key), (content, matched) in candidates.items():
             previous = visible.get((source, key), {})

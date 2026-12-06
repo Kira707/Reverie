@@ -20,10 +20,14 @@ async def tool_todo_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
     normalized: list[dict[str, str]] = []
     lines: list[str] = []
+    seen: set[str] = set()
     for idx, item in enumerate(raw_items, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"Todo item #{idx} must be an object")
-        item_id = str(item.get("id") or f"t{idx}")
+        item_id = str(item.get("id") or f"t{idx}").strip()
+        if not item_id or item_id in seen:
+            raise ValueError("Todo IDs must be unique and non-empty")
+        seen.add(item_id)
         content = str(item.get("content") or "").strip()
         status = str(item.get("status") or "pending").strip().lower()
         if not content:
@@ -39,7 +43,7 @@ async def tool_todo_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
     ctx.metadata["todos"] = normalized
     body = "Updated todo list:\n" + ("\n".join(lines) if lines else "(empty)")
-    return ToolOutput(content=body)
+    return ToolOutput(content=body, todos=normalized)
 
 
 async def tool_submit_plan(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
@@ -115,14 +119,19 @@ async def tool_load_skill(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         header = f"# {skill.name}: {resource_path} (starting at line {start_line})"
         if next_line is not None:
             header += f"\nNext page: start_line={next_line}"
-        return ToolOutput(content=f"{header}\n\n{content}")
+        return ToolOutput(content=f"{header}\n\n{content}", source={
+            "source_kind": "runtime", "name": name, "resource_path": resource_path,
+            "start_line": start_line, "next_line": next_line,
+        })
 
     header = f"# Skill Loaded: {skill.name}\nSource: {skill.source_path}"
     resources = (*skill.scripts, *skill.references)
     if resources:
         header += "\nPackage resources (pass a path as resource_path):\n"
         header += "\n".join(f"- {path}" for path in resources)
-    return ToolOutput(content=f"{header}\n\n{skill.body}")
+    return ToolOutput(content=f"{header}\n\n{skill.body}", source={
+        "source_kind": "runtime", "name": name, "resources": list(resources[:3]),
+    })
 
 
 async def tool_switch_mode(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:

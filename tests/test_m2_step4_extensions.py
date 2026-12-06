@@ -71,7 +71,7 @@ class _ScriptedModel:
 
 
 async def test_skills_hot_scan_diagnostics_load_skill_and_tail_injection(tmp_path: Path) -> None:
-    # Builtin preset skills (3 general-purpose skills) must scan cleanly with 0 diagnostics.
+    # Built-in skills default to pull and scan cleanly.
     builtin_scan = scan_skills()
     names = [s.name for s in builtin_scan.skills]
     assert "codebase-architecture-audit" in names
@@ -80,6 +80,7 @@ async def test_skills_hot_scan_diagnostics_load_skill_and_tail_injection(tmp_pat
     assert "academic-literature-review" not in names
     assert "scientific-plotting" not in names
     assert builtin_scan.diagnostics == ()
+    assert len(names) == 7 and all(skill.mode == "pull" for skill in builtin_scan.skills)
     assert "codebase-architecture-audit" in build_l1_catalogue(builtin_scan.skills)
 
     # Hot-scan reports exact file path & line number for broken YAML frontmatter.
@@ -156,7 +157,7 @@ async def test_skills_hot_scan_diagnostics_load_skill_and_tail_injection(tmp_pat
     evs = [e async for e in run_turn(ctx, "Please run data analysis on prefix cache hit rate")]
     inj_events = [e for e in evs if e.type == CONTEXT_INJECTED]
     sources_keys = {(e.data["source"], e.data["key"]) for e in inj_events}
-    assert ("skill", "data-analysis-report") in sources_keys
+    assert ("skill", "data-analysis-report") not in sources_keys
     assert ("lorebook", "Reverie Lore") in sources_keys
 
     msgs = derive_messages(await store.read("sess-inj"))

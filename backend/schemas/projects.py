@@ -10,6 +10,27 @@ from pydantic import BaseModel, ConfigDict, Field
 
 ParseStatus = Literal["none", "queued", "ready", "failed"]
 PreviewKind = Literal["text", "markdown", "pdf", "image", "csv", "html", "binary"]
+ProjectSkillStatus = Literal["experimental", "active", "disabled"]
+
+
+class ProjectSkillOut(BaseModel):
+    name: str
+    description: str
+    path: str
+    status: ProjectSkillStatus
+    revision: str
+    document_sha256: str
+    resources: list[str]
+
+
+class ProjectSkillsOut(BaseModel):
+    skills: list[ProjectSkillOut]
+    diagnostics: list[str]
+
+
+class ProjectSkillUpdate(BaseModel):
+    status: ProjectSkillStatus
+    expected_revision: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class ProjectCreate(BaseModel):
@@ -96,6 +117,9 @@ class FilePreviewResponse(BaseModel):
     parse_status: ParseStatus = "none"
     parse_error: str | None = None
     parsed_content: str | None = None
+    first_line: int | None = None
+    last_line: int | None = None
+    total_lines: int | None = None
 
 
 class FileUpdateRequest(BaseModel):

@@ -44,6 +44,9 @@ import type {
   ProfileUpdate,
   ProjectCreate,
   ProjectOut,
+  ProjectSkillOut,
+  ProjectSkillsOut,
+  ProjectSkillStatus,
   ProjectTreeResponse,
   ProjectUpdate,
   ProviderCreate,
@@ -328,6 +331,19 @@ export function listProjectsApi(): Promise<ProjectOut[]> {
   return apiFetch<ProjectOut[]>('/api/projects');
 }
 
+export function listProjectSkillsApi(projectId: string): Promise<ProjectSkillsOut> {
+  return apiFetch<ProjectSkillsOut>(`/api/projects/${encodeURIComponent(projectId)}/skills`);
+}
+
+export function updateProjectSkillApi(
+  projectId: string, skill: ProjectSkillOut, status: ProjectSkillStatus,
+): Promise<ProjectSkillOut> {
+  return apiFetch<ProjectSkillOut>(
+    `/api/projects/${encodeURIComponent(projectId)}/skills/${encodeURIComponent(skill.name)}`,
+    { method: 'PATCH', body: JSON.stringify({ status, expected_revision: skill.revision }) },
+  );
+}
+
 export function getProjectTreeApi(): Promise<ProjectTreeResponse> {
   return apiFetch<ProjectTreeResponse>('/api/projects/tree');
 }
@@ -360,9 +376,14 @@ export function previewProjectFileApi(
   projectId: string,
   filePath: string,
   full = false,
+  lines?: { start: number; end: number },
 ): Promise<FilePreviewResponse> {
   const qs = new URLSearchParams({ path: filePath });
   if (full) qs.set('full', 'true');
+  if (lines) {
+    qs.set('start_line', String(lines.start));
+    qs.set('end_line', String(lines.end));
+  }
   return apiFetch<FilePreviewResponse>(
     `/api/projects/${encodeURIComponent(projectId)}/files/preview?${qs.toString()}`,
   );

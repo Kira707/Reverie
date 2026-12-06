@@ -30,6 +30,7 @@ type ProjectSortMode = 'recent' | 'name';
 type SessionFilterMode = 'all' | 'active';
 
 interface LeftSidebarProps {
+  onOpenExtensions: () => void;
   onNewSessionWelcome: () => void;
   onSelectSession: (session: SessionOut) => void;
   onCreateSessionInProject: (projectId: string) => void;
@@ -43,6 +44,7 @@ interface LeftSidebarProps {
  * - Bottom account bar: circular avatar + display name + Settings gear
  */
 export function LeftSidebar({
+  onOpenExtensions,
   onNewSessionWelcome,
   onSelectSession,
   onCreateSessionInProject,
@@ -64,7 +66,6 @@ export function LeftSidebar({
   const {
     toggleLeft,
     setGlobalSearchOpen,
-    openExtensionsTab,
     setNewProjectModalOpen,
     openSettings,
     showToast,
@@ -220,7 +221,7 @@ export function LeftSidebar({
         <button
           type="button"
           data-testid="sidebar-extensions-btn"
-          onClick={() => openExtensionsTab()}
+          onClick={onOpenExtensions}
           className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-[14px] font-normal transition-colors hover:bg-[var(--hover-wash)]"
           style={{ color: 'var(--fg-primary)' }}
         >

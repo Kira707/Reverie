@@ -112,6 +112,12 @@ interface VirtualizedCodeViewerProps {
   content: string;
   wordWrap: boolean;
   highlightSpan: { start: number; end: number } | null;
+  firstLine?: number;
+  totalLines?: number;
+}
+
+export function splitSourceLines(content: string): string[] {
+  return content.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/);
 }
 
 /**
@@ -126,6 +132,8 @@ export function VirtualizedCodeViewer({
   content,
   wordWrap,
   highlightSpan,
+  firstLine = 1,
+  totalLines,
 }: VirtualizedCodeViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const tokenCacheRef = useRef<{ key: string; map: Map<number, SyntaxToken[]> }>({
@@ -137,12 +145,12 @@ export function VirtualizedCodeViewer({
   const [viewportSize, setViewportSize] = useState({ width: 520, height: 520 });
 
   const lines = useMemo(
-    () => (content ? content.replace(/\r\n/g, '\n').split('\n') : []),
-    [content],
+    () => (content || totalLines ? splitSourceLines(content) : []),
+    [content, totalLines],
   );
 
   // Reset token cache whenever filePath or content identity changes
-  const cacheKey = `${filePath}:${content.length}:${content.slice(0, 64)}`;
+  const cacheKey = `${filePath}:${firstLine}:${content.length}:${content.slice(0, 64)}`;
   if (tokenCacheRef.current.key !== cacheKey) {
     tokenCacheRef.current = { key: cacheKey, map: new Map() };
   }
@@ -186,16 +194,18 @@ export function VirtualizedCodeViewer({
   // Scroll smoothly to citation target line
   useEffect(() => {
     if (!highlightSpan || !containerRef.current) return;
-    const targetIdx = Math.max(0, Math.min(lines.length - 1, highlightSpan.start - 1));
+    const targetIdx = Math.max(0, Math.min(lines.length - 1, highlightSpan.start - firstLine));
     const targetTop = Math.max(0, (offsets[targetIdx] ?? 0) - viewportSize.height * 0.35);
     containerRef.current.scrollTop = targetTop;
     setScrollTop(targetTop);
-  }, [highlightSpan, filePath, lines.length, offsets, viewportSize.height]);
+  }, [highlightSpan, filePath, firstLine, lines.length, offsets, viewportSize.height]);
 
-  const windowSlice = useMemo(
-    () => computeVirtualWindow(offsets, scrollTop, viewportSize.height, DEFAULT_OVERSCAN),
-    [offsets, scrollTop, viewportSize.height],
-  );
+  const documentHeight = offsets[lines.length] ?? 0;
+  // Keep short documents in the DOM for native selection, Find and jumps between citation boundaries.
+  const needsWindow = documentHeight > viewportSize.height * 3 || content.length > 32_768;
+  const windowSlice = needsWindow
+    ? computeVirtualWindow(offsets, scrollTop, viewportSize.height, DEFAULT_OVERSCAN)
+    : { startIndex: 0, endIndex: lines.length, topOffset: 0, totalHeight: documentHeight };
 
   const visibleIndices = useMemo(() => {
     const arr: number[] = [];
@@ -215,7 +225,7 @@ export function VirtualizedCodeViewer({
   };
 
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
-    setScrollTop(e.currentTarget.scrollTop);
+    if (needsWindow) setScrollTop(e.currentTarget.scrollTop);
   };
 
   if (lines.length === 0) {
@@ -229,14 +239,14 @@ export function VirtualizedCodeViewer({
     );
   }
 
-  const gutterDigits = Math.max(2, String(lines.length).length);
+  const gutterDigits = Math.max(2, String(totalLines ?? lines.length).length);
 
   return (
     <div
       ref={containerRef}
       data-testid="virtualized-code-viewer"
       data-word-wrap={wordWrap ? 'true' : 'false'}
-      data-total-lines={lines.length}
+      data-total-lines={totalLines ?? lines.length}
       onScroll={handleScroll}
       className={`rev-scroll h-full w-full overflow-y-auto ${
         wordWrap ? 'overflow-x-hidden' : 'overflow-x-auto'
@@ -253,7 +263,7 @@ export function VirtualizedCodeViewer({
           }}
         >
           {visibleIndices.map((idx) => {
-            const lineNo = idx + 1;
+            const lineNo = idx + firstLine;
             const lineText = lines[idx] ?? '';
             const isHl =
               highlightSpan !== null &&

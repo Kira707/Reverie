@@ -33,7 +33,8 @@ import type { FilePreviewResponse, FileTreeNode } from '@/types/api';
 import { FileTypeIcon } from './FileTypeIcon';
 import { InlineFileEditor } from './InlineFileEditor';
 import { PdfDualViewer } from './PdfDualViewer';
-import { VirtualizedCodeViewer } from './VirtualizedCodeViewer';
+import { ProjectSkillReview } from './ProjectSkills';
+import { splitSourceLines, VirtualizedCodeViewer } from './VirtualizedCodeViewer';
 
 interface WorkspaceFilePaneProps {
   projectId: string | null;
@@ -49,6 +50,8 @@ function isImagePath(p: string): boolean {
 function isMarkdownPath(p: string): boolean {
   return /\.(md|markdown|mdx)$/i.test(p);
 }
+
+const PROJECT_SKILL_DOCUMENT = /^\.reverie\/skills\/[a-z0-9-]+\/SKILL\.md$/;
 
 function isHtmlPath(p: string): boolean {
   return /\.(html|htm)$/i.test(p);
@@ -140,6 +143,16 @@ export function WorkspaceFilePane({
   const previewError = currentPreview?.error ?? null;
   const loadingPreview = Boolean(projectId && activeFilePath && !preview && !previewError);
   const [mdMode, setMdMode] = useState<'rendered' | 'source'>('source');
+  const citationRequest = useUiStore((state) => state.previewAnchor?.path === activeFilePath
+    ? state.previewAnchor.token
+    : undefined);
+  const citationStart = highlightSpan?.start;
+  const citationEnd = highlightSpan?.end;
+  const citationSpan = useMemo(() => citationStart === undefined ? null : ({
+    start: citationStart,
+    end: citationEnd ?? citationStart,
+    request: citationRequest,
+  }), [citationStart, citationEnd, citationRequest]);
   const [isEditing, setIsEditing] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const [externalUpdateDetected, setExternalUpdateDetected] = useState(false);
@@ -174,7 +187,9 @@ export function WorkspaceFilePane({
     return () => window.removeEventListener('mousedown', onDocClick);
   }, []);
 
-  const loadPreview = useCallback(async (pid: string, path: string, full = false) => {
+  const loadPreview = useCallback(async (
+    pid: string, path: string, full = false, lines?: { start: number; end: number },
+  ) => {
     if (activePreview.current.projectId !== pid || activePreview.current.path !== path) return;
     const requestId = ++nextRequestId.current;
     const identity = { projectId: pid, path, requestId };
@@ -197,7 +212,7 @@ export function WorkspaceFilePane({
         parse_status: 'none',
         parse_error: null,
         parsed_content: null,
-      } : await previewProjectFileApi(pid, path, full);
+      } : await previewProjectFileApi(pid, path, full || PROJECT_SKILL_DOCUMENT.test(path), lines);
       if (isCurrent()) {
         setPreviewState({ ...identity, data });
         setExternalUpdateDetected(false);
@@ -224,7 +239,6 @@ export function WorkspaceFilePane({
     setEditorDirty(false);
     setExternalUpdateDetected(false);
     if (projectId && activeFilePath) {
-      setMdMode(isMarkdownPath(activeFilePath) ? 'rendered' : 'source');
       void loadPreview(projectId, activeFilePath);
     }
     return () => {
@@ -232,6 +246,22 @@ export function WorkspaceFilePane({
       activePreview.current = { projectId: null, path: null };
     };
   }, [projectId, activeFilePath, loadPreview]);
+
+  useLayoutEffect(() => {
+    setMdMode(activeFilePath && isMarkdownPath(activeFilePath) && !citationSpan ? 'rendered' : 'source');
+  }, [activeFilePath, projectId, citationSpan]);
+
+  useEffect(() => {
+    if (!projectId || !activeFilePath || !preview?.truncated || !citationSpan || mdMode !== 'source') return;
+    const first = preview.first_line ?? 1;
+    const last = preview.last_line ?? splitSourceLines(preview.content).length - 1;
+    if (citationSpan.start >= first && citationSpan.end <= last) return;
+    const start = Math.max(1, citationSpan.start - 2);
+    const end = Math.min(start + 1999, Math.max(citationSpan.end + 2, start + 24));
+    if (preview.first_line !== start) {
+      void loadPreview(projectId, activeFilePath, false, { start, end });
+    }
+  }, [projectId, activeFilePath, preview, citationSpan, mdMode, loadPreview]);
 
   // Real-time refresh of open file preview when backend broadcasts project.files_changed (USR-18)
   const prevRefreshNonceRef = useRef(fileRefreshNonce);
@@ -700,13 +730,19 @@ export function WorkspaceFilePane({
           {activeFilePath && !isEditing && isMarkdownPath(activeFilePath) && (
             <button
               type="button"
-              onClick={() => setMdMode((m) => (m === 'rendered' ? 'source' : 'rendered'))}
-              title={mdMode === 'rendered' ? '切换源码' : '切换排版渲染'}
+              onClick={() => {
+                if (mdMode === 'source' && preview?.first_line && projectId) {
+                  void loadPreview(projectId, activeFilePath);
+                }
+                setMdMode(mdMode === 'rendered' ? 'source' : 'rendered');
+              }}
+              title={mdMode === 'rendered' ? '切换源码' : '切换阅读视图'}
+              aria-label={mdMode === 'rendered' ? '切换源码' : '切换阅读视图'}
               className="mr-1 inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11.5px] transition-colors hover:bg-[var(--hover-wash)]"
               style={{ color: 'var(--fg-secondary)' }}
             >
               {mdMode === 'rendered' ? <Code2 size={13} /> : <Eye size={13} />}
-              <span className="rev-workspace-action-label">{mdMode === 'rendered' ? '源码' : '预览'}</span>
+              <span className="rev-workspace-action-label">{mdMode === 'rendered' ? '源码' : '阅读'}</span>
             </button>
           )}
 
@@ -807,6 +843,14 @@ export function WorkspaceFilePane({
           className="flex min-w-0 flex-1 flex-col overflow-hidden"
           style={{ backgroundColor: 'var(--bg-code)' }}
         >
+          {projectId && activeFilePath && preview && !isEditing && PROJECT_SKILL_DOCUMENT.test(activeFilePath) && (
+            <ProjectSkillReview
+              key={`${projectId}/${activeFilePath}`}
+              projectId={projectId}
+              preview={preview}
+              onUpdated={() => void loadPreview(projectId, activeFilePath)}
+            />
+          )}
           {!activeFilePath ? (
             <div className="flex h-full flex-col items-center justify-center px-6 text-center">
               {emptyWorkspace ? (
@@ -970,6 +1014,11 @@ export function WorkspaceFilePane({
             </div>
           ) : isMarkdownPath(activeFilePath) && mdMode === 'rendered' && preview ? (
             <div className="rev-scroll h-full overflow-y-auto">
+              {preview.truncated && (
+                <p className="border-b border-[var(--border-subtle)] px-4 py-2 text-[11.5px] text-[var(--fg-secondary)]">
+                  当前仅显示文档前段。可切换源码查看引用行。
+                </p>
+              )}
               <div className="mx-auto max-w-[720px] px-6 py-5">
                 <SafeMarkdown content={preview.content} />
               </div>
@@ -986,11 +1035,14 @@ export function WorkspaceFilePane({
                     borderBottom: '1px solid var(--border-subtle)',
                   }}
                 >
-                  <span>当前仅显示文件前段预览（{(preview.size_bytes / 1024).toFixed(0)} KB）</span>
+                  <span>{preview.first_line
+                    ? `第 ${preview.first_line}–${preview.last_line} 行，共 ${preview.total_lines} 行`
+                    : `当前仅显示文件前段预览（${(preview.size_bytes / 1024).toFixed(0)} KB）`}</span>
                   <button
                     type="button"
                     data-testid="preview-load-full-btn"
                     onClick={() => void loadPreview(projectId, activeFilePath, true)}
+                    disabled={preview.size_bytes > 2 * 1024 * 1024}
                     className="rounded-[6px] px-2 py-0.5 font-medium underline hover:opacity-85"
                   >
                     加载完整内容
@@ -1002,7 +1054,9 @@ export function WorkspaceFilePane({
                   filePath={activeFilePath}
                   content={preview.content}
                   wordWrap={wordWrap}
-                  highlightSpan={highlightSpan}
+                  highlightSpan={citationSpan}
+                  firstLine={preview.first_line ?? undefined}
+                  totalLines={preview.total_lines ?? undefined}
                 />
               </div>
             </div>

@@ -135,6 +135,34 @@ def covered_sequence(baseline: SessionEvent | None) -> int:
     return value if isinstance(value, int) else -1
 
 
+def latest_todo_snapshot(
+    active: Sequence[SessionEvent], baseline: SessionEvent | None, cutoff: int,
+) -> list[dict[str, str]] | None:
+    """Return the last successful replacement through the given conversation boundary."""
+    covered = covered_sequence(baseline)
+    for event in reversed(active):
+        if not covered < event.seq <= cutoff or event.type != TOOL_RESULT:
+            continue
+        data = event.data
+        if data.get("name") != "todo_write" or data.get("is_error"):
+            continue
+        if isinstance(data.get("todos"), list):
+            return data["todos"]
+        # Imported events previously stored only the canonical tool response.
+        header, _, body = str(data.get("content") or "").partition("\n")
+        if header == "Updated todo list:":
+            markers = {"[ ]": "pending", "[~]": "in_progress", "[x]": "completed"}
+            items = []
+            for line in body.splitlines():
+                marker, _, item = line.partition(" (")
+                item_id, sep, content = item.partition(") ")
+                if marker in markers and sep:
+                    items.append({"id": item_id, "content": content, "status": markers[marker]})
+            if items or body == "(empty)":
+                return items
+    return baseline.data.get("todos") if baseline is not None else None
+
+
 def latest_snapshot(active: Sequence[SessionEvent]) -> SessionEvent | None:
     return next((ev for ev in reversed(active) if ev.type == CONFIG_SNAPSHOT), None)
 
@@ -270,7 +298,13 @@ def _project(
 
     # Step 4: append compaction summary right after static prefix (never mutating system msg).
     if summary_text and baseline is not None:
-        body = historical_summary(summary_text) if spotlight_enabled else summary_text
+        body = summary_text
+        todos = [item for item in summary_data.get("todos") or [] if item["status"] != "completed"]
+        if summary_data.get("todos") is not None:
+            snapshot_text = json.dumps(todos, ensure_ascii=False)
+            body += f"\n[Todo snapshot at checkpoint; later todo_write results supersede it]\n{snapshot_text}"
+        if spotlight_enabled:
+            body = historical_summary(body)
         summary_msg = f"[历史上下文摘要 (覆盖至 seq={covers_to_seq})]\n{body}"
         messages.append({"role": "user", "content": summary_msg})
         if include_blocks:
@@ -329,7 +363,7 @@ def _project(
             injected_text = f"[动态注入:{source}:{key}]\n{body}"
             if ev.data.get("revoked"):
                 injected_text = f"[Context revoked {source}:{key}] Ignore previous versions."
-            elif (source, key) in visible_injections and source in ("skill", "lorebook"):
+            elif (source, key) in visible_injections and source in ("skill", "lorebook", "skill_catalogue"):
                 injected_text += "\n[This version supersedes earlier versions of this entry.]"
             if source == "mode":
                 injected_text += "\n[This mode and contract supersede earlier mode instructions and contracts.]"

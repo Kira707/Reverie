@@ -34,6 +34,7 @@ export function WorkbenchPage() {
     dismissErrorAura,
     requestComposerFocus,
     openFileTab,
+    openExtensionsTab,
   } = useUiStore();
 
   const {
@@ -242,10 +243,11 @@ export function WorkbenchPage() {
     projectTree.find((p) => p.is_default) ??
     projectTree[0] ??
     null;
+  const workspaceProjectId = routeProjectId ?? activeProject?.id ?? null;
 
   useEffect(() => {
-    useUiStore.getState().setActiveTabProject(activeProject?.id ?? null);
-  }, [activeProject?.id]);
+    useUiStore.getState().setActiveTabProject(workspaceProjectId);
+  }, [workspaceProjectId]);
 
   const allSessions = useMemo(() => projectTree.flatMap((p) => p.sessions), [projectTree]);
   const parentSessionTitle = activeSessionDetail?.parent_id
@@ -277,6 +279,7 @@ export function WorkbenchPage() {
       <ThreePaneShell
         leftPane={
           <LeftSidebar
+            onOpenExtensions={() => openExtensionsTab(workspaceProjectId)}
             onNewSessionWelcome={handleNewSessionWelcome}
             onSelectSession={handleSelectSessionObj}
             onCreateSessionInProject={(pid) => void handleCreateSessionInProject(pid)}
@@ -305,6 +308,7 @@ export function WorkbenchPage() {
               project={activeProject}
               hasActiveSession={Boolean(activeSessionId)}
               streamItems={projected.streamItems}
+              todos={projected.todos}
               citationsByChunkId={mergedCitations}
               goalProgress={effectiveGoalProgress}
               showGoalBanner={mode === 'goal' || Boolean(projected.goalProgress)}
@@ -331,7 +335,7 @@ export function WorkbenchPage() {
               }
               onPlanRequestModify={handlePlanRequestModify}
               onOpenSubagentSession={handleSelectSessionById}
-              onOpenFilePreview={openFileTab}
+              onOpenFilePreview={(path, start, end) => openFileTab(path, start, end, workspaceProjectId)}
             />
 
             <Composer
@@ -343,7 +347,7 @@ export function WorkbenchPage() {
         }
         rightPane={
           <RightSidebar
-            projectId={activeProject?.id ?? null}
+            projectId={workspaceProjectId}
             projectName={activeProject?.name ?? 'Reverie'}
             sessionId={activeSessionId}
           />

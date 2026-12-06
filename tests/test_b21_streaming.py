@@ -38,6 +38,7 @@ from backend.reverie_runtime.llm import (
 from backend.reverie_runtime.llm.profiles import match_model_profile
 from backend.reverie_runtime.loop import runner
 from backend.reverie_runtime.loop.interrupt import InterruptController
+from backend.reverie_runtime.session.compaction import HANDOFF_SECTIONS
 from backend.reverie_runtime.session import MemoryEventStore, derive_messages
 from backend.reverie_runtime.session.compaction import compact_session
 from backend.reverie_runtime.tools import build_default_registry
@@ -506,7 +507,7 @@ async def test_1m_profile_drives_soft_compaction_and_hysteresis(tmp_path, monkey
     assert (profile.auto_compact_soft_tokens, profile.auto_compact_target_tokens) == (256_000, 192_000)
 
     async def summarize(*args, **kwargs) -> LLMResult:
-        return LLMResult(content="summary")
+        return LLMResult(content="\n\n".join(f"## {section}\nEarlier observations." for section in HANDOFF_SECTIONS))
 
     monkeypatch.setattr(model, "complete", summarize)
     ctx = _runtime(tmp_path, model, runtime_mode=RuntimeMode.LIVE)

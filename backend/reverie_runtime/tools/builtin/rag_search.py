@@ -35,7 +35,10 @@ async def tool_kb_search(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         page_label = f"p.{chunk.page_no}" if chunk.page_no is not None else "p.?"
         line_label = f"L{chunk.start_line}-L{chunk.end_line}"
         header = f"[ref:{chunk.chunk_id} | {chunk.doc_name} | {page_label} | {line_label}]"
-        blocks.append(f"{header}\n{chunk.content}")
+        blocks.append(
+            f"{header}\nRead original passage: parsed_path={chunk.parsed_path}, "
+            f"start_line={chunk.start_line}, end_line={chunk.end_line}\n{chunk.content}"
+        )
         citations.append(chunk.to_citation_dict())
 
     return ToolOutput(

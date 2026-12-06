@@ -85,8 +85,9 @@ async def _run_cancellable_read(function, *args, **kwargs):
         raise
 
 
-def _scan_read_lines(
-    root: Path, rel: str, start: int, end: int, *, stop: threading.Event, track_pages: bool = False,
+def scan_read_lines(
+    root: Path, rel: str, start: int, end: int, *,
+    stop: threading.Event, track_pages: bool = False, numbered: bool = True,
 ) -> tuple[int, list[str], tuple[int, int] | None]:
     decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(), True)
     rows: list[str] = []
@@ -120,7 +121,7 @@ def _scan_read_lines(
                 line_bytes += len(kept)
                 clipped = len(raw) > room
             if newline:
-                prefix = f"{line_number:>5} | "
+                prefix = f"{line_number:>5} | " if numbered else ""
                 marker = " ... [line truncated]" if clipped else ""
                 row_bytes = len(prefix) + line_bytes + len(marker) + 1
                 if output_bytes + row_bytes > _READ_OUTPUT_BYTES:
@@ -203,7 +204,7 @@ async def tool_read(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         )
     else:
         total, numbered, pages = await _run_cancellable_read(
-            _scan_read_lines, ctx.workspace_root, rel, start, end,
+            scan_read_lines, ctx.workspace_root, rel, start, end,
             track_pages=bool(original and original.casefold().endswith(".pdf")),
         )
     unit = "entries" if directory else "lines"
@@ -218,7 +219,7 @@ async def tool_read(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         )
 
     end = start + len(numbered) - 1
-    source.update(start_line=start, end_line=end)
+    source.update(start_line=start, end_line=end, total_lines=total)
     if directory:
         source["directory"] = True
     if pages:
@@ -440,7 +441,7 @@ async def tool_glob(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     body = "\n".join(matches)
     if truncated:
         body += f"\n... (truncated to first {_MAX_GLOB_RESULTS} files)"
-    return ToolOutput(content=body)
+    return ToolOutput(content=body, source={"source_kind": "workspace", "matches": matches[:3]})
 
 
 def _python_grep_rows(
@@ -519,7 +520,12 @@ def _format_grep(
             last = line
     if truncated:
         parts.append(f"... (showing up to {limit} matching lines; narrow path, glob, or pattern to see more.)")
-    return ToolOutput(content="\n".join(parts))
+    locations = []
+    for path, group in groups.items():
+        for line, _, matched in group:
+            if matched and len(locations) < 3:
+                locations.append(f"{path}:{line}")
+    return ToolOutput(content="\n".join(parts), source={"source_kind": "workspace", "matches": locations})
 
 
 async def tool_grep(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:

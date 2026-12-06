@@ -381,6 +381,14 @@ def parsed_path(source_path: str) -> str:
     return f".parsed/v2/{hashlib.sha256(source_path.encode('utf-8')).hexdigest()[:32]}.md"
 
 
+def format_pdf_companion(pages: list[dict[str, Any]]) -> str:
+    """Keep physical page boundaries as Markdown comments without changing the reading view."""
+    return "\n\n".join(
+        f"<!-- page {number} -->\n\n{page['text'].rstrip()}"
+        for number, page in enumerate(pages, start=1)
+    )
+
+
 def legacy_path(source: Path) -> str:
     return f".parsed/{source.stem}.md"
 

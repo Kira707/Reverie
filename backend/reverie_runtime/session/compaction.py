@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import uuid
 from collections import Counter
 from collections.abc import Sequence
@@ -18,6 +19,7 @@ from ..events import (
     ASSISTANT_MESSAGE,
     COMPACTION_SUMMARY,
     CONFIG_SNAPSHOT,
+    CONTEXT_INJECTED,
     LLM_USAGE,
     PLAN_APPROVED,
     STEP_START,
@@ -40,16 +42,27 @@ from .projection import (
     derive_messages,
     latest_compaction,
     latest_snapshot,
+    latest_todo_snapshot,
     pair_tool_results,
     read_context,
 )
 from .provenance import escape_control_labels, result_source
+from .reload_pointers import key_arguments, reload_pointer
 
 if TYPE_CHECKING:
     from ..context import RuntimeContext
 
 _PROMPTS_DIR = Path(__file__).resolve().parent.parent / "data" / "prompts"
 _L1_PRUNE_MIN_CHARS = 600
+HANDOFF_SECTIONS = (
+    "User Objective & Latest Corrections",
+    "Active Constraints & Authorizations",
+    "Verified Progress",
+    "Decisions",
+    "Active Work / Blockers / Todos",
+    "Evidence & Reload Pointers",
+    "Single Best Next Action",
+)
 
 
 @lru_cache(maxsize=1)
@@ -197,6 +210,7 @@ class ToolBatch:
     start: int
     end: int | None
     results: tuple[SessionEvent, ...]
+    arguments: dict[str, dict[str, Any]]
 
 
 def _tool_batches(active: Sequence[SessionEvent], covered: int) -> list[ToolBatch]:
@@ -209,7 +223,11 @@ def _tool_batches(active: Sequence[SessionEvent], covered: int) -> list[ToolBatc
         if calls:
             results = tuple(paired[key] for call in calls if (key := (ev.seq, call["id"])) in paired)
             end = max(result.seq for result in results) if len(results) == len(calls) else None
-            batches.append(ToolBatch(ev.seq, end, results))
+            arguments = {
+                call["id"]: key_arguments(call["function"]["name"], call["function"]["arguments"])
+                for call in calls
+            }
+            batches.append(ToolBatch(ev.seq, end, results, arguments))
     return batches
 
 
@@ -236,11 +254,10 @@ def _l1_folds(
         for ev in batch.results:
             call_id = str(ev.data["tool_call_id"])
             body = str(ev.data.get("content") or "")
-            if call_id in existing or call_counts[call_id] > 1 or len(body) < _L1_PRUNE_MIN_CHARS:
+            if (ev.data.get("name") == "todo_write" or call_id in existing
+                    or call_counts[call_id] > 1 or len(body) < _L1_PRUNE_MIN_CHARS):
                 continue
-            label = str(ev.data.get("name") or "tool")
-            preview = body[:100].split("\n", 1)[0]
-            replacement = f"[Folded {label} output ({len(body)} chars) | Preview: {preview}]"
+            replacement = reload_pointer(ev.data, batch.arguments.get(call_id, {}))
             if conservative_tokens(replacement) < conservative_tokens(body):
                 folded[call_id] = replacement
                 result_seqs[call_id] = ev.seq
@@ -278,13 +295,13 @@ def should_auto_compact(
 def _summary_messages(
     active: Sequence[SessionEvent], *, covered: int, cutoff: int, pinned: int | None,
     previous_pin: int | None, previous_summary: str, keep_hint: str, input_budget: int,
+    todos: list[dict[str, str]] | None = None, active_skills: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     records = []
 
     def record(origin: str, content: str, **metadata: Any) -> None:
-        records.append(json.dumps({
-            "origin": origin, **metadata, "content": escape_control_labels(content),
-        }, ensure_ascii=False))
+        line = json.dumps({"origin": origin, **metadata, "content": content}, ensure_ascii=False)
+        records.append(escape_control_labels(line))
 
     if previous_summary:
         record("generated_summary", previous_summary)
@@ -296,15 +313,33 @@ def _summary_messages(
             record(origin, _format_user_content(ev.data)[:2400], seq=ev.seq)
         elif ev.type == ASSISTANT_MESSAGE:
             calls = _normalize_tool_calls(ev.data.get("tool_calls") or [])
-            record("assistant", str(ev.data.get("content") or "")[:2400],
-                   tools=[call["function"]["name"] for call in calls])
+            tools = []
+            for call in calls:
+                function = call["function"]
+                args = key_arguments(function["name"], function["arguments"])
+                tools.append({
+                    "name": function["name"], "id": call["id"],
+                    "arguments": {
+                        key: value[:1200] if isinstance(value, str) and key in {"code", "command"} else value
+                        for key, value in args.items()
+                    },
+                })
+            record("assistant", str(ev.data.get("content") or "")[:2400], seq=ev.seq, tools=tools)
         elif ev.type == TOOL_RESULT:
             source = result_source(ev.data)
             name = ev.data.get("name", "tool")
             origin = "external_data" if source["source_kind"] != "runtime" else "tool_result"
             if name == "ask_user" and not ev.data.get("is_error"):
                 origin = "user_answer"
-            record(origin, str(ev.data.get("content") or "")[:1200], tool=name, source=source["source_kind"])
+            citations = [
+                {key: value for key, value in citation.items()
+                 if key in {"chunk_id", "doc_name", "parsed_path", "page_no", "start_line", "end_line"}}
+                for citation in ev.data.get("citations") or []
+            ]
+            artifacts = [item["path"] for item in ev.data.get("artifacts") or [] if item.get("path")]
+            record(origin, str(ev.data.get("content") or "")[:1200], tool=name, source=source["source_kind"],
+                   seq=ev.seq, call_id=ev.data.get("tool_call_id"), is_error=ev.data.get("is_error", False),
+                   citations=citations, artifacts=artifacts)
         elif ev.type == PLAN_APPROVED:
             record("runtime_approval", "Plan review approved for the recorded epoch.",
                    mode_epoch_id=ev.data.get("mode_epoch_id"), seq=ev.seq)
@@ -312,8 +347,11 @@ def _summary_messages(
         return []
 
     intro = f"Transcript to compact (through seq={cutoff}). Each line is one provenance record:\n"
+    context_start = len(records)
     if keep_hint:
         record("user_retention_request", keep_hint)
+    if todos is not None or active_skills:
+        record("runtime_checkpoint", "Latest observed continuity state.", todos=todos, active_skills=active_skills)
 
     def project(transcript: str) -> list[dict[str, Any]]:
         return derive_messages([
@@ -327,14 +365,14 @@ def _summary_messages(
         return messages
     # Fit the summary request as well. Preserve the start (including the prior summary)
     # and the latest evidence, with an explicit marker for the omitted middle.
-    lo, hi = 1, len(records) - 1
+    lo, hi = 1, context_start - 1
     fitted = []
     while lo <= hi:
         count = (lo + hi) // 2
         head = count // 2
         tail = count - head
         candidate = project("\n".join([
-            *records[:head], '{"origin":"omitted_records"}', *records[-tail:],
+            *records[:head], '{"origin":"omitted_records"}', *records[context_start - tail:],
         ]))
         if request_size(candidate, []) <= input_budget:
             fitted = candidate if count else []
@@ -342,6 +380,73 @@ def _summary_messages(
         else:
             hi = count - 1
     return fitted
+
+
+def _valid_handoff(summary: str) -> bool:
+    required = {name.casefold() for name in HANDOFF_SECTIONS}
+    seen: set[str] = set()
+    section_level = 0
+    has_body = False
+    fence = ""
+
+    for line in summary.splitlines():
+        marker = re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if marker:
+            if not fence:
+                fence = marker[1]
+                continue
+            if marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+                continue
+
+        if not fence:
+            heading = re.fullmatch(r" {0,3}(#{1,6})[ \t]+(.+)", line)
+            label = heading[2] if heading else line.strip()
+            if heading or label.startswith(("**", "__")):
+                label = label.strip(" \t#*_ :：")
+                label = re.sub(r"^(?:\d+(?:\.\d+)*[.):]|\(\d+\))[ \t]*", "", label)
+                name = " ".join(label.strip(" \t*_ :：").casefold().split())
+                level = len(heading[1]) if heading else 2
+                if name in required or (heading and level <= section_level):
+                    if section_level and not has_body:
+                        return False
+                    section_level = level if name in required else 0
+                    has_body = False
+                    if section_level:
+                        seen.add(name)
+                    continue
+                if heading:
+                    continue
+
+        if section_level and any(char.isalnum() for char in line):
+            has_body = True
+
+    return seen == required and (not section_level or has_body)
+
+
+def _active_skill_names(
+    active: Sequence[SessionEvent], baseline: SessionEvent | None, batches: list[ToolBatch], cutoff: int,
+    available: set[str] | None,
+) -> list[str]:
+    names = dict.fromkeys(baseline.data.get("active_skills") or []) if baseline is not None else {}
+    loaded = {}
+    for batch in batches:
+        for event in batch.results:
+            if event.data.get("name") == "load_skill" and not event.data.get("is_error"):
+                loaded[event.seq] = batch.arguments.get(event.data["tool_call_id"], {}).get("name")
+    for event in active:
+        if event.seq > cutoff:
+            break
+        if event.type == CONTEXT_INJECTED and event.data.get("source") == "skill":
+            name = event.data.get("key")
+            if isinstance(name, str) and name:
+                if event.data.get("revoked"):
+                    names.pop(name, None)
+                else:
+                    names[name] = None
+        elif isinstance(name := loaded.get(event.seq), str) and name:
+            names[name] = None
+    return sorted(names if available is None else available.intersection(names))
 
 
 async def compact_session(
@@ -426,37 +531,41 @@ async def compact_session(
         candidate = [*log, SessionEvent(seq, COMPACTION_SUMMARY, 0, data)]
         return request_size(derive_messages(candidate, reasoning_replay_source=replay_source), tools)
 
-    if not keep_hint:
-        folds, result_seqs = _l1_folds(batches, history_cut, current_user, pruned)
-        if folds:
-            l1_data = {
-                "covers_to_seq": covered, "pruned_calls": {**pruned, **folds},
-                "pruned_result_seqs": {**pruned_result_seqs, **result_seqs},
-                "summary": summary, "pinned_user_seq": previous_pin, "tier": "l1",
-            }
-            folded_size = projected_size(l1_data)
-            gain = current_size - folded_size
-            if gain >= required_gain:
-                l1_data["estimated_saved_tokens"] = gain
-                after_l1 = max(folded_size, prompt - gain)
-                if not force and (emergency or hard or history_cut <= covered or after_l1 <= budget.target):
-                    result = await publish(l1_data, "l1")
-                    current_size = folded_size
-                    pruned = l1_data["pruned_calls"]
-                    pruned_result_seqs = l1_data["pruned_result_seqs"]
-                    if emergency or hard:
-                        folded_messages = derive_messages(log, reasoning_replay_source=replay_source)
-                        folded_prompt = await estimate_context_prompt_tokens(
-                            ctx, log, folded_messages, tools, replay_source=replay_source,
-                        )
-                        if folded_prompt <= budget.hard:
-                            return result
-                    elif after_l1 <= budget.target:
+    folds, result_seqs = _l1_folds(batches, history_cut, current_user, pruned)
+    if folds:
+        l1_data = {
+            "covers_to_seq": covered, "pruned_calls": {**pruned, **folds},
+            "pruned_result_seqs": {**pruned_result_seqs, **result_seqs},
+            "summary": summary, "pinned_user_seq": previous_pin, "tier": "l1",
+        }
+        for key in ("todos", "active_skills"):
+            if key in previous:
+                l1_data[key] = previous[key]
+        folded_size = projected_size(l1_data)
+        gain = current_size - folded_size
+        if gain >= required_gain:
+            l1_data["estimated_saved_tokens"] = gain
+            after_l1 = max(folded_size, prompt - gain)
+            if not (force or keep_hint) and (
+                emergency or hard or history_cut <= covered or after_l1 <= budget.target
+            ):
+                result = await publish(l1_data, "l1")
+                current_size = folded_size
+                pruned = l1_data["pruned_calls"]
+                pruned_result_seqs = l1_data["pruned_result_seqs"]
+                if emergency or hard:
+                    folded_messages = derive_messages(log, reasoning_replay_source=replay_source)
+                    folded_prompt = await estimate_context_prompt_tokens(
+                        ctx, log, folded_messages, tools, replay_source=replay_source,
+                    )
+                    if folded_prompt <= budget.hard:
                         return result
-                elif force and after_l1 <= budget.target:
-                    return await publish(l1_data, "l1")
-                else:
-                    fallback_l1 = l1_data
+                elif after_l1 <= budget.target:
+                    return result
+            elif force and not keep_hint and after_l1 <= budget.target:
+                return await publish(l1_data, "l1")
+            else:
+                fallback_l1 = l1_data
 
     cutoff = max(history_cut, intra_cut if emergency or hard else -1)
     if cutoff <= covered or not any(
@@ -471,15 +580,21 @@ async def compact_session(
         "pruned_result_seqs": pruned_result_seqs,
         "summary": "...", "tier": "l2", "keep_hint": keep_hint or None,
     }
+    l2_data["todos"] = latest_todo_snapshot(log, baseline, cutoff)
+    resolved_skills = ctx.metadata.get("resolved_skills")
+    available = {skill.name for skill in resolved_skills} if resolved_skills is not None else None
+    l2_data["active_skills"] = _active_skill_names(log, baseline, batches, cutoff, available)
     # A summary has framing overhead even before the model adds any content.
     if not force and current_size - projected_size(l2_data) < required_gain:
         return await publish(fallback_l1, "l1") if fallback_l1 else result
 
-    summary_reserve = min(1024, max(1, ctx.model.context_window // 8))
+    summary_reserve = min(4096, max(1, min(1024, ctx.model.context_window // 8), ctx.model.context_window // 256))
     summary_messages = _summary_messages(
         log, covered=covered, cutoff=cutoff, pinned=pinned, previous_pin=previous_pin,
         previous_summary=summary, keep_hint=keep_hint,
         input_budget=ctx.model.context_window - summary_reserve - budget.safety_margin,
+        todos=latest_todo_snapshot(log, baseline, log[-1].seq),
+        active_skills=_active_skill_names(log, baseline, batches, log[-1].seq, available),
     )
     if not summary_messages:
         return await publish(fallback_l1, "l1") if fallback_l1 else result
@@ -503,7 +618,7 @@ async def compact_session(
             events.extend(await ctx.persist_llm_events([
                 (LLM_USAGE, make_failed_llm_usage_data(error, **usage_params)),
             ]))
-            if force:
+            if force and error.kind != "length_exhausted":
                 raise
             summary_error = error
         else:
@@ -521,7 +636,9 @@ async def compact_session(
     log.append(usage)
     l2_data["summary"] = escape_control_labels(response.content.strip())
     after = projected_size(l2_data)
-    if l2_data["summary"] and (force or current_size - after >= required_gain):
+    if not response.truncated and _valid_handoff(l2_data["summary"]) and (
+        force or current_size - after >= required_gain
+    ):
         l2_data["estimated_saved_tokens"] = max(0, initial_size - after)
         return await publish(l2_data, "l2")
     if fallback_l1:

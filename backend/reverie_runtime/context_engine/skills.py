@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from itertools import islice
 from pathlib import Path
+import re
 from typing import Any
 
 import yaml
 
-from ..sandbox.workspace import PathContainmentError, contained_path
+from ..sandbox.workspace import PathContainmentError, contained_path, open_contained_file
 
 DEFAULT_SKILLS_DIR = Path(__file__).resolve().parent.parent / "data" / "skills"
+PROJECT_SKILLS_PATH = ".reverie/skills"
+PROJECT_SKILL_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)
+PROJECT_SKILL_STATUSES = ("experimental", "active", "disabled")
+_MAX_PROJECT_SKILL_BYTES = 2 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +41,10 @@ class SkillRecord:
     skill_dir: Path | None = None
     scripts: tuple[str, ...] = ()
     references: tuple[str, ...] = ()
+    status: str = "active"
+    revision: str = ""
+    document_sha256: str = ""
+    resource_hashes: tuple[tuple[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -128,19 +138,64 @@ def _list_subdir_files(base: Path, subdir_name: str) -> tuple[str, ...]:
     return tuple(files)
 
 
-def scan_skills(skills_dir: Path | str = DEFAULT_SKILLS_DIR) -> SkillScanResult:
+def _bounded_bytes(root: Path, path: str) -> bytes:
+    if contained_path(root, path) != root / path:
+        raise ValueError("Project skill files cannot be redirected")
+    with open_contained_file(root, path) as stream:
+        data = stream.read(_MAX_PROJECT_SKILL_BYTES + 1)
+    if len(data) > _MAX_PROJECT_SKILL_BYTES:
+        raise ValueError("Project skill file exceeds 2 MiB")
+    return data
+
+
+def scan_project_skills(workspace_root: Path) -> SkillScanResult:
+    try:
+        root = contained_path(workspace_root, PROJECT_SKILLS_PATH)
+    except PathContainmentError:
+        return SkillScanResult()
+    if root != workspace_root.resolve() / PROJECT_SKILLS_PATH:
+        return SkillScanResult()
+    return scan_skills(root, project=True)
+
+
+def project_skill_with_status(workspace_root: Path, skill: SkillRecord, status: str) -> bytes:
+    path = f"{PROJECT_SKILLS_PATH}/{skill.source_path}"
+    data = _bounded_bytes(workspace_root.resolve(), path)
+    if hashlib.sha256(data).hexdigest() != skill.document_sha256:
+        raise ValueError("Skill document changed during review")
+    raw = data.decode("utf-8")
+    meta, _, diagnostic = _parse_frontmatter(raw, path)
+    if diagnostic is not None or meta is None:
+        raise ValueError("Invalid skill frontmatter")
+    meta["status"] = status
+    lines = raw.splitlines(keepends=True)
+    end = next(index for index, line in enumerate(lines[1:], 1) if line.strip() == "---")
+    return ("---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)
+            + "---\n" + "".join(lines[end + 1:])).encode("utf-8")
+
+
+def project_skill_revision(data: bytes, resources: tuple[tuple[str, str], ...]) -> str:
+    digest = hashlib.sha256(data)
+    for path, file_hash in resources:
+        digest.update(path.encode("utf-8") + b"\0" + file_hash.encode("ascii"))
+    return digest.hexdigest()
+
+
+def scan_skills(skills_dir: Path | str = DEFAULT_SKILLS_DIR, *, project: bool = False) -> SkillScanResult:
     """Hot-scan single-file `.md` skills and directory packages (`SKILL.md + scripts/ + references/`)."""
     root = Path(skills_dir)
-    if not root.exists():
+    if not root.is_dir():
         return SkillScanResult()
 
     candidates: list[tuple[Path, Path | None]] = []
     for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
         if entry.is_symlink():
             continue
-        if entry.is_file() and entry.suffix.lower() == ".md":
+        if not project and entry.is_file() and entry.suffix.lower() == ".md":
             candidates.append((entry, None))
         elif entry.is_dir():
+            if project and (not PROJECT_SKILL_SLUG.fullmatch(entry.name) or len(entry.name) > 64):
+                continue
             skill_md = entry / "SKILL.md"
             if not skill_md.is_symlink() and skill_md.is_file():
                 candidates.append((skill_md, entry))
@@ -152,8 +207,12 @@ def scan_skills(skills_dir: Path | str = DEFAULT_SKILLS_DIR) -> SkillScanResult:
     for md_path, pkg_dir in candidates:
         rel_path = md_path.relative_to(root).as_posix()
         try:
-            raw = contained_path(root, rel_path).read_text(encoding="utf-8")
-        except (OSError, UnicodeError, PathContainmentError) as exc:
+            if project:
+                raw_bytes = _bounded_bytes(root, rel_path)
+                raw = raw_bytes.decode("utf-8")
+            else:
+                raw = contained_path(root, rel_path).read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
             diagnostics.append(SkillDiagnostic(path=rel_path, line_no=1, message=f"Read error: {exc}"))
             continue
 
@@ -185,6 +244,13 @@ def scan_skills(skills_dir: Path | str = DEFAULT_SKILLS_DIR) -> SkillScanResult:
         seen_names.add(name)
 
         mode = str(meta.get("mode") or "pull").strip().lower()
+        status = str(meta.get("status") or "experimental") if project else "active"
+        if project and (pkg_dir is None or name != pkg_dir.name or status not in PROJECT_SKILL_STATUSES):
+            diagnostics.append(SkillDiagnostic(rel_path, 2, "Name must match the folder and status must be valid"))
+            continue
+        if project and not body:
+            diagnostics.append(SkillDiagnostic(rel_path, 2, "Skill instructions are empty"))
+            continue
         if mode not in ("pull", "auto"):
             diagnostics.append(
                 SkillDiagnostic(
@@ -205,6 +271,20 @@ def scan_skills(skills_dir: Path | str = DEFAULT_SKILLS_DIR) -> SkillScanResult:
 
         scripts = _list_subdir_files(pkg_dir, "scripts") if pkg_dir is not None else ()
         references = _list_subdir_files(pkg_dir, "references") if pkg_dir is not None else ()
+        revision = ""
+        document_sha256 = ""
+        resource_hashes = ()
+        if project:
+            try:
+                resource_hashes = tuple(
+                    (path, hashlib.sha256(_bounded_bytes(root, f"{name}/{path}")).hexdigest())
+                    for path in (*scripts, *references)
+                )
+                revision = project_skill_revision(raw_bytes, resource_hashes)
+                document_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            except (OSError, ValueError) as exc:
+                diagnostics.append(SkillDiagnostic(rel_path, 1, f"Resource read error: {exc}"))
+                continue
         skills.append(
             SkillRecord(
                 name=name,
@@ -216,6 +296,10 @@ def scan_skills(skills_dir: Path | str = DEFAULT_SKILLS_DIR) -> SkillScanResult:
                 skill_dir=pkg_dir,
                 scripts=scripts,
                 references=references,
+                status=status,
+                revision=revision,
+                document_sha256=document_sha256,
+                resource_hashes=resource_hashes,
             )
         )
 
@@ -242,6 +326,14 @@ def read_skill_resource(
     path = contained_path(skill.skill_dir, resource_path)
     if resource_path not in (*skill.scripts, *skill.references) or not path.is_file():
         raise ValueError("Resource is missing from the skill package index")
+    if skill.revision:
+        data = _bounded_bytes(skill.skill_dir, resource_path)
+        expected = dict(skill.resource_hashes).get(resource_path)
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError("Skill resource changed after approval")
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        lines = list(islice(text.splitlines(keepends=True), start_line - 1, start_line + max_lines))
+        return "".join(lines[:max_lines]), start_line + max_lines if len(lines) > max_lines else None
     with path.open(encoding="utf-8") as stream:
         lines = list(islice(stream, start_line - 1, start_line + max_lines))
     return "".join(lines[:max_lines]), start_line + max_lines if len(lines) > max_lines else None

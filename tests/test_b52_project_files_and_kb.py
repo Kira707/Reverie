@@ -18,7 +18,8 @@ from backend.core.errors import UpstreamError
 from backend.core.redis import InMemoryCoordinator
 from backend.core.security import hash_invite_code
 from backend.main import create_app
-from backend.models import Base, InviteCode, KnowledgeChunk
+from backend.models import Base, InviteCode, KnowledgeChunk, Project
+from backend.reverie_runtime.context_engine.skills import read_skill_resource
 from backend.services.rag_service import OpenAIEmbeddingClient
 
 
@@ -100,6 +101,73 @@ async def test_upload_limits_and_text_edit_cas(workspace):
     large = (await client.get(f"{files}/preview", params={"path": "large.txt", "full": True})).json()
     assert large["editable"] is False and large["truncated"] is True
     assert (await client.put(files, json={"path": "large.txt", "content": "x"})).status_code == 413
+
+    (root / "handbook.md").write_bytes(b"long line\r\n" * 200_000 + "Evidence\nConclusion\n".encode())
+    window = await client.get(f"{files}/preview", params={
+        "path": "handbook.md", "start_line": 200_001, "end_line": 200_002,
+    })
+    assert window.status_code == 200
+    body = window.json()
+    assert body["first_line"] == 200_001 and body["last_line"] == body["total_lines"] == 200_002
+    assert body["content"] == "Evidence\nConclusion" and not body["editable"]
+
+
+async def test_project_skill_review_is_versioned_and_isolated(workspace):
+    client, project, root, db, app, _ = workspace
+    project_id = uuid.UUID(project.rsplit("/", 1)[1])
+    service = app.state.project_service
+    package = root / ".reverie" / "skills" / "release-check"
+    (package / "references").mkdir(parents=True)
+    skill_file = package / "SKILL.md"
+    skill_file.write_text(
+        "---\nname: release-check\ndescription: Verify a release\nmode: pull\n"
+        "status: experimental\n---\nRead the release notes.\n", encoding="utf-8",
+    )
+    resource = package / "references" / "checks.md"
+    resource.write_text("Check the published note.\n", encoding="utf-8")
+    skills_path = f"{project}/skills"
+    action = f"{skills_path}/release-check"
+
+    async def active(owner_override=None):
+        async with db.session_factory() as session:
+            row = await session.get(Project, project_id)
+            return await service.resolve_project_skills(row, owner_override or row.owner_id)
+
+    async def listed():
+        response = await client.get(skills_path)
+        assert response.status_code == 200
+        return response.json()["skills"][0]
+
+    draft = await listed()
+    assert draft["status"] == "experimental" and await active() == []
+    assert draft["path"] == ".reverie/skills/release-check/SKILL.md"
+    skill_file.write_text(skill_file.read_text(encoding="utf-8").replace("experimental", "active"), encoding="utf-8")
+    assert (await listed())["status"] == "experimental" and await active() == []
+    assert (await client.patch(action, json={"status": "active", "expected_revision": draft["revision"]})).status_code == 409
+    current = await listed()
+    assert (await client.patch(project, json={
+        "settings_json": {"project_skill_approvals": {"release-check": current["revision"]}},
+    })).status_code == 200
+    assert await active() == []
+
+    enabled = await client.patch(action, json={"status": "active", "expected_revision": current["revision"]})
+    assert enabled.status_code == 200 and enabled.json()["status"] == "active"
+    (record,) = await active()
+    assert record.name == "release-check" and await active(uuid.uuid4()) == []
+    assert read_skill_resource(record, "references/checks.md", 1)[0] == "Check the published note.\n"
+    second = await client.post("/api/projects", json={"name": "Other project"})
+    other_project = f"/api/projects/{second.json()['id']}"
+    assert (await client.get(f"{other_project}/skills")).json()["skills"] == []
+
+    resource.write_text("Edited after review.\n", encoding="utf-8")
+    assert await active() == [] and (await listed())["status"] == "experimental"
+    with pytest.raises(ValueError, match="changed after approval"):
+        read_skill_resource(record, "references/checks.md", 1)
+    for status in ("active", "disabled", "experimental"):
+        updated = await client.patch(action, json={"status": status, "expected_revision": (await listed())["revision"]})
+        assert updated.status_code == 200 and updated.json()["status"] == status
+        assert f"status: {status}" in skill_file.read_text(encoding="utf-8")
+        assert bool(await active()) == (status == "active")
 
 
 async def test_companions_inline_media_and_index_cleanup(workspace, monkeypatch):

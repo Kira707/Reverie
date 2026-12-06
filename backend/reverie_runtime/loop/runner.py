@@ -340,6 +340,8 @@ def _tool_result(
     result.update(_epoch_fields(ctx), fingerprint=fingerprint, execution_ms=execution_ms)
     if output.error_kind:
         result["error_kind"] = output.error_kind
+    if output.todos is not None:
+        result["todos"] = output.todos
     return result
 
 

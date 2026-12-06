@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Circle,
   Copy,
   History,
   Loader2,
@@ -18,7 +19,7 @@ import {
 import { formatRelativeTime } from '@/core/formatTime';
 import { sharedStreamFeather } from '@/core/streamFeather';
 import type { GoalProgressOut, ProjectOut, ResolveInteractionRequest } from '@/types/api';
-import type { RagCitation } from '@/types/events';
+import type { RagCitation, TodoItem } from '@/types/events';
 import type { CompactionDividerItem, GoalCompletionReport, RenderTurn, StreamItem } from '@/types/ui';
 import { AskUserCard } from './AskUserCard';
 import { GoalBanner } from './GoalBanner';
@@ -60,6 +61,7 @@ interface MessageStreamProps {
   project: ProjectOut | null;
   hasActiveSession: boolean;
   streamItems: StreamItem[];
+  todos: TodoItem[];
   citationsByChunkId: Record<string, RagCitation>;
   goalProgress: GoalProgressOut | null;
   showGoalBanner: boolean;
@@ -191,12 +193,13 @@ function CompactionDivider({ item }: { item: CompactionDividerItem }) {
         <div className="h-px flex-1" style={{ backgroundColor: 'var(--border-subtle)' }} />
         <button
           type="button"
+          aria-expanded={expanded}
           onClick={() => setExpanded((v) => !v)}
           className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] transition-colors hover:bg-[var(--hover-wash)]"
           style={{ color: 'var(--fg-muted)' }}
         >
           {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-          <span>历史上下文已自动压缩</span>
+          <span>{item.tier === 'l2' || (!item.tier && item.summary) ? '压缩交接检查点' : '历史工具输出已折叠'}</span>
           {item.prunedCount > 0 && (
             <span className="tabular-nums">· 精简 {item.prunedCount} 项中间输出</span>
           )}
@@ -204,7 +207,7 @@ function CompactionDivider({ item }: { item: CompactionDividerItem }) {
         <div className="h-px flex-1" style={{ backgroundColor: 'var(--border-subtle)' }} />
       </div>
 
-      {expanded && item.summary && (
+      {expanded && (
         <div
           className="mt-2.5 rounded-[12px] px-4 py-3 text-[12.5px] leading-[1.65]"
           style={{
@@ -212,10 +215,45 @@ function CompactionDivider({ item }: { item: CompactionDividerItem }) {
             color: 'var(--fg-secondary)',
           }}
         >
-          <SafeMarkdown content={item.summary} />
+          {item.summary && item.tier !== 'l1'
+            ? <SafeMarkdown content={item.summary} />
+            : <p>历史工具输出保留了重读路标，可在原工具卡查看结果。</p>}
         </div>
       )}
     </div>
+  );
+}
+
+const TODO_STATUS = { pending: '待处理', in_progress: '进行中', completed: '已完成' };
+
+function TodoProgress({ todos }: { todos: TodoItem[] }) {
+  const done = todos.filter((todo) => todo.status === 'completed').length;
+  const current = todos.find((todo) => todo.status === 'in_progress') ??
+    todos.find((todo) => todo.status === 'pending');
+  return (
+    <details data-testid="todo-progress" className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-4 text-[12.5px]">
+      <summary className="cursor-pointer py-2 text-[var(--fg-primary)]">
+        <span className="ml-1 font-medium">待办进度</span>
+        <span className="ml-2 tabular-nums text-[var(--fg-secondary)]">{done}/{todos.length} 已完成</span>
+        {current && (
+          <span className="ml-4 mt-0.5 block truncate text-[var(--fg-secondary)]">
+            {TODO_STATUS[current.status]}：{current.content}
+          </span>
+        )}
+      </summary>
+      <ul aria-label="当前会话待办" className="rev-scroll max-h-44 space-y-1.5 overflow-y-auto pb-3 pl-5">
+        {todos.map((todo) => {
+          const Icon = todo.status === 'completed' ? CheckCircle2 : todo.status === 'in_progress' ? PauseCircle : Circle;
+          return (
+            <li key={todo.id} className="flex items-start gap-2 text-[var(--fg-primary)]">
+              <Icon aria-hidden="true" size={14} className="mt-0.5 shrink-0" />
+              <span className="shrink-0 text-[var(--fg-secondary)]">{TODO_STATUS[todo.status]}</span>
+              <span className="[overflow-wrap:anywhere]">{todo.content}</span>
+            </li>
+          );
+        })}
+      </ul>
+    </details>
   );
 }
 
@@ -605,6 +643,7 @@ export function TurnView({
 export function MessageStream({
   hasActiveSession,
   streamItems,
+  todos,
   citationsByChunkId,
   goalProgress,
   showGoalBanner,
@@ -824,6 +863,7 @@ export function MessageStream({
       {showGoalBanner && goalProgress && (
         <GoalBanner progress={goalProgress} isRunning={isStreaming} />
       )}
+      {todos.length > 0 && <TodoProgress todos={todos} />}
 
       {/* Reconnecting Banner */}
       {reconnectingAttempt > 0 && (

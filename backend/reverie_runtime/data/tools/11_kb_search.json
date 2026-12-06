@@ -1,6 +1,6 @@
 {
   "name": "kb_search",
-  "description": "Search indexed project documents for ranked passages. Use returned references to cite the source, page, or line range that supports your answer.",
+  "description": "Search indexed project documents for ranked passages. Preserve the returned reference header verbatim when citing a passage. Reread its parsed_path and line range with read when context is missing.",
   "permission": "read",
   "stops_turn": false,
   "parameters": {

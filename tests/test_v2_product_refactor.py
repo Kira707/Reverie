@@ -464,7 +464,15 @@ async def test_v2_product_refactor_full_gateway_flow(
             assert {"codebase-architecture-audit", "structured-research-synthesis", "data-analysis-report"} <= skill_names
             assert "academic-literature-review" not in skill_names
             initial_auto_tokens = ext_body["token_estimate"]["total_auto_injected_tokens"]
-            assert initial_auto_tokens > 0  # data-analysis-report defaults to auto
+            assert initial_auto_tokens == 0
+
+            r_auto = await client.patch(
+                "/api/extensions/skills/builtin:data-analysis-report",
+                headers=headers,
+                json={"injection_mode": "auto", "triggers": ["data analysis"]},
+            )
+            assert r_auto.status_code == 200
+            assert (await client.get("/api/extensions/token-estimate")).json()["skill_auto_tokens"] > 0
 
             # Disable the auto builtin skill -> auto token estimate drops to 0!
             r_dis = await client.patch(

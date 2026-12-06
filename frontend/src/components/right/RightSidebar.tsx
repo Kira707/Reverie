@@ -406,7 +406,7 @@ export function RightSidebar({
           </div>
         </div>
       ) : activeTab?.kind === 'extensions' ? (
-        <ExtensionsTab />
+        <ExtensionsTab projectId={projectId} />
       ) : activeTab?.kind === 'trace' ? (
         <TurnTraceTab sessionId={sessionId} initialTurnIndex={activeTab.turnIndex} />
       ) : (

@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
@@ -33,9 +34,13 @@ from backend.core.paths import (
 from backend.core.redis import CoordinationBackend
 from backend.models import KnowledgeChunk, Project, Session
 from backend.services.event_bus import EventBus
+from backend.reverie_runtime.context_engine.skills import (
+    PROJECT_SKILLS_PATH, SkillRecord, project_skill_revision, project_skill_with_status, scan_project_skills,
+)
 from backend.reverie_runtime.sandbox.workspace import (
     ARTIFACT_RUNS, finish_workspace_operation, run_workspace_operation, workspace_relative_path,
 )
+from backend.reverie_runtime.tools.builtin.fs import scan_read_lines
 from backend.schemas.projects import (
     FileEntry,
     FilePreviewResponse,
@@ -44,12 +49,15 @@ from backend.schemas.projects import (
     FileUpdateResponse,
     ParseStatus,
     ProjectCreate,
+    ProjectSkillOut,
+    ProjectSkillsOut,
+    ProjectSkillUpdate,
     ProjectUpdate,
     UploadResponse,
 )
 from backend.services.workspace_files import (
     CATALOG_PATH, EDIT_BYTES, FILE_BLOCK_BYTES, PARSABLE_EXTENSIONS, PREVIEW_BYTES,
-    FileVersion, WorkspaceChanges, catalog_bytes, companion_state, inspect_file, inspect_stream, legacy_path,
+    FileVersion, WorkspaceChanges, catalog_bytes, companion_state, format_pdf_companion, inspect_file, inspect_stream, legacy_path,
     metadata_path, parsed_path, read_catalog,
     workspace_sources, write_catalog,
 )
@@ -58,6 +66,7 @@ _logger = logging.getLogger(__name__)
 _TRASH_NAME = re.compile(r"\.trash_([a-f0-9]{32})_[a-f0-9]{32}")
 _DEMO_PAPER_PATH = "papers/reverie_architecture_paper.md"
 _PENDING_PARSE = frozenset({"queued", "parsing"})
+_SKILL_APPROVALS = "project_skill_approvals"
 
 _DEMO_PAPER_MD = """# Reverie: Event-Sourced Agent Runtime with Cache-Aware Projection
 
@@ -86,7 +95,8 @@ def parse_document_worker(src_path_str: str) -> str:
     if ext == ".pdf":
         import pymupdf4llm
 
-        markdown_text = str(pymupdf4llm.to_markdown(str(src_path)))
+        pages = pymupdf4llm.to_markdown(str(src_path), page_chunks=True, page_separators=False)
+        markdown_text = format_pdf_companion(pages)
     elif ext == ".docx":
         import docx
 
@@ -333,7 +343,7 @@ class ProjectService:
             description=payload.description.strip(),
             is_default=payload.is_default,
             default_mode=payload.default_mode,
-            settings_json=dict(payload.settings_json),
+            settings_json={key: value for key, value in payload.settings_json.items() if key != _SKILL_APPROVALS},
         )
         db.add(project)
         await db.flush()
@@ -429,10 +439,85 @@ class ProjectService:
         if payload.default_mode is not None:
             project.default_mode = payload.default_mode
         if payload.settings_json is not None:
-            project.settings_json = dict(payload.settings_json)
+            project.settings_json = {
+                **{key: value for key, value in payload.settings_json.items() if key != _SKILL_APPROVALS},
+                _SKILL_APPROVALS: (project.settings_json or {}).get(_SKILL_APPROVALS, {}),
+            }
         await db.commit()
         await db.refresh(project)
         return project
+
+    @staticmethod
+    def _skill_approvals(project: Project) -> dict[str, str]:
+        values = (project.settings_json or {}).get(_SKILL_APPROVALS)
+        return values if isinstance(values, dict) else {}
+
+    @classmethod
+    def _skill_out(cls, project: Project, skill: SkillRecord) -> ProjectSkillOut:
+        status = skill.status
+        if status == "active" and cls._skill_approvals(project).get(skill.name) != skill.revision:
+            status = "experimental"
+        return ProjectSkillOut(
+            name=skill.name, description=skill.description,
+            path=f"{PROJECT_SKILLS_PATH}/{skill.source_path}", status=status,
+            revision=skill.revision, document_sha256=skill.document_sha256,
+            resources=[f"{PROJECT_SKILLS_PATH}/{skill.name}/{path}" for path in (*skill.references, *skill.scripts)],
+        )
+
+    async def list_project_skills(self, project: Project) -> ProjectSkillsOut:
+        self.require_active(project)
+        scan = await run_workspace_operation(scan_project_skills, self.workspace_path(project.id))
+        return ProjectSkillsOut(
+            skills=[self._skill_out(project, skill) for skill in scan.skills],
+            diagnostics=[f"{item.path}:{item.line_no} {item.message}" for item in scan.diagnostics],
+        )
+
+    async def resolve_project_skills(self, project: Project, owner_id: uuid.UUID) -> list[SkillRecord]:
+        if project.owner_id != owner_id or project.lifecycle != "active":
+            return []
+        approvals = self._skill_approvals(project)
+        if not approvals:
+            return []
+        scan = await run_workspace_operation(scan_project_skills, self.workspace_path(project.id))
+        return [skill for skill in scan.skills if skill.status == "active" and approvals.get(skill.name) == skill.revision]
+
+    async def update_project_skill(
+        self, owner_id: uuid.UUID, project_id: uuid.UUID, name: str, payload: ProjectSkillUpdate,
+    ) -> ProjectSkillOut:
+        async with self._mutating_project(project_id) as (db, project, changes):
+            if db is None or project is None or project.owner_id != owner_id:
+                raise NotFoundError("Project not found")
+            workspace = self._workspace_manager(project_id)
+
+            def update_skill() -> SkillRecord:
+                with workspace.transaction():
+                    scan = scan_project_skills(workspace.root)
+                    skill = next((item for item in scan.skills if item.name == name), None)
+                    if skill is None or skill.revision != payload.expected_revision:
+                        raise ConflictError("Skill changed since review. Reopen it before updating.")
+                    raw = project_skill_with_status(workspace.root, skill, payload.status)
+                    rel = f"{PROJECT_SKILLS_PATH}/{skill.source_path}"
+                    target = metadata_path(workspace.root, rel)
+                    changes.preserve_file(target)
+                    workspace.write_bytes(rel, raw)
+                    expected = project_skill_revision(raw, skill.resource_hashes)
+                    updated = next((item for item in scan_project_skills(workspace.root).skills if item.name == name), None)
+                    if updated is None or updated.revision != expected:
+                        raise ConflictError("Skill resources changed during review. Reopen the package.")
+                    return updated
+
+            try:
+                skill = await changes.run(update_skill)
+            except (WorkspaceQuotaError, ValueError) as exc:
+                raise ValidationError(str(exc)) from exc
+            approvals = dict(self._skill_approvals(project))
+            if payload.status == "active":
+                approvals[name] = skill.revision
+            else:
+                approvals.pop(name, None)
+            project.settings_json = {**(project.settings_json or {}), _SKILL_APPROVALS: approvals}
+            await self._commit_files(db, project, changes)
+            return self._skill_out(project, skill)
 
     async def runtime_files_changed(self, project_id: uuid.UUID) -> None:
         if self._session_factory is None:
@@ -1169,6 +1254,7 @@ class ProjectService:
 
     async def preview_file(
         self, project_id: uuid.UUID, rel_path: str, *, full: bool = False,
+        line_window: tuple[int, int] | None = None,
     ) -> FilePreviewResponse:
         await self.recover_pending_parses(project_id)
         root = self.workspace_path(project_id)
@@ -1178,8 +1264,20 @@ class ProjectService:
             def preview() -> FilePreviewResponse:
                 with self._open_existing_file(root, norm) as stream:
                     size = os.fstat(stream.fileno()).st_size
-                    limit = EDIT_BYTES if full and size <= EDIT_BYTES else PREVIEW_BYTES
+                    limit = 0 if line_window else EDIT_BYTES if full and size <= EDIT_BYTES else PREVIEW_BYTES
                     version = inspect_stream(stream, Path(norm).suffix, preview_limit=limit)
+                if line_window is not None:
+                    if not version.is_text:
+                        raise ValidationError("Line previews require a text file", status_code=415)
+                    start, end = line_window
+                    total, lines, _ = scan_read_lines(root, norm, start, end, stop=threading.Event(), numbered=False)
+                    if start > total:
+                        raise ValidationError("These lines no longer exist in the file", status_code=416)
+                    return FilePreviewResponse(
+                        path=norm, content="\n".join(lines), size_bytes=size, truncated=True,
+                        preview_kind=version.kind, editable=False, etag=version.etag,
+                        first_line=start, last_line=start + len(lines) - 1, total_lines=total,
+                    )
                 size = version.stat.st_size
                 truncated = version.is_text and size > limit
                 status, companion, error = companion_state(root, norm, version, read_catalog(root))

@@ -675,6 +675,8 @@ class TurnManager:
 
             # Resolve latest per-item fine-grained extensions (Skills, Lorebooks, Presets, MCPs).
             resolved_skills = await self._extensions.resolve_enabled_runtime_skills(db, user_id)
+            project_skills = await self._projects.resolve_project_skills(project, user_id)
+            project_skill_names = {skill.name for skill in project_skills}
             lore_entries: list[LorebookEntry] = list(
                 await self._extensions.resolve_enabled_lorebook_entries(db, user_id)
             )
@@ -709,6 +711,10 @@ class TurnManager:
                 l1_cat = next((part for part in sections if part.startswith("## Available Skills (")), "")
             if l1_cat:
                 sys_parts.append(l1_cat)
+            resolved_skills = [
+                *project_skills, *(skill for skill in resolved_skills if skill.name not in project_skill_names),
+            ]
+            effective_catalogue = build_l1_catalogue(resolved_skills)
 
             mcp_configs = await self._extensions.resolve_enabled_mcp_configs(db, user_id)
             for cfg_row in cfg_rows:
@@ -737,6 +743,10 @@ class TurnManager:
             hooks = make_default_hook_bus()
             context_injector = ContextInjectionEngine(
                 skills_dir=None, skills=resolved_skills, lorebook_entries=lore_entries,
+                tail_skill_catalogue=(
+                    effective_catalogue or "No skills currently enabled."
+                    if effective_catalogue != l1_cat else None
+                ),
             )
             hooks.on_pre_turn(context_injector)
             attach_mode_hooks(hooks, exec_mode, goal_contract=active_goal_contract)

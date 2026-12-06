@@ -391,7 +391,7 @@ async def test_m2_full_gateway_integration(tmp_path: Path) -> None:
             )
             evs_p1 = _parse_sse(r_p1.text)
             assert any(e["type"] == "context/injected" and e["data"]["key"] == "Color Palette" for e in evs_p1), r_p1.text
-            assert any(e["type"] == "context/injected" and e["data"]["key"] == "data-analysis-report" for e in evs_p1)
+            assert not any(e["type"] == "context/injected" and e["data"]["source"] == "skill" for e in evs_p1)
             assert any(e["type"] == "tool/result" and e["data"]["tool_call_id"] == "p_bad_w" and e["data"]["is_error"] for e in evs_p1)
             assert any(e["type"] == "tool/approval" and e["data"]["tool_call_id"] == "p_submit" for e in evs_p1)
             assert (await client.get(f"/api/sessions/{plan_sid}")).json()["status"] == "awaiting_approval"

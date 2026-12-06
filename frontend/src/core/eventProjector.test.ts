@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { SessionEvent } from '@/types/events';
+import type { SessionEvent, TodoItem } from '@/types/events';
 import {
   formatCompactTokens,
   projectSessionUiState,
@@ -188,6 +188,19 @@ describe('eventProjector (pure deterministic projection)', () => {
     expect(state.derivedStatus).toBe('idle');
     expect(state.turns[0]?.isRunning).toBe(false);
     expect(state.canRollback).toBe(true);
+  });
+
+  it('restores a checkpoint checklist after a newer update is reverted', () => {
+    const todos: TodoItem[] = [{ id: 'verify', content: 'Verify the document', status: 'in_progress' }];
+    const events = [
+      ev(5, 'compaction/summary', { covers_to_seq: 2, tier: 'l2', todos, summary: 'Handoff' }),
+      ev(6, 'user/message', { content: 'Clear the checklist' }),
+      ev(7, 'tool/result', { tool_call_id: 'todo', name: 'todo_write', content: '', todos: [], is_error: false }),
+    ];
+    expect(projectSessionUiState(events).todos).toEqual([]);
+    expect(projectSessionUiState([
+      ...events, ev(8, 'turn/rolled_back', { target_user_seq: 6, reverted_to_seq: 5 }),
+    ]).todos).toEqual(todos);
   });
 
   it('projects Plan approval proposals, Goal progress, Subagent links, and RAG citations', () => {

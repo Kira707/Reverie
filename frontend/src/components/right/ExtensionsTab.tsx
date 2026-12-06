@@ -16,6 +16,7 @@ import { testMcpExtensionApi } from '@/api/client';
 import { formatCompactTokens } from '@/core/eventProjector';
 import { useExtensionStore } from '@/stores/extensionStore';
 import { useUiStore } from '@/stores/uiStore';
+import { ProjectSkillsList } from './ProjectSkills';
 import {
   MCP_SECRET_MASK,
   type InjectionMode,
@@ -53,7 +54,7 @@ function getUrlOrigin(rawUrl: string | null | undefined): string {
  * - Top subtle auto-injected token budget hint
  * - Flat readable rows with per-item independent enabled switch & pull/auto toggle + inline edit drawer
  */
-export function ExtensionsTab() {
+export function ExtensionsTab({ projectId }: { projectId: string | null }) {
   const {
     skills,
     mcps,
@@ -1006,6 +1007,7 @@ export function ExtensionsTab() {
         )}
 
         {/* SKILLS FLAT LIST */}
+        {subTab === 'skills' && projectId && <ProjectSkillsList key={projectId} projectId={projectId} />}
         {subTab === 'skills' && (
           <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
             {skills.map((skill) => {

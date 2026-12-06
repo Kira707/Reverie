@@ -23,6 +23,7 @@ from backend.models import Project, Session, UsageLedger, User, UserQuota
 from backend.reverie_runtime.events import AGENT_ERROR, AGENT_INTERRUPT, CONTEXT_INJECTED, TURN_END
 from backend.reverie_runtime.llm.profiles import match_model_profile
 from backend.reverie_runtime.llm.types import LLMDelta, LLMError, LLMResult, LLMToolCall, LLMUsage
+from backend.reverie_runtime.session.compaction import HANDOFF_SECTIONS
 from backend.reverie_runtime.session.projection import derive_messages
 from backend.reverie_runtime.tools import MCPServerConfig
 
@@ -55,7 +56,10 @@ class ScriptedModel:
 
     async def complete(self, messages, max_tokens=2048):
         self.summaries.append(messages)
-        return LLMResult(content="Earlier verified findings.", usage=LLMUsage(cost_usd=0.01))
+        return LLMResult(
+            content="\n\n".join(f"## {section}\nEarlier verified findings." for section in HANDOFF_SECTIONS),
+            usage=LLMUsage(cost_usd=0.01),
+        )
 
 
 def tool_step(name, cost, **arguments):

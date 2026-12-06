@@ -16,6 +16,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.types import Receive, Scope, Send
 
+from backend.core.errors import ValidationError
 from backend.models import User
 from backend.routers.deps import (
     get_current_user,
@@ -34,6 +35,9 @@ from backend.schemas.projects import (
     FileUpdateResponse,
     ProjectCreate,
     ProjectOut,
+    ProjectSkillOut,
+    ProjectSkillsOut,
+    ProjectSkillUpdate,
     ProjectUpdate,
     UploadResponse,
 )
@@ -166,6 +170,28 @@ async def list_files(
     return FileTreeResponse(project_id=project_id, files_revision=project.files_revision, tree=tree, entries=entries)
 
 
+@router.get("/{project_id}/skills", response_model=ProjectSkillsOut)
+async def list_project_skills(
+    project_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectSkillsOut:
+    project = await project_service.get_owned_project(db, user.id, project_id)
+    return await project_service.list_project_skills(project)
+
+
+@router.patch("/{project_id}/skills/{name}", response_model=ProjectSkillOut)
+async def update_project_skill(
+    project_id: uuid.UUID,
+    name: str,
+    payload: ProjectSkillUpdate,
+    user: User = Depends(get_current_user),
+    project_service: ProjectService = Depends(get_project_service),
+) -> ProjectSkillOut:
+    return await project_service.update_project_skill(user.id, project_id, name, payload)
+
+
 @router.post(
     "/{project_id}/files", response_model=UploadResponse, status_code=201,
     openapi_extra={"requestBody": {"required": True, "content": {"multipart/form-data": {
@@ -239,12 +265,21 @@ async def preview_file(
     project_id: uuid.UUID,
     path: str = Query(..., min_length=1),
     full: bool = Query(default=False),
+    start_line: int | None = Query(default=None, ge=1),
+    end_line: int | None = Query(default=None, ge=1),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     project_service: ProjectService = Depends(get_project_service),
 ) -> FilePreviewResponse:
     await project_service.get_owned_project(db, user.id, project_id)
-    return await project_service.preview_file(project_id, path, full=full)
+    line_window = None
+    if start_line is not None or end_line is not None:
+        start = start_line or 1
+        end = end_line if end_line is not None else start + 249
+        if end < start or end - start >= 2000:
+            raise ValidationError("Line preview must span between 1 and 2000 lines")
+        line_window = (start, end)
+    return await project_service.preview_file(project_id, path, full=full, line_window=line_window)
 
 
 @router.get("/{project_id}/files/raw")
