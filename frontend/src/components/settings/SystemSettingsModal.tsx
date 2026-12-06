@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
+  Brain,
   Check,
   CheckCircle2,
   Cpu,
@@ -24,6 +25,8 @@ import {
 } from 'lucide-react';
 import { testWebSearchProviderApi } from '@/api/client';
 import { UserAvatar } from '@/components/common/UserAvatar';
+import { AccessibleDialog } from '@/components/common/AccessibleDialog';
+import { MemoryPanel, type useMemory } from './MemoryPanel';
 import { useAuthStore } from '@/stores/authStore';
 import { useExtensionStore } from '@/stores/extensionStore';
 import { useProjectStore } from '@/stores/projectStore';
@@ -57,7 +60,7 @@ function buildEndpointPreview(baseUrl: string, protocol: ProviderProtocol): stri
  * Full 4-section System Settings Modal (General / Agent / Model Services / Account & Logout).
  * Replaces legacy single-purpose BYOK modal with clean natural copy & 2-step provider setup.
  */
-export function SystemSettingsModal() {
+export function SystemSettingsModal({ memory }: { memory: ReturnType<typeof useMemory> }) {
   const navigate = useNavigate();
   const {
     settingsModalOpen,
@@ -163,21 +166,6 @@ export function SystemSettingsModal() {
     refreshProviders,
   ]);
 
-  useEffect(() => {
-    if (!settingsModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (addStepOneOpen) {
-          setAddStepOneOpen(false);
-        } else {
-          closeSettings();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [settingsModalOpen, addStepOneOpen, closeSettings]);
-
   const filteredDiscovered = useMemo(() => {
     const kw = modelSearch.trim().toLowerCase();
     if (!kw) return discoveredModels;
@@ -226,7 +214,8 @@ export function SystemSettingsModal() {
     navigate('/login', { replace: true });
   };
 
-  const openStepOneAdd = () => {
+  const openStepOneAdd = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.currentTarget.focus();
     setNewProviderName('');
     setNewProviderProtocol('openai');
     setAddStepOneOpen(true);
@@ -508,30 +497,32 @@ export function SystemSettingsModal() {
   const NAV_ITEMS: Array<{ id: SettingsSection; label: string; icon: typeof Palette }> = [
     { id: 'general', label: '常规与外观', icon: Palette },
     { id: 'agent', label: 'Agent 配置', icon: SlidersHorizontal },
+    { id: 'memory', label: '记忆', icon: Brain },
     { id: 'providers', label: '模型服务', icon: Cpu },
     { id: 'account', label: '账号与退出', icon: User },
   ];
 
   return (
-    <div
+    <AccessibleDialog
       data-testid="system-settings-modal"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[3px]"
-      onClick={closeSettings}
+      aria-labelledby="system-settings-dialog-title"
+      onClose={closeSettings}
     >
       <div
-        className="optical-popover relative flex h-[600px] max-h-[88vh] w-full max-w-[780px] overflow-hidden rounded-[20px]"
+        className="optical-popover relative flex h-[600px] max-h-[88vh] w-full max-w-[780px] flex-col overflow-hidden rounded-[20px] sm:flex-row"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Left Navigation Column */}
         <aside
-          className="flex w-[196px] shrink-0 flex-col p-3"
+          className="flex min-w-0 shrink-0 flex-col p-2 sm:w-[196px] sm:p-3"
           style={{
             backgroundColor: 'var(--bg-rail)',
             borderRight: '1px solid var(--border-subtle)',
           }}
         >
-          <div className="px-2.5 pb-3 pt-1.5 text-[15px] font-semibold">系统设置</div>
-          <nav className="space-y-1">
+          <div id="system-settings-dialog-title" className="px-2.5 pb-2 pt-1.5 text-[15px] font-semibold">系统设置</div>
+          <nav aria-label="设置分类" className="flex flex-wrap gap-1 sm:block sm:space-y-1">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = settingsSection === item.id;
@@ -540,11 +531,12 @@ export function SystemSettingsModal() {
                   key={item.id}
                   type="button"
                   data-testid={`settings-nav-${item.id}`}
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => {
                     setSettingsSection(item.id);
                     setEditingProvider(null);
                   }}
-                  className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left text-[13.5px] transition-colors"
+                  className="flex min-h-6 items-center gap-1.5 rounded-[10px] px-2 py-1 text-left text-[12px] transition-colors sm:w-full sm:gap-2.5 sm:px-2.5 sm:py-2 sm:text-[13.5px]"
                   style={{
                     backgroundColor: active ? 'var(--bg-active)' : 'transparent',
                     color: active ? 'var(--fg-primary)' : 'var(--fg-secondary)',
@@ -566,9 +558,9 @@ export function SystemSettingsModal() {
         </aside>
 
         {/* Right Detail Content */}
-        <div className="flex min-w-0 flex-1 flex-col overflow-hidden" style={{ backgroundColor: 'var(--bg-surface)' }}>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" style={{ backgroundColor: 'var(--bg-surface)' }}>
           <div
-            className="flex h-[52px] shrink-0 items-center justify-between px-6"
+            className="flex h-[52px] shrink-0 items-center justify-between px-4 sm:px-6"
             style={{ borderBottom: '1px solid var(--border-subtle)' }}
           >
             <h2 className="text-[15px] font-semibold">
@@ -585,7 +577,7 @@ export function SystemSettingsModal() {
             </button>
           </div>
 
-          <div className="rev-scroll min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          <div className="rev-scroll min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5">
             {/* 1. General & Appearance */}
             {settingsSection === 'general' && (
               <div className="space-y-6">
@@ -893,6 +885,8 @@ export function SystemSettingsModal() {
             )}
 
             {/* 3. Model Services (2-step setup, zero jargon, zero pre-filled errors) */}
+            {settingsSection === 'memory' && <MemoryPanel key={memory.projectId} memory={memory} />}
+
             {settingsSection === 'providers' && (
               <div>
                 {editingProvider ? (
@@ -1468,10 +1462,11 @@ export function SystemSettingsModal() {
 
         {/* Step 1 Lightweight Sub-Dialog: Add Model Service (Name + Protocol) */}
         {addStepOneOpen && (
-          <div
+          <AccessibleDialog
             data-testid="add-provider-step1-dialog"
             className="absolute inset-0 z-20 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
-            onClick={() => setAddStepOneOpen(false)}
+            aria-labelledby="add-provider-dialog-title"
+            onClose={() => setAddStepOneOpen(false)}
           >
             <form
               onSubmit={proceedToProviderDetail}
@@ -1479,10 +1474,11 @@ export function SystemSettingsModal() {
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between">
-                <h3 className="text-[15px] font-semibold">添加模型服务</h3>
+                <h3 id="add-provider-dialog-title" className="text-[15px] font-semibold">添加模型服务</h3>
                 <button
                   type="button"
                   onClick={() => setAddStepOneOpen(false)}
+                  aria-label="关闭添加模型服务"
                   className="flex h-7 w-7 items-center justify-center rounded-lg hover:bg-[var(--hover-wash)]"
                   style={{ color: 'var(--fg-muted)' }}
                 >
@@ -1499,7 +1495,8 @@ export function SystemSettingsModal() {
                 </label>
                 <input
                   type="text"
-                  autoFocus
+                  data-dialog-focus
+                  aria-label="服务商名称"
                   value={newProviderName}
                   onChange={(e) => setNewProviderName(e.target.value)}
                   placeholder="例如：DeepSeek、OpenAI、Claude"
@@ -1563,9 +1560,9 @@ export function SystemSettingsModal() {
                 </button>
               </div>
             </form>
-          </div>
+          </AccessibleDialog>
         )}
       </div>
-    </div>
+    </AccessibleDialog>
   );
 }

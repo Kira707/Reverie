@@ -36,6 +36,7 @@ from backend.reverie_runtime.events import (
     AGENT_INTERRUPT,
     ASSISTANT_CHUNK,
     CONFIG_SNAPSHOT,
+    CONTEXT_INJECTED,
     MODE_CHANGED,
     INTERACTION_QUESTION,
     SESSION_FORKED,
@@ -72,6 +73,7 @@ from backend.reverie_runtime.tools import (
 )
 from backend.reverie_runtime.tools.approval import ApprovalMode
 from backend.reverie_runtime.tools.mcp_bridge import mcp_error_code
+from backend.reverie_runtime.tools.memory import register_memory_tools
 from backend.schemas.sessions import ApprovalResolution, ApprovalResolutionPayload, QuestionResolution
 from backend.services.extension_service import ExtensionService
 from backend.services.interactions import (
@@ -81,11 +83,13 @@ from backend.services.interactions import (
 )
 from backend.services.event_bus import EventBus
 from backend.services.pg_event_store import PgEventStore
+from backend.services.persistent_context import SessionPersistentContext
 from backend.services.project_service import ProjectService
 from backend.services.quota_service import QuotaService, ResolvedLLMCredentials
 from backend.services.session_service import (
     execution_is_live, resolve_approval_mode, sanitize_model_overrides,
 )
+from backend.services.workspace_trust import authored_rule_hash
 
 if TYPE_CHECKING:
     from backend.services.rag_service import RAGService
@@ -196,6 +200,7 @@ class TurnManager:
         self._bus = event_bus or EventBus(coordinator, user_queue_size=settings.user_event_queue_size)
 
         self._executions: dict[str, TurnExecution] = {}
+        self._memory_tasks: set[asyncio.Task] = set()
         self.reconcile: Callable[[uuid.UUID], Awaitable[None]] | None = None
 
     def is_running_locally(self, session_id: str) -> bool:
@@ -600,10 +605,16 @@ class TurnManager:
             project_settings = dict(project.settings_json or {})
             resume = pending if decision is not None else None
             exec_mode = mode_override or sess.mode
+            resumed_instruction = False
             if resume is not None:
                 boundary = resume.mode_boundary.data
                 exec_mode = boundary.get("to_mode") or boundary.get("mode") or sess.mode
                 approval_override = resume.turn.data.get("approval_mode")
+                prior_rules = {
+                    event.data["key"]: event.data for event in _filter_rolled_back(log)
+                    if event.type == CONTEXT_INJECTED and event.data.get("source") == "workspace_instruction"
+                }
+                resumed_instruction = any(not rule.get("revoked") for rule in prior_rules.values())
 
             approval_mode = resolve_approval_mode(
                 approval_override, sess.approval_mode, project_settings, user_prefs
@@ -739,6 +750,12 @@ class TurnManager:
                 include_web=True,
                 include_subagent=True,
             )
+            persistent = SessionPersistentContext(
+                self._session_factory, self._projects, self._bus, owner_id=user_id,
+                project_id=project_id, session_id=session_id,
+            )
+            if user_prefs.get("memory_enabled", True):
+                register_memory_tools(registry, persistent)
 
             hooks = make_default_hook_bus()
             context_injector = ContextInjectionEngine(
@@ -823,12 +840,24 @@ class TurnManager:
                     await self._bus.session_changed(child, "started" if child.status == "running" else "finished")
                 await publish_tool_files(events)
 
+            async def record_authored_rule(path: str, digest: str) -> None:
+                async with self._session_factory() as tx:
+                    locked_project = await self._projects.lock_project(tx, project_id)
+                    self._projects.require_active(locked_project)
+                    await guard_parent(tx)
+                    locked_project.settings_json = authored_rule_hash(locked_project.settings_json or {}, path, digest)
+                    await tx.commit()
+
             metadata: dict[str, Any] = {
                 "approval_mode": approval_mode,
                 "skills_dir": str(skills_dir),
                 "resolved_skills": resolved_skills,
                 "skills_catalogue": l1_cat,
                 "auto_compact": bool(user_prefs.get("auto_compact", True)),
+                "record_authored_rule": record_authored_rule,
+                "workspace_instructions_active": resumed_instruction,
+                "project_skill_allowed": persistent.project_skill_allowed,
+                "allowed_project_skills": {skill.name: skill.revision for skill in project_skills},
                 **self._quota.web_search_metadata(user_id, user_prefs),
                 "child_event_store": self.metered_store(
                     user_id, creds, before_append=guard_parent, on_append=update_child_boundary,
@@ -891,6 +920,7 @@ class TurnManager:
                 ),
                 model=adapter,
                 tools=registry,
+                managed_context=persistent.context,
                 system_prompt=system_prompt,
                 execution_mode=exec_mode,
                 runtime_mode=RuntimeMode.LIVE,
@@ -907,6 +937,7 @@ class TurnManager:
                 hooks=hooks,
                 metadata=metadata,
             )
+            persistent.ctx = ctx
             entries: list[tuple[str, dict[str, Any]]] = []
             if resume is not None and decision is not None:
                 payload = decision.payload.model_dump() if decision.payload else None
@@ -969,10 +1000,19 @@ class TurnManager:
             )
         else:
             gen = run_turn(ctx, content or "", started=written[-len(start_entries):])
+
+        async def record_discovery_usage(data: dict) -> None:
+            # Meter the auxiliary request without appending anything to the conversation.
+            async with self._session_factory() as tx:
+                await self._quota.record_usage(tx, session_id, data, user_id=user_id, is_byok=creds.is_byok)
+                await tx.commit()
+
         handle.anchor_seq = written[-1].seq
         await self._run_background(
             session_id=session_id, ctx=ctx, event_stream=gen, mcp_configs=mcp_configs,
             handle=handle, ready=ready, turn_id=turn_id, cursor=cursor, admitted=sess,
+            discovery=partial(persistent.discover, turn_id, record_discovery_usage)
+            if user_prefs.get("memory_enabled", True) and user_prefs.get("memory_auto_suggest", False) else None,
         )
 
     def _monitor_lease(self, session_id: uuid.UUID, handle: TurnExecution) -> tuple[asyncio.Task, ...]:
@@ -1049,6 +1089,7 @@ class TurnManager:
         turn_id: str,
         cursor: int,
         admitted: Session,
+        discovery: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         sid = str(session_id)
         mcp_stack = AsyncExitStack()
@@ -1088,8 +1129,12 @@ class TurnManager:
                             "MCP setup failed: session=%s server_index=%s transport=%s stage=%s code=%s",
                             sid, index, config.transport, bridge.stage, code,
                         )
-                async for _ in event_stream:
-                    pass
+                async for event in event_stream:
+                    if (discovery is not None and event.type == TURN_END
+                            and event.data.get("outcome") == "completed"):
+                        task = asyncio.create_task(self._discover_memory(discovery))
+                        self._memory_tasks.add(task)
+                        task.add_done_callback(self._memory_tasks.discard)
         except (ConflictError, NotFoundError):
             handle.lease_lost = True
             handle.interrupt.request("lease_lost")
@@ -1123,6 +1168,14 @@ class TurnManager:
                 pass
             except (Exception, asyncio.CancelledError):
                 _logger.exception("Could not persist turn failure for %s", sid)
+
+    @staticmethod
+    async def _discover_memory(discovery: Callable[[], Awaitable[None]]) -> None:
+        try:
+            async with asyncio.timeout(12):
+                await discovery()
+        except Exception as exc:
+            _logger.info("Memory discovery did not finish (%s)", type(exc).__name__)
 
     async def start_turn(
         self,
@@ -1233,3 +1286,8 @@ class TurnManager:
         tasks = [handle.task for handle in handles if handle.task is not None]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        discoveries = list(self._memory_tasks)
+        for task in discoveries:
+            task.cancel()
+        if discoveries:
+            await asyncio.gather(*discoveries, return_exceptions=True)

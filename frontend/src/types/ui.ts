@@ -21,7 +21,7 @@ export type { ThemePreference, ThinkingEffort };
 export type InspectorTab = 'prompt' | 'events' | 'files' | 'skills';
 export type ReasoningEffort = 'low' | 'medium' | 'high';
 export type EdgeAuraState = 'none' | 'awaiting_approval' | 'error' | 'goal_completed';
-export type SettingsSection = 'general' | 'agent' | 'providers' | 'account';
+export type SettingsSection = 'general' | 'agent' | 'memory' | 'providers' | 'account';
 
 export type RightPaneTabKind = 'file' | 'extensions' | 'trace' | 'launcher';
 
@@ -161,6 +161,7 @@ export interface TurnInterruptNotice {
 
 export interface RenderTurn {
   id: string;
+  turnId?: string;
   userSeq: number;
   userContent: string;
   userAttachments: UserAttachment[];

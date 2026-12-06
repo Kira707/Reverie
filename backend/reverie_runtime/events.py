@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from .llm.types import LLMError, LLMResult
 
-UsagePurpose = Literal["step", "compaction", "subagent", "goal_report"]
+UsagePurpose = Literal["step", "compaction", "subagent", "goal_report", "memory_discovery"]
 
 # --- 1. Session lifecycle ---
 SESSION_START = "session/start"
@@ -41,6 +41,7 @@ SUBAGENT_END = "subagent/end"
 
 # --- 5. Context evolution ---
 CONTEXT_INJECTED = "context/injected"
+MANAGED_CONTEXT_SOURCES = frozenset({"memory", "workspace_instruction"})
 COMPACTION_SUMMARY = "compaction/summary"
 
 # --- 6. Control & error ---

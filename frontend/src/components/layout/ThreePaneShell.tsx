@@ -2,6 +2,7 @@ import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { useUiStore } from '@/stores/uiStore';
 import { MobileBottomSheet } from './MobileBottomSheet';
+import { AccessibleDialog } from '@/components/common/AccessibleDialog';
 import { ResizableSash } from './ResizableSash';
 
 const MOBILE_MEDIA_QUERY = '(max-width: 767px)';
@@ -103,10 +104,11 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
         </>
       ) : (
         leftOpen && (
-          <div
+          <AccessibleDialog
             data-testid="mobile-left-drawer"
             className="fixed inset-0 z-40 flex bg-black/40 backdrop-blur-[2px]"
-            onClick={() => setLeftOpen(false)}
+            aria-label="项目与会话导航"
+            onClose={() => setLeftOpen(false)}
           >
             <aside
               className="flex h-full w-[276px] max-w-[84vw] flex-col overflow-hidden"
@@ -118,7 +120,7 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
             >
               {leftPane}
             </aside>
-          </div>
+          </AccessibleDialog>
         )
       )}
 

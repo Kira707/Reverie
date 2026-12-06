@@ -30,6 +30,7 @@ from backend.routers import configs as configs_router
 from backend.routers import eval as eval_router
 from backend.routers import events as events_router
 from backend.routers import kb as kb_router
+from backend.routers import memory as memory_router
 from backend.routers import projects as projects_router
 from backend.routers import sessions as sessions_router
 from backend.services.event_bus import EventBus
@@ -252,6 +253,7 @@ def create_app(
     app.include_router(configs_router.router)
     app.include_router(projects_router.router)
     app.include_router(kb_router.router)
+    app.include_router(memory_router.router)
     app.include_router(sessions_router.router)
     app.include_router(events_router.router)
     # Offline eval API is disabled by default in user-facing deployments.

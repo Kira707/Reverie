@@ -12,6 +12,7 @@ from bisect import bisect_left
 import codecs
 import difflib
 import fnmatch
+import hashlib
 import io
 import json
 import os
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ...protocols import ToolContext, ToolOutput
+from ...context_engine.workspace_rules import workspace_rule_name
 from ...sandbox.process import run_process
 from ...sandbox.workspace import (
     PathContainmentError, WorkspaceQuotaManager, contained_path, finish_workspace_operation, open_contained_file,
@@ -262,6 +264,8 @@ async def tool_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
     async with ws.async_transaction():
         existed, previous = await run_workspace_operation(write)
+    if workspace_rule_name(rel) is not None:
+        ctx.metadata["written_workspace_rule"] = (rel, hashlib.sha256(encoded).hexdigest())
     diff_str = _unified_diff(rel, previous, content)
     line_count = len(content.splitlines())
     verb = "Updated" if existed else "Created"
@@ -354,15 +358,18 @@ async def tool_edit(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     rel = workspace_relative_path(args["path"]).as_posix()
     ws = WorkspaceQuotaManager(ctx.workspace_root, ctx.max_workspace_bytes)
 
-    def edit() -> ToolOutput:
+    def edit() -> tuple[ToolOutput, str | None]:
         with ws.transaction():
             output, after = _edit_proposal(ws.root, rel, args)
             if after is not None:
                 ws.write_bytes(rel, after.encode("utf-8"))
-            return output
+            return output, after
 
     async with ws.async_transaction():
-        return await run_workspace_operation(edit)
+        output, after = await run_workspace_operation(edit)
+    if after is not None and workspace_rule_name(rel) is not None:
+        ctx.metadata["written_workspace_rule"] = (rel, hashlib.sha256(after.encode("utf-8")).hexdigest())
+    return output
 
 
 async def preview_mutation(name: str, args: dict[str, Any], ctx: ToolContext) -> tuple[ToolOutput | None, dict]:

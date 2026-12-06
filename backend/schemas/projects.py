@@ -13,6 +13,19 @@ PreviewKind = Literal["text", "markdown", "pdf", "image", "csv", "html", "binary
 ProjectSkillStatus = Literal["experimental", "active", "disabled"]
 
 
+class WorkspaceInstructionOut(BaseModel):
+    provenance: Literal["authored", "external"]
+    state: Literal["absent", "pending", "applied", "disabled", "unavailable"]
+    rel_path: str | None = None
+    content_hash: str | None = None
+
+
+class WorkspaceInstructionUpdate(BaseModel):
+    action: Literal["enable", "disable"]
+    rel_path: Literal["REVERIE.md", "AGENTS.md", "CLAUDE.md"]
+    content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class ProjectSkillOut(BaseModel):
     name: str
     description: str

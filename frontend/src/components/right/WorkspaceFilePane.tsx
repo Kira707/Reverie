@@ -573,7 +573,7 @@ export function WorkspaceFilePane({
                     setRenamingPath(node.path);
                   }}
                   title="重命名"
-                  className="flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--hover-wash-strong)]"
+                  className="flex size-6 items-center justify-center rounded hover:bg-[var(--hover-wash-strong)]"
                   style={{ color: 'var(--fg-muted)' }}
                 >
                   <Pencil size={11} />
@@ -585,7 +585,7 @@ export function WorkspaceFilePane({
                     void handleDeleteNode(node);
                   }}
                   title="删除"
-                  className="flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--hover-wash-strong)]"
+                  className="flex size-6 items-center justify-center rounded hover:bg-[var(--hover-wash-strong)]"
                   style={{ color: 'var(--accent-coral-solid)' }}
                 >
                   <Trash2 size={11} />

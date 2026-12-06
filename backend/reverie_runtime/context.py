@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -24,6 +24,7 @@ class OperationInterrupted(Exception):
     """A cooperative stop won the race against an in-flight operation."""
 
 if TYPE_CHECKING:
+    from .context_engine.managed import ManagedContext
     from .loop.hooks import HookBus
     from .loop.interrupt import InterruptController
 
@@ -84,6 +85,7 @@ class RuntimeContext:
     turn_timeout_s: float | None = None
     max_retry_after_s: float = DEFAULT_MAX_RETRY_AFTER_S
     llm_call_admission: Callable[[], AbstractAsyncContextManager[None]] | None = None
+    managed_context: Callable[[], Awaitable[list[ManagedContext]]] | None = None
 
     def __post_init__(self) -> None:
         if self.max_steps is not None and (type(self.max_steps) is not int or self.max_steps < 1):

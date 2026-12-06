@@ -1,14 +1,16 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { subscribeUserEvents } from '@/api/userEvents';
 import { Composer } from '@/components/chat/Composer';
 import { MessageStream } from '@/components/chat/MessageStream';
 import { SlimHeader } from '@/components/chat/SlimHeader';
+import { WorkspaceInstructionCapsule } from '@/components/chat/WorkspaceInstructionCapsule';
 import { EdgeAuraOverlay } from '@/components/layout/EdgeAuraOverlay';
 import { ThreePaneShell } from '@/components/layout/ThreePaneShell';
 import { RightSidebar } from '@/components/right/RightSidebar';
 import { NewProjectModal } from '@/components/settings/NewProjectModal';
 import { SystemSettingsModal } from '@/components/settings/SystemSettingsModal';
+import { MemoryProposalCard, useMemory } from '@/components/settings/MemoryPanel';
 import { GlobalSearchModal } from '@/components/sidebar/GlobalSearchModal';
 import { LeftSidebar } from '@/components/sidebar/LeftSidebar';
 import { projectSessionUiState } from '@/core/eventProjector';
@@ -122,9 +124,11 @@ export function WorkbenchPage() {
   };
 
   // Channel 2: global user notification SSE (/api/events) for cross-session task_state & workspace files sync
+  const [memoryRevision, setMemoryRevision] = useState(0);
   useEffect(() => {
     if (!authUserId) return;
     const resyncAll = () => {
+      setMemoryRevision((value) => value + 1);
       void useProjectStore.getState().fetchProjectTree();
       const pid = useProjectStore.getState().activeProjectId;
       if (pid) {
@@ -149,6 +153,7 @@ export function WorkbenchPage() {
       onProjectFilesChanged: (payload) => {
         useProjectStore.getState().handleProjectFilesChanged(payload);
       },
+      onMemoryChanged: () => setMemoryRevision((value) => value + 1),
       onResyncRequired: () => {
         resyncAll();
       },
@@ -244,6 +249,13 @@ export function WorkbenchPage() {
     projectTree[0] ??
     null;
   const workspaceProjectId = routeProjectId ?? activeProject?.id ?? null;
+  const memory = useMemory(workspaceProjectId, memoryRevision);
+  const memoryEnabled = useAuthStore((s) => s.user?.preferences?.memory_enabled ?? true);
+  const latestTurnId = projected.turns.at(-1)?.turnId;
+  const passiveMemory = memoryEnabled && !isStreaming && activeSessionId && latestTurnId
+    ? memory.data?.pending.find((proposal) => proposal.session_id === activeSessionId
+      && proposal.turn_id === latestTurnId && proposal.origin === 'tool')
+    : undefined;
 
   useEffect(() => {
     useUiStore.getState().setActiveTabProject(workspaceProjectId);
@@ -302,10 +314,14 @@ export function WorkbenchPage() {
               parentSessionTitle={parentSessionTitle}
               onSelectParentSession={handleSelectSessionById}
             />
+            {workspaceProjectId && <WorkspaceInstructionCapsule key={workspaceProjectId} projectId={workspaceProjectId}
+              onChanged={() => setMemoryRevision((value) => value + 1)} />}
 
             <MessageStream
               key={activeSessionId ?? activeProject?.id ?? 'welcome'}
               project={activeProject}
+              passiveMemoryCard={passiveMemory && <MemoryProposalCard key={passiveMemory.id}
+                proposal={passiveMemory} review={memory.review} passive onResolved={requestComposerFocus} />}
               hasActiveSession={Boolean(activeSessionId)}
               streamItems={projected.streamItems}
               todos={projected.todos}
@@ -350,6 +366,7 @@ export function WorkbenchPage() {
             projectId={workspaceProjectId}
             projectName={activeProject?.name ?? 'Reverie'}
             sessionId={activeSessionId}
+            contextRevision={memoryRevision}
           />
         }
       />
@@ -357,7 +374,7 @@ export function WorkbenchPage() {
         onSelectSession={handleSelectSessionObj}
         onSelectProject={selectProject}
       />
-      <SystemSettingsModal />
+      <SystemSettingsModal memory={memory} />
       <NewProjectModal />
     </>
   );

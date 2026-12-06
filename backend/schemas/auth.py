@@ -36,6 +36,8 @@ class UserPreferencesOut(BaseModel):
     auto_approve_writes: bool = True
     auto_approve_exec: bool = False
     auto_compact: bool = True
+    memory_enabled: bool = True
+    memory_auto_suggest: bool = False
     max_steps: int | None = Field(default=None, gt=0, strict=True)
     searxng_url: str | None = None
 
@@ -49,6 +51,8 @@ class UserSettingsUpdate(BaseModel):
     auto_approve_writes: bool | None = None
     auto_approve_exec: bool | None = None
     auto_compact: bool | None = None
+    memory_enabled: bool | None = None
+    memory_auto_suggest: bool | None = None
     max_steps: int | None = Field(default=None, gt=0, strict=True)
     searxng_url: str | None = Field(default=None, max_length=512)
     # Search credentials are write-only. Null clears an account override.

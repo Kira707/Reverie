@@ -53,6 +53,7 @@ export interface ToolSourceLocation {
 
 export interface ToolSource extends ToolSourceLocation {
   source_kind: 'runtime' | 'web_search' | 'web_fetch' | 'mcp' | 'document' | 'workspace';
+  project_skill_revision?: string;
   final_url?: string;
   provider?: string;
   urls?: string[];
@@ -74,7 +75,7 @@ export type EventFilterCategory =
   | 'tool_subagent'
   | 'context_control';
 
-export type UsagePurpose = 'step' | 'compaction' | 'subagent' | 'goal_report';
+export type UsagePurpose = 'step' | 'compaction' | 'subagent' | 'goal_report' | 'memory_discovery';
 
 export interface InteractionQuestion {
   id: string;
@@ -364,8 +365,11 @@ export type ContextInjectedEvent = SessionEventBase<
   {
     source: string;
     key: string;
-    content: string;
+    content?: string;
     content_hash?: string;
+    scope?: string | null;
+    version?: string | number;
+    project_skill_revision?: string;
     revoked?: boolean;
     turn_id?: string;
     mode_epoch_id?: string | null;

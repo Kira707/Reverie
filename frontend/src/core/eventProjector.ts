@@ -587,6 +587,7 @@ export function projectSessionUiState(
         lastTurnOutcome = null;
         if (currentTurn) {
           currentTurn.mode = currentMode;
+          currentTurn.turnId = ev.data.turn_id;
           currentTurn.isRunning = true;
         }
         break;
@@ -671,6 +672,7 @@ export function projectSessionUiState(
       }
 
       case EVENT_TYPES.TOOL_CALL: {
+        if (ev.data.name === 'memory_propose') break;
         const step = ensureStep();
         const callId = ev.data.tool_call_id;
         const toolName = ev.data.name || 'tool';
@@ -910,6 +912,7 @@ export function projectSessionUiState(
       }
 
       case EVENT_TYPES.TOOL_RESULT: {
+        if (ev.data.name === 'memory_propose') break;
         const callId = ev.data.tool_call_id;
         if (ev.data.name === 'todo_write' && !ev.data.is_error) {
           const legacy = ev.data.content?.startsWith('Updated todo list:\n');
@@ -1017,6 +1020,7 @@ export function projectSessionUiState(
       }
 
       case EVENT_TYPES.CONTEXT_INJECTED: {
+        if (ev.data.source === 'memory' || ev.data.source === 'workspace_instruction') break;
         if (ev.data.source === 'mode' && ev.data.plan_phase &&
             (!currentModeEpoch || currentModeEpoch === ev.data.mode_epoch_id)) {
           currentMode = 'plan';

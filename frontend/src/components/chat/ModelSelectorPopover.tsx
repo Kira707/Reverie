@@ -332,6 +332,7 @@ export function ModelSelectorPopover() {
               type="button"
               data-testid="open-model-services-shortcut"
               onClick={() => {
+                rootRef.current?.querySelector('button')?.focus();
                 setOpen(false);
                 openSettings('providers');
               }}

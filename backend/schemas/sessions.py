@@ -282,6 +282,9 @@ class TurnTraceBlockOut(BaseModel):
     trust_level: str | None = None
     source: dict[str, Any] | None = None
     plan_phase: Literal["plan_drafting", "plan_approved"] | None = None
+    context_source: Literal["memory", "workspace_instruction"] | None = None
+    context_key: str | None = None
+    context_version: int | str | None = None
 
 
 class TurnTraceOut(BaseModel):
@@ -301,6 +304,9 @@ class TurnTraceOut(BaseModel):
 
 
 class PromptBlockOut(BaseModel):
+    context_source: Literal["memory", "workspace_instruction"] | None = None
+    context_key: str | None = None
+    context_version: int | str | None = None
     id: str
     category: str
     label: str

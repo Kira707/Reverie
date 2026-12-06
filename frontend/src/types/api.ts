@@ -49,6 +49,8 @@ export interface UserPreferencesOut {
   auto_approve_writes: boolean;
   auto_approve_exec: boolean;
   auto_compact: boolean;
+  memory_enabled: boolean;
+  memory_auto_suggest: boolean;
   max_steps: number | null;
   searxng_url: string | null;
 }
@@ -62,12 +64,64 @@ export interface UserSettingsUpdate {
   auto_approve_writes?: boolean;
   auto_approve_exec?: boolean;
   auto_compact?: boolean;
+  memory_enabled?: boolean;
+  memory_auto_suggest?: boolean;
   max_steps?: number | null;
   searxng_url?: string | null;
   /** Write-only credentials; pass null to clear an account-level override. */
   bocha_api_key?: string | null;
   tavily_api_key?: string | null;
   exa_api_key?: string | null;
+}
+
+export type MemoryScope = 'user' | 'project';
+
+export interface MemoryEntryOut {
+  id: string;
+  project_id: string | null;
+  scope: MemoryScope;
+  status: 'active' | 'paused';
+  content: string;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemoryProposalOut {
+  id: string;
+  session_id: string | null;
+  turn_id: string;
+  project_id: string | null;
+  scope: MemoryScope;
+  origin: 'tool' | 'background';
+  content: string;
+  created_at: string;
+}
+
+export interface MemoryOut {
+  entries: MemoryEntryOut[];
+  pending: MemoryProposalOut[];
+}
+
+export interface MemoryUpdate {
+  version: number;
+  content?: string;
+  status?: 'active' | 'paused' | 'forgotten';
+}
+
+export type MemoryReviewAction = 'remember' | 'ignore';
+
+export interface WorkspaceInstructionOut {
+  provenance: 'authored' | 'external';
+  state: 'absent' | 'pending' | 'applied' | 'disabled' | 'unavailable';
+  rel_path: 'REVERIE.md' | 'AGENTS.md' | 'CLAUDE.md' | null;
+  content_hash: string | null;
+}
+
+export interface WorkspaceInstructionUpdate {
+  action: 'enable' | 'disable';
+  rel_path: NonNullable<WorkspaceInstructionOut['rel_path']>;
+  content_hash: string;
 }
 
 export interface WebSearchProbeRequest {
@@ -810,6 +864,9 @@ export interface TurnTraceBlockOut {
   trust_level?: PromptTrustLevel | null;
   source?: ToolSource | null;
   plan_phase?: PlanPhase | null;
+  context_source?: 'memory' | 'workspace_instruction' | null;
+  context_key?: string | null;
+  context_version?: number | string | null;
 }
 
 export type PromptTrustLevel =
@@ -846,6 +903,9 @@ export type PromptBlockCategory =
   | 'tail_injection';
 
 export interface PromptBlockOut {
+  context_source?: 'memory' | 'workspace_instruction' | null;
+  context_key?: string | null;
+  context_version?: number | string | null;
   id: string;
   category: PromptBlockCategory | string;
   label: string;

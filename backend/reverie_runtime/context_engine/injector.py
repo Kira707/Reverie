@@ -86,6 +86,7 @@ class ContextInjectionEngine:
             for skill in skills
             if skill.mode == "auto"
         }
+        project_revisions = {skill.name: skill.revision for skill in skills if skill.revision}
         candidates.update({
             ("lorebook", entry.key): (
                 entry.content,
@@ -120,9 +121,13 @@ class ContextInjectionEngine:
             previous_hash = previous.get("content_hash") or context_content_hash(
                 str(previous.get("content") or "")
             )
-            if was_active and previous_hash == context_content_hash(content):
+            project_revision = project_revisions.get(key) if source == "skill" else None
+            if (was_active and previous_hash == context_content_hash(content)
+                    and previous.get("project_skill_revision") == project_revision):
                 continue
             injections.append(make_context_injected_data(source, key, content))
+            if project_revision:
+                injections[-1]["project_skill_revision"] = project_revision
             added += 1
             if added >= self._max_per_turn:
                 break

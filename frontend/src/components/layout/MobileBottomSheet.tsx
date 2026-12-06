@@ -1,5 +1,6 @@
 import { useRef, useState, type ReactNode } from 'react';
 import { Maximize2, Minimize2, X } from 'lucide-react';
+import { AccessibleDialog } from '@/components/common/AccessibleDialog';
 
 export type BottomSheetSnap = 'half' | 'full';
 
@@ -57,11 +58,12 @@ export function MobileBottomSheet({ open, onClose, children }: MobileBottomSheet
   };
 
   return (
-    <div
+    <AccessibleDialog
       data-testid="mobile-bottom-sheet"
       data-snap={snap}
       className="fixed inset-0 z-50 flex flex-col justify-end bg-black/55"
-      onClick={onClose}
+      aria-label="工作区检查器"
+      onClose={onClose}
     >
       <div
         className={`flex w-full flex-col overflow-hidden rounded-t-[16px] ${
@@ -100,7 +102,7 @@ export function MobileBottomSheet({ open, onClose, children }: MobileBottomSheet
               type="button"
               data-testid="sheet-snap-toggle"
               onClick={() => setSnap((s) => (s === 'half' ? 'full' : 'half'))}
-              className="rounded p-1 hover:bg-[var(--hover-wash)]"
+              className="grid size-6 place-items-center rounded hover:bg-[var(--hover-wash)]"
               style={{ color: 'var(--fg-muted)' }}
               aria-label={snap === 'half' ? '展开至 90vh 全屏' : '收缩至 55vh 半屏'}
             >
@@ -109,7 +111,7 @@ export function MobileBottomSheet({ open, onClose, children }: MobileBottomSheet
             <button
               type="button"
               onClick={onClose}
-              className="rounded p-1 hover:bg-[var(--hover-wash)]"
+              className="grid size-6 place-items-center rounded hover:bg-[var(--hover-wash)]"
               style={{ color: 'var(--fg-muted)' }}
               aria-label="关闭底部抽屉"
             >
@@ -120,6 +122,6 @@ export function MobileBottomSheet({ open, onClose, children }: MobileBottomSheet
 
         <div className="min-h-0 flex-1 overflow-hidden">{children}</div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 }

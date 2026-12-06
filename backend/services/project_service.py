@@ -54,6 +54,7 @@ from backend.schemas.projects import (
     ProjectSkillUpdate,
     ProjectUpdate,
     UploadResponse,
+    WorkspaceInstructionUpdate,
 )
 from backend.services.workspace_files import (
     CATALOG_PATH, EDIT_BYTES, FILE_BLOCK_BYTES, PARSABLE_EXTENSIONS, PREVIEW_BYTES,
@@ -61,12 +62,16 @@ from backend.services.workspace_files import (
     metadata_path, parsed_path, read_catalog,
     workspace_sources, write_catalog,
 )
+from backend.services.workspace_trust import (
+    PROVENANCE, RESERVED, TRUST, WorkspaceInstruction, authored_rule, imported_rule, inspect_workspace, trust_settings,
+)
 
 _logger = logging.getLogger(__name__)
 _TRASH_NAME = re.compile(r"\.trash_([a-f0-9]{32})_[a-f0-9]{32}")
 _DEMO_PAPER_PATH = "papers/reverie_architecture_paper.md"
 _PENDING_PARSE = frozenset({"queued", "parsing"})
 _SKILL_APPROVALS = "project_skill_approvals"
+_INTERNAL_SETTINGS = RESERVED | {_SKILL_APPROVALS}
 
 _DEMO_PAPER_MD = """# Reverie: Event-Sourced Agent Runtime with Cache-Aware Projection
 
@@ -343,7 +348,10 @@ class ProjectService:
             description=payload.description.strip(),
             is_default=payload.is_default,
             default_mode=payload.default_mode,
-            settings_json={key: value for key, value in payload.settings_json.items() if key != _SKILL_APPROVALS},
+            settings_json={
+                **{key: value for key, value in payload.settings_json.items() if key not in _INTERNAL_SETTINGS},
+                PROVENANCE: "authored",
+            },
         )
         db.add(project)
         await db.flush()
@@ -440,12 +448,59 @@ class ProjectService:
             project.default_mode = payload.default_mode
         if payload.settings_json is not None:
             project.settings_json = {
-                **{key: value for key, value in payload.settings_json.items() if key != _SKILL_APPROVALS},
-                _SKILL_APPROVALS: (project.settings_json or {}).get(_SKILL_APPROVALS, {}),
+                **{key: value for key, value in payload.settings_json.items() if key not in _INTERNAL_SETTINGS},
+                **{key: value for key, value in (project.settings_json or {}).items() if key in _INTERNAL_SETTINGS},
             }
         await db.commit()
         await db.refresh(project)
         return project
+
+    async def inspect_instruction(self, project: Project) -> WorkspaceInstruction:
+        return await run_workspace_operation(
+            inspect_workspace, self.workspace_path(project.id), project.settings_json or {},
+        )
+
+    async def workspace_instruction(
+        self, db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID,
+        change: WorkspaceInstructionUpdate | None = None,
+    ) -> WorkspaceInstruction:
+        project = await self.get_owned_project(db, owner_id, project_id)
+        self.require_active(project)
+        current = await self.inspect_instruction(project)
+        settings = project.settings_json or {}
+        trust = trust_settings(settings)
+        pair = {"rel_path": current.status.rel_path, "content_hash": current.status.content_hash}
+        discovered_external = settings.get(PROVENANCE) == "authored" and current.status.provenance == "external"
+        if change is None and not discovered_external and (
+            current.status.state != "applied" or trust.get("trusted") == pair
+        ):
+            return current
+
+        # Re-read under the same project lock used by editor and upload mutations.
+        project = await self.lock_project(db, project_id)
+        self.require_active(project)
+        current = await self.inspect_instruction(project)
+        settings = project.settings_json or {}
+        trust = dict(trust_settings(settings))
+        discovered_external = settings.get(PROVENANCE) == "authored" and current.status.provenance == "external"
+        pair = {"rel_path": current.status.rel_path, "content_hash": current.status.content_hash}
+        if change is not None:
+            if pair != change.model_dump(include={"rel_path", "content_hash"}):
+                raise ConflictError("Workspace instructions changed. Review the current version.")
+            if change.action == "enable":
+                trust.update(trusted=pair, disabled=False)
+            else:
+                trust["disabled"] = True
+        elif current.status.state == "applied":
+            trust["trusted"] = pair
+        elif not discovered_external:
+            return current
+        if discovered_external:
+            settings = {**settings, PROVENANCE: "external"}
+        project.settings_json = {**settings, TRUST: trust}
+        updated = await self.inspect_instruction(project)
+        await db.commit()
+        return updated
 
     @staticmethod
     def _skill_approvals(project: Project) -> dict[str, str]:
@@ -467,16 +522,28 @@ class ProjectService:
     async def list_project_skills(self, project: Project) -> ProjectSkillsOut:
         self.require_active(project)
         scan = await run_workspace_operation(scan_project_skills, self.workspace_path(project.id))
+        instruction = await self.inspect_instruction(project)
+        suspended = instruction.status.provenance == "external" and instruction.status.state not in {"absent", "applied"}
+        skills = [self._skill_out(project, skill) for skill in scan.skills]
+        if suspended:
+            for skill in skills:
+                if skill.status == "active":
+                    skill.status = "experimental"
         return ProjectSkillsOut(
-            skills=[self._skill_out(project, skill) for skill in scan.skills],
+            skills=skills,
             diagnostics=[f"{item.path}:{item.line_no} {item.message}" for item in scan.diagnostics],
         )
 
-    async def resolve_project_skills(self, project: Project, owner_id: uuid.UUID) -> list[SkillRecord]:
+    async def resolve_project_skills(
+        self, project: Project, owner_id: uuid.UUID, *, instruction: WorkspaceInstruction | None = None,
+    ) -> list[SkillRecord]:
         if project.owner_id != owner_id or project.lifecycle != "active":
             return []
         approvals = self._skill_approvals(project)
         if not approvals:
+            return []
+        instruction = instruction or await self.inspect_instruction(project)
+        if instruction.status.provenance == "external" and instruction.status.state not in {"absent", "applied"}:
             return []
         scan = await run_workspace_operation(scan_project_skills, self.workspace_path(project.id))
         return [skill for skill in scan.skills if skill.status == "active" and approvals.get(skill.name) == skill.revision]
@@ -487,6 +554,10 @@ class ProjectService:
         async with self._mutating_project(project_id) as (db, project, changes):
             if db is None or project is None or project.owner_id != owner_id:
                 raise NotFoundError("Project not found")
+            instruction = await self.inspect_instruction(project)
+            if (payload.status == "active" and instruction.status.provenance == "external"
+                    and instruction.status.state not in {"absent", "applied"}):
+                raise ConflictError("Trust and enable the workspace instructions before activating project skills")
             workspace = self._workspace_manager(project_id)
 
             def update_skill() -> SkillRecord:
@@ -785,6 +856,10 @@ class ProjectService:
                 raise ConflictError(f"Path already exists: {rel_path}") from exc
             except WorkspaceQuotaError as exc:
                 raise ValidationError(str(exc)) from exc
+            if project is not None and not is_dir:
+                project.settings_json = authored_rule(
+                    project.settings_json or {}, target.relative_to(ws.root).as_posix(), content.encode("utf-8"),
+                )
             await self._commit_files(db, project, changes)
             return self._entry(ws.root, target)
 
@@ -881,6 +956,8 @@ class ProjectService:
             except WorkspaceQuotaError as exc:
                 raise ValidationError(str(exc), status_code=413, code="payload_too_large") from exc
             await self._sync_chunks(db, project_id, norm, {norm: legacy}, {})
+            if project is not None:
+                project.settings_json = imported_rule(project.settings_json or {}, norm)
             await self._commit_files(db, project, changes)
             if entry is not None:
                 task = self._start_parse(project_id, norm, entry)
@@ -1226,6 +1303,8 @@ class ProjectService:
             except WorkspaceQuotaError as exc:
                 raise ValidationError(str(exc)) from exc
             await self._sync_chunks(db, project_id, old_norm, legacy, moved)
+            if project is not None:
+                project.settings_json = imported_rule(project.settings_json or {}, dst.relative_to(ws.root).as_posix())
             await self._commit_files(db, project, changes)
             for rel, entry in queued.items():
                 self._start_parse(project_id, rel, entry)
@@ -1369,6 +1448,8 @@ class ProjectService:
             except WorkspaceQuotaError as exc:
                 raise ValidationError(str(exc)) from exc
             await self._sync_chunks(db, project_id, norm, {norm: legacy}, {})
+            if project is not None:
+                project.settings_json = authored_rule(project.settings_json or {}, norm, raw)
             revision = await self._commit_files(db, project, changes)
             return FileUpdateResponse(
                 path=norm, size_bytes=version.stat.st_size, modified_ms=version.modified_ms,

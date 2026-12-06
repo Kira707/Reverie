@@ -21,6 +21,7 @@ interface RightSidebarProps {
   projectId: string | null;
   projectName: string;
   sessionId: string | null;
+  contextRevision?: number;
 }
 
 const FALLBACK_SCOPE = '__default__';
@@ -35,6 +36,7 @@ export function RightSidebar({
   projectId,
   projectName,
   sessionId,
+  contextRevision,
 }: RightSidebarProps) {
   const {
     rightTabsByProject,
@@ -237,7 +239,7 @@ export function RightSidebar({
                       closeRightTab(tab.id, scope);
                     }}
                     title="关闭标签页"
-                    className="flex h-4 w-4 shrink-0 items-center justify-center rounded opacity-60 transition-opacity hover:bg-[var(--hover-wash-strong)] hover:opacity-100"
+                    className="flex size-6 shrink-0 items-center justify-center rounded opacity-60 transition-opacity hover:bg-[var(--hover-wash-strong)] hover:opacity-100"
                     style={{ color: 'var(--fg-muted)' }}
                     aria-label={`关闭 ${tab.title}`}
                   >
@@ -408,7 +410,7 @@ export function RightSidebar({
       ) : activeTab?.kind === 'extensions' ? (
         <ExtensionsTab projectId={projectId} />
       ) : activeTab?.kind === 'trace' ? (
-        <TurnTraceTab sessionId={sessionId} initialTurnIndex={activeTab.turnIndex} />
+        <TurnTraceTab sessionId={sessionId} initialTurnIndex={activeTab.turnIndex} contextRevision={contextRevision} />
       ) : (
         <WorkspaceFilePane
           projectId={projectId}

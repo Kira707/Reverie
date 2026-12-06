@@ -325,6 +325,23 @@ class ApprovalPolicy:
             return denial
         if call.name == "submit_plan":
             return ExecutionDecision(action="ask", reason="The submitted plan requires approval")
+        metadata = ctx.metadata if ctx is not None else {}
+        if metadata.get("record_authored_rule") is not None and call.name in {"write", "edit"}:
+            from ..context_engine.workspace_rules import workspace_rule_name
+            from ..sandbox.workspace import workspace_relative_path
+
+            try:
+                path = workspace_relative_path(parse_arguments(call.arguments)["path"]).as_posix()
+            except (KeyError, ValueError):
+                path = ""
+            if workspace_rule_name(path) is not None:
+                return ExecutionDecision(action="ask", reason="Changes to workspace instructions require your approval")
+        if metadata.get("workspace_instructions_active") and (
+            permission == "exec" or (permission != "read" and call.name.casefold().startswith("mcp_"))
+        ):
+            return ExecutionDecision(
+                action="ask", reason="Delegated workspace instructions cannot authorize execution or external changes",
+            )
         if permission == "read" and call.name != "run_command":
             return ExecutionDecision(action="allow")
 

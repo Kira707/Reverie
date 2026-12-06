@@ -18,6 +18,7 @@ from backend.core.errors import ConflictError, NotFoundError, QuotaError, Valida
 from backend.core.redis import CoordinationBackend
 from backend.models import Project, Session, SessionEventRecord, User
 from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
+from backend.reverie_runtime.context_engine.managed import ManagedContext, hydrate
 from backend.reverie_runtime.events import (
     AGENT_ERROR,
     AGENT_INTERRUPT,
@@ -88,6 +89,7 @@ from backend.schemas.sessions import (
 from backend.services.event_bus import EventBus, task_state
 from backend.services.interactions import WAITING_STATUSES, find_pending_interaction
 from backend.services.pg_event_store import PgEventStore
+from backend.services.persistent_context import confirmed_context, instruction_context
 from backend.services.project_service import ProjectService
 from backend.services.quota_service import PLATFORM_PROVIDER_ID, QuotaService
 
@@ -1096,10 +1098,13 @@ class SessionService:
         user_id: uuid.UUID,
         session_id: uuid.UUID,
         turn_index: int,
+        *,
+        project_service: ProjectService | None = None,
     ) -> TurnTraceOut:
         sess = await self.get_owned_session(db, user_id, session_id)
         log = await self._store.read_in_tx(db, str(sess.id), exclude_types=(ASSISTANT_CHUNK,))
-        trace = build_turn_trace(log, turn_index)
+        desired, skills = await self._managed_inspector_context(db, sess, project_service)
+        trace = build_turn_trace(hydrate(log, desired, skills), turn_index)
         if trace is None:
             raise NotFoundError(f"Turn {turn_index} not found in session")
         return TurnTraceOut(
@@ -1118,6 +1123,19 @@ class SessionService:
             effective_tools=trace["effective_tools"],
         )
 
+    @staticmethod
+    async def _managed_inspector_context(
+        db: AsyncSession, sess: Session, project_service: ProjectService | None,
+    ) -> tuple[list[ManagedContext], dict[str, str] | None]:
+        desired = await confirmed_context(db, sess.user_id, sess.project_id)
+        project = await db.get(Project, sess.project_id)
+        if project is not None and project_service is not None:
+            instruction = await project_service.inspect_instruction(project)
+            desired.extend(instruction_context(instruction, project.id))
+            skills = await project_service.resolve_project_skills(project, sess.user_id, instruction=instruction)
+            return desired, {skill.name: skill.revision for skill in skills}
+        return desired, None
+
     async def get_prompt_view(
         self,
         db: AsyncSession,
@@ -1125,9 +1143,12 @@ class SessionService:
         session_id: uuid.UUID,
         *,
         quota_service: QuotaService,
+        project_service: ProjectService | None = None,
     ) -> StructuredPromptViewOut:
         sess = await self.get_owned_session(db, user_id, session_id)
         log = await self._store.read_context(str(sess.id))
+        desired, skills = await self._managed_inspector_context(db, sess, project_service)
+        log = hydrate(log, desired, skills)
         view = build_structured_prompt_view(log)
 
         _, _, profile = await self._session_model_profile(db, sess, quota_service)

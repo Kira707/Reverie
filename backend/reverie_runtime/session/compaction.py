@@ -316,6 +316,8 @@ def _summary_messages(
             tools = []
             for call in calls:
                 function = call["function"]
+                if function["name"] in {"memory_propose", "memory_search"}:
+                    continue
                 args = key_arguments(function["name"], function["arguments"])
                 tools.append({
                     "name": function["name"], "id": call["id"],
@@ -328,6 +330,8 @@ def _summary_messages(
         elif ev.type == TOOL_RESULT:
             source = result_source(ev.data)
             name = ev.data.get("name", "tool")
+            if name in {"memory_propose", "memory_search"}:
+                continue
             origin = "external_data" if source["source_kind"] != "runtime" else "tool_result"
             if name == "ask_user" and not ev.data.get("is_error"):
                 origin = "user_answer"
@@ -462,6 +466,7 @@ async def compact_session(
 ) -> CompactionResult:
     """Fold old observations first, then summarize a safe prefix if necessary."""
     from ..context import RuntimeMode
+    from ..context_engine.managed import hydrate
 
     if ctx.runtime_mode == RuntimeMode.DETERMINISTIC and not (force or emergency):
         return CompactionResult(False)
@@ -469,6 +474,9 @@ async def compact_session(
     log = _filter_rolled_back(await read_context(
         ctx.store, ctx.session_id, retain_types=BUDGET_EVENT_TYPES,
     ))
+    if ctx.managed_context is not None:
+        desired = await ctx.managed_context()
+        log = hydrate(log, desired, ctx.metadata.get("allowed_project_skills"))
     tools = tools_schema if tools_schema is not None else ctx.tools.schemas()
     replay_source = getattr(ctx.model, "reasoning_replay_source", None)
     messages = derive_messages(log, reasoning_replay_source=replay_source)

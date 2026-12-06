@@ -194,3 +194,6 @@ class EventBus:
             f"user:events:{owner_id}", event="project.files_changed",
             data={"v": 1, "project_id": str(project_id), "files_revision": revision, "op": op},
         )
+
+    async def memory_changed(self, owner_id: uuid.UUID) -> None:
+        await self._publish(f"user:events:{owner_id}", event="memory.changed", data={"v": 1})

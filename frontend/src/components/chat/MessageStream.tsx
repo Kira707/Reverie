@@ -58,6 +58,7 @@ const MODE_LABEL: Record<string, string> = {
 };
 
 interface MessageStreamProps {
+  passiveMemoryCard?: React.ReactNode;
   project: ProjectOut | null;
   hasActiveSession: boolean;
   streamItems: StreamItem[];
@@ -641,6 +642,7 @@ export function TurnView({
 }
 
 export function MessageStream({
+  passiveMemoryCard,
   hasActiveSession,
   streamItems,
   todos,
@@ -979,6 +981,8 @@ export function MessageStream({
                     />
                   ),
                 )}
+
+                {passiveMemoryCard}
 
                 {streamError && (
                   <div

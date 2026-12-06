@@ -138,7 +138,7 @@ async def test_coordinator_rate_limit_and_locks() -> None:
     assert not await coord.has_interrupt("s1")
 
 
-async def test_ten_tables_schema_and_constraints() -> None:
+async def test_tables_schema_and_constraints() -> None:
     db = DatabaseManager.from_url("sqlite+aiosqlite:///:memory:")
     await db.init_schema()
     await db.init_schema()
@@ -157,6 +157,9 @@ async def test_ten_tables_schema_and_constraints() -> None:
         "knowledge_chunks",
         "runtime_configs",
         "usage_ledger",
+        "memory_entries",
+        "memory_revisions",
+        "memory_proposals",
     }
     assert tables == expected_tables
 

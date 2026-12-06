@@ -8,7 +8,7 @@ from typing import Any
 
 _CONTROL_OPEN = re.compile(
     r"<(?=\s*(?:/?\s*(?:untrusted[\w-]*|runtime_control|user_direct|external_data|"
-    r"delegated_instruction|system|assistant|user|tool)\b|\|))"
+    r"delegated_instruction|workspace_instruction|system|assistant|user|tool)\b|\|))"
     r"|\[(?=\s*(?:动态注入|context revoked|历史上下文摘要|/?inst\]|/?sys\]))",
     re.IGNORECASE,
 )

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Loader2, RotateCw, Wrench } from 'lucide-react';
 import { getTurnTraceApi, listSessionTurnsApi } from '@/api/client';
 import { SourceBadge } from '@/components/common/SourceBadge';
 import { formatCompactTokens } from '@/core/eventProjector';
+import { useSessionStore } from '@/stores/sessionStore';
 import type { PromptTrustLevel, TurnSummaryOut, TurnTraceOut } from '@/types/api';
 
 const TRUST_LABELS: Record<PromptTrustLevel, string> = {
@@ -18,6 +19,7 @@ const TRUST_LABELS: Record<PromptTrustLevel, string> = {
 interface TurnTraceTabProps {
   sessionId: string | null;
   initialTurnIndex?: number;
+  contextRevision?: number;
 }
 
 /**
@@ -26,27 +28,32 @@ interface TurnTraceTabProps {
  * - Single ordered flat block list: pale blue tint = cache_hit, pale gray tint = miss.
  * - Zero progress bars, zero obscure internal cache terminology.
  */
-export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps) {
+export function TurnTraceTab({ sessionId, initialTurnIndex, contextRevision }: TurnTraceTabProps) {
   const [turns, setTurns] = useState<TurnSummaryOut[]>([]);
   const [selectedTurn, setSelectedTurn] = useState<number | null>(initialTurnIndex ?? null);
   const [trace, setTrace] = useState<TurnTraceOut | null>(null);
   const [loading, setLoading] = useState(false);
   const [expandedBlockIds, setExpandedBlockIds] = useState<Record<string, boolean>>({});
   const [toolsExpanded, setToolsExpanded] = useState(false);
+  const request = useRef(0);
+  const selectedHistory = useRef<number | undefined>(undefined);
+  const isStreaming = useSessionStore((s) => s.activeSessionId === sessionId && s.isStreaming);
 
   const loadTurnTrace = useCallback(async (sid: string, idx: number) => {
+    const id = ++request.current;
     setLoading(true);
     try {
       const data = await getTurnTraceApi(sid, idx);
-      setTrace(data);
+      if (id === request.current) setTrace(data);
     } catch {
-      setTrace(null);
+      if (id === request.current) setTrace(null);
     } finally {
-      setLoading(false);
+      if (id === request.current) setLoading(false);
     }
   }, []);
 
   const refresh = useCallback(async () => {
+    const id = ++request.current;
     if (!sessionId) {
       setTurns([]);
       setTrace(null);
@@ -55,29 +62,36 @@ export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps)
     setLoading(true);
     try {
       const list = await listSessionTurnsApi(sessionId);
+      if (id !== request.current) return;
       setTurns(list);
       if (list.length === 0) {
         setSelectedTurn(null);
         setTrace(null);
         return;
       }
+      const preferred = selectedHistory.current ?? initialTurnIndex;
       const targetIdx =
-        initialTurnIndex !== undefined && list.some((t) => t.turn_index === initialTurnIndex)
-          ? initialTurnIndex
+        preferred !== undefined && list.some((t) => t.turn_index === preferred)
+          ? preferred
           : list[list.length - 1]!.turn_index;
       setSelectedTurn(targetIdx);
       const data = await getTurnTraceApi(sessionId, targetIdx);
-      setTrace(data);
+      if (id === request.current) setTrace(data);
     } catch {
-      setTrace(null);
+      if (id === request.current) setTrace(null);
     } finally {
-      setLoading(false);
+      if (id === request.current) setLoading(false);
     }
   }, [sessionId, initialTurnIndex]);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    selectedHistory.current = undefined;
+  }, [sessionId, initialTurnIndex]);
+
+  useEffect(() => {
+    if (!isStreaming) void refresh();
+    return () => { request.current += 1; };
+  }, [refresh, isStreaming, contextRevision]);
 
   if (!sessionId) {
     return (
@@ -102,6 +116,7 @@ export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps)
               value={selectedTurn ?? ''}
               onChange={(e) => {
                 const idx = Number.parseInt(e.target.value, 10);
+                selectedHistory.current = idx;
                 setSelectedTurn(idx);
                 if (sessionId && !Number.isNaN(idx)) {
                   void loadTurnTrace(sessionId, idx);
@@ -254,6 +269,7 @@ export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps)
               return (
                 <div
                   key={block.id}
+                  data-context-source={block.context_source ?? undefined}
                   data-cache-hit={block.cache_hit ? 'true' : 'false'}
                   className="overflow-hidden rounded-[10px] transition-colors"
                   style={{
@@ -277,8 +293,13 @@ export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps)
                         className="truncate font-medium"
                         style={{ color: 'var(--fg-primary)' }}
                       >
-                        {block.title}
+                        {block.context_source === 'workspace_instruction' ? `工作区规范 · ${block.context_key}`
+                          : block.context_source === 'memory' ? `记忆 · v${block.context_version}` : block.title}
                       </span>
+                      {block.context_source === 'workspace_instruction' && block.context_version && (
+                        <span className="text-[11px] text-[var(--fg-muted)]"
+                          title={String(block.context_version)}>{String(block.context_version).slice(0, 8)}</span>
+                      )}
                       {block.source && block.trust_level === 'external_data' ? (
                         <SourceBadge source={block.source} />
                       ) : block.trust_level ? (

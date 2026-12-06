@@ -421,8 +421,9 @@ async def get_session_turn_trace(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     session_service: SessionService = Depends(get_session_service),
+    project_service: ProjectService = Depends(get_project_service),
 ) -> TurnTraceOut:
-    return await session_service.get_turn_trace(db, user.id, session_id, turn_index)
+    return await session_service.get_turn_trace(db, user.id, session_id, turn_index, project_service=project_service)
 
 
 @router.get("/{session_id}/events/page", response_model=EventPageResponse)
@@ -454,5 +455,8 @@ async def get_prompt_view(
     db: AsyncSession = Depends(get_db),
     session_service: SessionService = Depends(get_session_service),
     quota_service: QuotaService = Depends(get_quota_service),
+    project_service: ProjectService = Depends(get_project_service),
 ) -> StructuredPromptViewOut:
-    return await session_service.get_prompt_view(db, user.id, session_id, quota_service=quota_service)
+    return await session_service.get_prompt_view(
+        db, user.id, session_id, quota_service=quota_service, project_service=project_service,
+    )

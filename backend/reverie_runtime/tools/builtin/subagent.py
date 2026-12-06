@@ -52,7 +52,7 @@ def _build_child_tools(parent_tools: Any) -> ToolRegistry:
     child_reg = ToolRegistry()
     if isinstance(parent_tools, ToolRegistry):
         for name in list(parent_tools._order):
-            if name in ("subagent", "submit_plan", "complete_goal", "ask_user"):
+            if name in ("subagent", "submit_plan", "complete_goal", "ask_user", "memory_propose", "memory_search"):
                 continue
             child_reg.register(parent_tools._specs[name], parent_tools._handlers[name])
     return child_reg
@@ -170,13 +170,15 @@ async def tool_subagent(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         turn_timeout_s=parent_rt.turn_timeout_s,
         max_retry_after_s=parent_rt.max_retry_after_s,
         llm_call_admission=parent_rt.llm_call_admission,
+        managed_context=parent_rt.managed_context,
         hooks=child_hooks,
         metadata={
             **{
                 key: parent_rt.metadata[key]
                 for key in (
                     "bocha_api_key", "tavily_api_key", "searxng_url",
-                    "searxng_admin_url", "exa_api_key", "resolved_skills", "skills_dir",
+                    "searxng_admin_url", "exa_api_key", "resolved_skills", "skills_dir", "project_skill_allowed",
+                    "allowed_project_skills",
                 )
                 if key in parent_rt.metadata
             },

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Folder, MessageSquare, Search, X } from 'lucide-react';
+import { AccessibleDialog } from '@/components/common/AccessibleDialog';
 import { formatRelativeTime } from '@/core/formatTime';
 import { useProjectStore } from '@/stores/projectStore';
 import { useUiStore } from '@/stores/uiStore';
@@ -24,10 +25,9 @@ export function GlobalSearchModal({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (!globalSearchOpen && document.activeElement?.closest('[aria-modal="true"]')) return;
         e.preventDefault();
         setGlobalSearchOpen(!globalSearchOpen);
-      } else if (e.key === 'Escape' && globalSearchOpen) {
-        setGlobalSearchOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -73,10 +73,11 @@ export function GlobalSearchModal({
   if (!globalSearchOpen) return null;
 
   return (
-    <div
+    <AccessibleDialog
       data-testid="global-search-modal"
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/25 px-4 pt-[12vh] backdrop-blur-[3px]"
-      onClick={() => setGlobalSearchOpen(false)}
+      aria-label="全局搜索"
+      onClose={() => setGlobalSearchOpen(false)}
     >
       <div
         className="optical-popover w-full max-w-[540px] overflow-hidden rounded-[18px]"
@@ -89,7 +90,8 @@ export function GlobalSearchModal({
           <Search size={17} style={{ color: 'var(--fg-muted)' }} />
           <input
             type="text"
-            autoFocus
+            data-dialog-focus
+            aria-label="搜索项目或历史会话"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="搜索项目或历史会话…"
@@ -212,6 +214,6 @@ export function GlobalSearchModal({
           )}
         </div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 }

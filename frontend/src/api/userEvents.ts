@@ -36,6 +36,7 @@ export interface UserEventsHandlers {
   onReady?: (isReconnect: boolean) => void;
   onSessionStatusChanged?: (payload: SessionStatusChangedPayload) => void;
   onProjectFilesChanged?: (payload: ProjectFilesChangedPayload) => void;
+  onMemoryChanged?: () => void;
   onResyncRequired?: () => void;
   onUnauthorized?: () => void;
 }
@@ -148,6 +149,8 @@ export function subscribeUserEvents(handlers: UserEventsHandlers): () => void {
                 handlers.onSessionStatusChanged?.(parsed as SessionStatusChangedPayload);
               } else if (eventName === 'project.files_changed') {
                 handlers.onProjectFilesChanged?.(parsed as ProjectFilesChangedPayload);
+              } else if (eventName === 'memory.changed') {
+                handlers.onMemoryChanged?.();
               } else if (eventName === 'stream/resync_required') {
                 resyncTriggered = true;
                 handlers.onResyncRequired?.();

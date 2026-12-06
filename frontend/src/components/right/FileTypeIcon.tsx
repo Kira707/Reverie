@@ -73,8 +73,9 @@ export function FileTypeIcon({
   if (lower.endsWith('.md') || lower.endsWith('.mdx')) {
     return (
       <span
+        aria-hidden="true"
         className="inline-flex shrink-0 items-center justify-center font-mono text-[10px] font-bold leading-none"
-        style={{ width: `${size}px`, height: `${size}px`, color: '#3B82F6' }}
+        style={{ width: `${size}px`, height: `${size}px`, color: 'var(--fg-cobalt)' }}
       >
         M↓
       </span>

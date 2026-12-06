@@ -20,6 +20,7 @@ from weakref import WeakValueDictionary
 import httpx
 
 from ..context import OperationInterrupted, RuntimeContext, RuntimeMode
+from ..context_engine.managed import ManagedContext, hydrate, reconcile
 from ..events import (
     AGENT_ERROR,
     AGENT_INTERRUPT,
@@ -107,8 +108,23 @@ async def _append_injections(ctx: RuntimeContext, injections: list[dict[str, Any
             str(injection.get("content") or ""),
             revoked=bool(injection.get("revoked")),
         )
+        if data["source"] == "skill" and injection.get("project_skill_revision"):
+            data["project_skill_revision"] = injection["project_skill_revision"]
         entries.append((CONTEXT_INJECTED, data))
     return await ctx.store.append_many(ctx.session_id, entries) if entries else []
+
+
+async def _reconcile_managed(
+    ctx: RuntimeContext, log: list[SessionEvent],
+) -> tuple[list[ManagedContext], list[SessionEvent]]:
+    if ctx.managed_context is None:
+        return [], []
+    desired = await ctx.managed_context()
+    ctx.metadata["workspace_instructions_active"] = any(
+        item.source == "workspace_instruction" for item in desired
+    )
+    entries = reconcile(log, desired)
+    return desired, await ctx.store.append_many(ctx.session_id, entries) if entries else []
 
 
 async def _is_interrupted(ctx: RuntimeContext) -> bool:
@@ -555,6 +571,10 @@ async def _execute_tool_calls(
                 pending_switch = None
                 switch_denied = True
         result = _tool_result(ctx, call, output, fingerprint, execution_ms)
+        author_rule = ctx.metadata.get("record_authored_rule")
+        written_rule = tool_ctx.metadata.get("written_workspace_rule")
+        if authorized and not output.is_error and written_rule is not None and author_rule is not None:
+            await author_rule(*written_rule)
         if switch_denied:
             result["error_kind"] = "mode_switch_denied"
         entries = [(TOOL_RESULT, result)]
@@ -914,8 +934,13 @@ async def _report_goal(
         })
         report_step = step
         yield start
+        desired, injected = await _reconcile_managed(ctx, log)
+        log.extend(injected)
+        for event in injected:
+            yield event
         messages = derive_messages(
-            log, reasoning_replay_source=getattr(ctx.model, "reasoning_replay_source", None),
+            hydrate(log, desired, ctx.metadata.get("allowed_project_skills")),
+            reasoning_replay_source=getattr(ctx.model, "reasoning_replay_source", None),
         )
         usage_params = dict(
             model_id=ctx.model.model_id, turn_id=turn_id, request_seq=start.seq,
@@ -1121,8 +1146,10 @@ async def _run_steps(
             yield log[-1]
 
         budget = context_budget(ctx)
+        managed: list[ManagedContext] = []
 
         async def refresh_injections(*, refresh_context: bool) -> list[SessionEvent]:
+            nonlocal managed
             mode = await _ensure_mode_injection(ctx, log)
             events = [mode] if mode is not None else []
             if refresh_context:
@@ -1134,16 +1161,24 @@ async def _run_steps(
                     injections = await hooks.emit_context_refresh(ctx, str(user.data.get("content") or ""))
                     events.extend(await _append_injections(ctx, injections))
             log.extend(events)
+            managed, injected = await _reconcile_managed(ctx, log)
+            log.extend(injected)
+            events.extend(injected)
             return events
 
         async def estimate(messages: list[dict[str, Any]]) -> int:
-            return await estimate_context_prompt_tokens(ctx, log, messages, tools_schema, replay_source=replay_source)
+            return await estimate_context_prompt_tokens(
+                ctx, projection_log(), messages, tools_schema, replay_source=replay_source,
+            )
+
+        def projection_log() -> list[SessionEvent]:
+            return hydrate(log, managed, ctx.metadata.get("allowed_project_skills"))
 
         async def requests() -> AsyncIterator[LLMDelta | SessionEvent]:
             nonlocal log, request_seq
             for event in await refresh_injections(refresh_context=step == start_step and start_step > 0):
                 yield event
-            messages = derive_messages(log, reasoning_replay_source=replay_source)
+            messages = derive_messages(projection_log(), reasoning_replay_source=replay_source)
             prompt_tokens = await estimate(messages)
             if ctx.runtime_mode == RuntimeMode.LIVE and (
                 prompt_tokens > budget.hard
@@ -1153,10 +1188,10 @@ async def _run_steps(
                 for event in comp.events:
                     log.append(event)
                     yield event
-                if comp.tier == "l2":
-                    for event in await refresh_injections(refresh_context=True):
+                if comp.compacted:
+                    for event in await refresh_injections(refresh_context=comp.tier == "l2"):
                         yield event
-                messages = derive_messages(log, reasoning_replay_source=replay_source)
+                messages = derive_messages(projection_log(), reasoning_replay_source=replay_source)
                 prompt_tokens = await estimate(messages)
                 if comp.error is not None and prompt_tokens > budget.hard:
                     raise LLMError(
@@ -1193,10 +1228,10 @@ async def _run_steps(
                     for event in comp.events:
                         log.append(event)
                         yield event
-                    if comp.tier == "l2":
-                        for event in await refresh_injections(refresh_context=True):
+                    if comp.compacted:
+                        for event in await refresh_injections(refresh_context=comp.tier == "l2"):
                             yield event
-                    messages = derive_messages(log, reasoning_replay_source=replay_source)
+                    messages = derive_messages(projection_log(), reasoning_replay_source=replay_source)
                     prompt_tokens = await estimate(messages)
                     if request_size(messages, tools_schema) >= original_size:
                         detail = f": {comp.error}" if comp.error else ""

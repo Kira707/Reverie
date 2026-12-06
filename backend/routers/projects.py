@@ -40,6 +40,8 @@ from backend.schemas.projects import (
     ProjectSkillUpdate,
     ProjectUpdate,
     UploadResponse,
+    WorkspaceInstructionOut,
+    WorkspaceInstructionUpdate,
 )
 from backend.schemas.sessions import ProjectTreeResponse
 from backend.services.project_service import ProjectService
@@ -48,6 +50,23 @@ from backend.services.session_service import SessionService
 from backend.services.workspace_files import FILE_BLOCK_BYTES, FileVersion, receive_upload
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+
+@router.get("/{project_id}/workspace-instruction", response_model=WorkspaceInstructionOut)
+async def get_workspace_instruction(
+    project_id: uuid.UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user),
+    service: ProjectService = Depends(get_project_service),
+) -> WorkspaceInstructionOut:
+    return (await service.workspace_instruction(db, user.id, project_id)).status
+
+
+@router.patch("/{project_id}/workspace-instruction", response_model=WorkspaceInstructionOut)
+async def review_workspace_instruction(
+    project_id: uuid.UUID, payload: WorkspaceInstructionUpdate,
+    db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user),
+    service: ProjectService = Depends(get_project_service),
+) -> WorkspaceInstructionOut:
+    return (await service.workspace_instruction(db, user.id, project_id, payload)).status
 
 
 class WorkspaceFileResponse(StreamingResponse):

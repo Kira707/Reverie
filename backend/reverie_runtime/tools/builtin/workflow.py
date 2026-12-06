@@ -107,6 +107,13 @@ async def tool_load_skill(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             is_error=True,
         )
 
+    check = ctx.metadata.get("project_skill_allowed")
+    if skill.revision and check is not None and not await check(skill.name, skill.revision):
+        return ToolOutput(content="This project skill's authorization changed. Review its current version.", is_error=True)
+    provenance = {"source_kind": "runtime", "name": name}
+    if skill.revision:
+        provenance["project_skill_revision"] = skill.revision
+
     resource_path = args.get("resource_path")
     if resource_path is not None:
         start_line = args.get("start_line", 1)
@@ -120,7 +127,7 @@ async def tool_load_skill(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         if next_line is not None:
             header += f"\nNext page: start_line={next_line}"
         return ToolOutput(content=f"{header}\n\n{content}", source={
-            "source_kind": "runtime", "name": name, "resource_path": resource_path,
+            **provenance, "resource_path": resource_path,
             "start_line": start_line, "next_line": next_line,
         })
 
@@ -130,7 +137,7 @@ async def tool_load_skill(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         header += "\nPackage resources (pass a path as resource_path):\n"
         header += "\n".join(f"- {path}" for path in resources)
     return ToolOutput(content=f"{header}\n\n{skill.body}", source={
-        "source_kind": "runtime", "name": name, "resources": list(resources[:3]),
+        **provenance, "resources": list(resources[:3]),
     })
 
 

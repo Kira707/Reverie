@@ -121,7 +121,7 @@ export function SlimHeader({
           <button
             type="button"
             data-testid="mobile-menu-btn"
-            onClick={toggleLeft}
+            onClick={(event) => { event.currentTarget.focus(); toggleLeft(); }}
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--hover-wash)]"
             style={{ color: 'var(--fg-secondary)' }}
             aria-label="打开导航菜单"
@@ -170,7 +170,7 @@ export function SlimHeader({
           <button
             type="button"
             data-testid="mobile-inspector-btn"
-            onClick={toggleRight}
+            onClick={(event) => { event.currentTarget.focus(); toggleRight(); }}
             className="flex h-8 w-8 items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--hover-wash)]"
             style={{ color: rightOpen ? 'var(--accent-cobalt-solid)' : 'var(--fg-secondary)' }}
             aria-label="打开侧边面板"

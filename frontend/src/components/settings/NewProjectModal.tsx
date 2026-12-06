@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { FolderPlus, X } from 'lucide-react';
+import { AccessibleDialog } from '@/components/common/AccessibleDialog';
 import { useProjectStore } from '@/stores/projectStore';
 import { useUiStore } from '@/stores/uiStore';
 
@@ -40,9 +41,10 @@ export function NewProjectModal() {
   };
 
   return (
-    <div
+    <AccessibleDialog
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[3px]"
-      onClick={() => setNewProjectModalOpen(false)}
+      aria-labelledby="new-project-dialog-title"
+      onClose={() => setNewProjectModalOpen(false)}
     >
       <div
         className="optical-popover w-full max-w-[420px] rounded-[18px] p-5"
@@ -51,7 +53,7 @@ export function NewProjectModal() {
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <FolderPlus size={17} style={{ color: 'var(--accent-cobalt-solid)' }} />
-            <h2 className="text-[15px] font-semibold">新建项目文件夹</h2>
+            <h2 id="new-project-dialog-title" className="text-[15px] font-semibold">新建项目文件夹</h2>
           </div>
           <button
             type="button"
@@ -66,12 +68,14 @@ export function NewProjectModal() {
 
         <form onSubmit={handleSubmit} className="space-y-3.5">
           <div>
-            <label className="mb-1.5 block text-[12.5px]" style={{ color: 'var(--fg-secondary)' }}>
+            <label htmlFor="new-project-name" className="mb-1.5 block text-[12.5px]" style={{ color: 'var(--fg-secondary)' }}>
               项目名称
             </label>
             <input
               type="text"
-              autoFocus
+              id="new-project-name"
+              data-dialog-focus
+              aria-invalid={Boolean(error && !name.trim())}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="例如：产品架构设计"
@@ -81,10 +85,11 @@ export function NewProjectModal() {
           </div>
 
           <div>
-            <label className="mb-1.5 block text-[12.5px]" style={{ color: 'var(--fg-secondary)' }}>
+            <label htmlFor="new-project-description" className="mb-1.5 block text-[12.5px]" style={{ color: 'var(--fg-secondary)' }}>
               简介（可选）
             </label>
             <textarea
+              id="new-project-description"
               rows={2}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
@@ -95,7 +100,7 @@ export function NewProjectModal() {
           </div>
 
           {error && (
-            <div className="text-[12.5px]" style={{ color: 'var(--accent-coral-solid)' }}>
+            <div role="alert" className="text-[12.5px]" style={{ color: 'var(--accent-coral-solid)' }}>
               {error}
             </div>
           )}
@@ -120,6 +125,6 @@ export function NewProjectModal() {
           </div>
         </form>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 }

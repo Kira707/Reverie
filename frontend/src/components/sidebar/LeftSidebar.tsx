@@ -182,7 +182,7 @@ export function LeftSidebar({
           <button
             type="button"
             data-testid="sidebar-search-btn"
-            onClick={() => setGlobalSearchOpen(true)}
+            onClick={(event) => { event.currentTarget.focus(); setGlobalSearchOpen(true); }}
             title="搜索项目与会话 (Ctrl+K)"
             className="flex h-8 w-8 items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--hover-wash)]"
             style={{ color: 'var(--fg-secondary)' }}
@@ -326,7 +326,7 @@ export function LeftSidebar({
           <button
             type="button"
             data-testid="sidebar-new-project-btn"
-            onClick={() => setNewProjectModalOpen(true)}
+            onClick={(event) => { event.currentTarget.focus(); setNewProjectModalOpen(true); }}
             title="新建项目文件夹"
             className="flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--hover-wash)]"
             style={{ color: 'var(--fg-muted)' }}
@@ -573,7 +573,7 @@ export function LeftSidebar({
                                       cur === session.id ? null : session.id,
                                     );
                                   }}
-                                  className={`flex h-5 w-5 items-center justify-center rounded-[5px] transition-opacity hover:bg-[var(--hover-wash-strong)] ${
+                                  className={`flex size-6 items-center justify-center rounded-[5px] transition-opacity hover:bg-[var(--hover-wash-strong)] focus-visible:opacity-100 ${
                                     openSessionMenuId === session.id
                                       ? 'opacity-100'
                                       : 'opacity-0 group-hover/sess:opacity-100'
@@ -697,7 +697,7 @@ export function LeftSidebar({
       >
         <button
           type="button"
-          onClick={() => openSettings('account')}
+          onClick={(event) => { event.currentTarget.focus(); openSettings('account'); }}
           className="flex min-w-0 flex-1 items-center gap-2.5 rounded-[10px] py-1 pr-2 text-left transition-colors hover:bg-[var(--hover-wash)]"
         >
           <UserAvatar name={displayName} avatarUrl={user?.avatar_url} size={32} />
@@ -712,7 +712,7 @@ export function LeftSidebar({
         <button
           type="button"
           data-testid="sidebar-settings-btn"
-          onClick={() => openSettings('general')}
+          onClick={(event) => { event.currentTarget.focus(); openSettings('general'); }}
           title="系统设置"
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] transition-colors hover:bg-[var(--hover-wash)]"
           style={{ color: 'var(--fg-secondary)' }}

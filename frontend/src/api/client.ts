@@ -38,6 +38,9 @@ import type {
   McpExtensionCreate,
   McpExtensionOut,
   McpExtensionUpdate,
+  MemoryOut,
+  MemoryReviewAction,
+  MemoryUpdate,
   PresetExtensionCreate,
   PresetExtensionOut,
   PresetExtensionUpdate,
@@ -73,7 +76,29 @@ import type {
   UserSettingsUpdate,
   WebSearchProbeOut,
   WebSearchProbeRequest,
+  WorkspaceInstructionOut,
+  WorkspaceInstructionUpdate,
 } from '@/types/api';
+
+export function getMemoryApi(projectId: string | null): Promise<MemoryOut> {
+  return apiFetch(`/api/memory${projectId ? `?project_id=${projectId}` : ''}`);
+}
+
+export function reviewMemoryApi(id: string, action: MemoryReviewAction): Promise<void> {
+  return apiFetch(`/api/memory/proposals/${id}/review`, { method: 'POST', body: JSON.stringify({ action }) });
+}
+
+export function updateMemoryApi(id: string, data: MemoryUpdate): Promise<void> {
+  return apiFetch(`/api/memory/entries/${id}`, { method: 'PATCH', body: JSON.stringify(data) });
+}
+
+export function getWorkspaceInstructionApi(project: string): Promise<WorkspaceInstructionOut> {
+  return apiFetch(`/api/projects/${project}/workspace-instruction`);
+}
+
+export function updateWorkspaceInstructionApi(project: string, data: WorkspaceInstructionUpdate): Promise<WorkspaceInstructionOut> {
+  return apiFetch(`/api/projects/${project}/workspace-instruction`, { method: 'PATCH', body: JSON.stringify(data) });
+}
 
 const CSRF_COOKIE_NAME = 'reverie_csrf';
 const CSRF_HEADER_NAME = 'X-CSRF-Token';
