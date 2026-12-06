@@ -8,17 +8,17 @@ interface GoalBannerProps {
 
 /**
  * Sticky Goal Mode autonomous circuit-breaker banner (§4.3 #6).
- * Height 36px, --surface-glass + blur(12px), tabular-nums steps/cost/consecutive_errors.
+ * Height 36px with tabular step, cost, and error counts.
  */
 export function GoalBanner({ progress, isRunning }: GoalBannerProps) {
   const tripped = Boolean(progress.tripped_breaker);
   const completed = progress.completed;
 
   const statusColor = tripped
-    ? 'var(--accent-coral-solid)'
+    ? 'var(--fg-coral)'
     : completed
-      ? 'var(--accent-emerald-solid)'
-      : 'var(--accent-amber-solid)';
+      ? 'var(--fg-emerald)'
+      : 'var(--fg-amber)';
 
   const statusBg = tripped
     ? 'var(--accent-coral-soft)'
@@ -37,8 +37,7 @@ export function GoalBanner({ progress, isRunning }: GoalBannerProps) {
       data-testid="goal-monitor-banner"
       className="sticky top-0 z-20 flex h-[36px] shrink-0 items-center justify-between gap-3 px-4 text-[12px]"
       style={{
-        backgroundColor: 'var(--surface-glass)',
-        backdropFilter: 'blur(12px)',
+        backgroundColor: 'var(--bg-canvas)',
         borderBottom: '1px solid var(--border-subtle)',
       }}
     >
@@ -70,7 +69,7 @@ export function GoalBanner({ progress, isRunning }: GoalBannerProps) {
             style={{
               color:
                 progress.consecutive_errors > 0
-                  ? 'var(--accent-coral-solid)'
+                  ? 'var(--fg-coral)'
                   : 'var(--fg-primary)',
             }}
           >
@@ -91,7 +90,7 @@ export function GoalBanner({ progress, isRunning }: GoalBannerProps) {
         {tripped
           ? `熔断: ${progress.tripped_breaker}`
           : completed
-            ? '目标已达标'
+            ? '已提交结案'
             : isRunning
               ? '自治推进中'
               : '待命'}

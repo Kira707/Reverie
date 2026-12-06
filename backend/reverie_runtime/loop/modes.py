@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -28,6 +29,7 @@ from ..events import (
 )
 from ..llm.types import LLMResult, LLMToolCall
 from ..session.projection import _filter_rolled_back
+from ..session.provenance import escape_control_labels
 from .hooks import ExecutionDecision, HookBus, StopDecision
 
 if TYPE_CHECKING:
@@ -37,6 +39,8 @@ _PROMPTS_DIR = Path(__file__).resolve().parent.parent / "data" / "prompts"
 
 _MODE_BOUNDARY_TYPES = (TURN_START, MODE_CHANGED, TURN_END, TURN_ROLLED_BACK)
 _PLAN_EVENT_TYPES = (*_MODE_BOUNDARY_TYPES, PLAN_APPROVED)
+PLAN_DRAFTING = "plan_drafting"
+PLAN_EXECUTING = "plan_approved"
 _GOAL_EVENT_TYPES = (
     *_MODE_BOUNDARY_TYPES, STEP_START, STEP_END, LLM_USAGE, SUBAGENT_START, SUBAGENT_END,
     GOAL_COMPLETION, TOOL_RESULT, AGENT_ERROR, USER_MESSAGE,
@@ -153,12 +157,16 @@ def mode_epoch_events(
 
 def is_plan_approved(log: Sequence[SessionEvent], mode_epoch_id: str | None = None) -> bool:
     """Check the active Plan epoch for an explicit approval event."""
-    active = mode_epoch_events(log, mode_epoch_id)
-    return any(
-        ev.type == PLAN_APPROVED
+    return latest_plan_approval(log, mode_epoch_id) is not None
+
+
+def latest_plan_approval(
+    log: Sequence[SessionEvent], mode_epoch_id: str | None = None,
+) -> SessionEvent | None:
+    return next((
+        ev for ev in reversed(mode_epoch_events(log, mode_epoch_id)) if ev.type == PLAN_APPROVED
         and (mode_epoch_id is None or ev.data.get("mode_epoch_id") == mode_epoch_id)
-        for ev in active
-    )
+    ), None)
 
 
 async def model_mode_switch_denial(
@@ -255,12 +263,6 @@ class PlanModePolicy:
     async def __call__(
         self, ctx: RuntimeContext, call: LLMToolCall, permission: str
     ) -> ExecutionDecision:
-        epoch_id = ctx.metadata.get("mode_epoch_id")
-        if epoch_id:
-            log = await ctx.store.read(ctx.session_id, include_types=_PLAN_EVENT_TYPES)
-            if is_plan_approved(log, epoch_id):
-                return ExecutionDecision(action="allow")
-
         if call.name == "submit_plan":
             return ExecutionDecision(
                 action="ask",
@@ -268,6 +270,11 @@ class PlanModePolicy:
             )
 
         if permission in ("write", "exec"):
+            epoch_id = ctx.metadata.get("mode_epoch_id")
+            if epoch_id:
+                log = await ctx.store.read(ctx.session_id, include_types=_PLAN_EVENT_TYPES)
+                if is_plan_approved(log, epoch_id):
+                    return ExecutionDecision(action="allow")
             return ExecutionDecision(
                 action="deny",
                 reason=(
@@ -338,7 +345,7 @@ class GoalModePolicy:
         step_limit = "无限制" if progress.max_steps is None else str(progress.max_steps)
         prompt = (
             "[系统续跑反馈 / Goal Stop Guard]\n"
-            f"你尚未调用 `complete_goal` 工具，当前目标未正式验收。\n"
+            "当前目标还没有结案提交。\n"
             f"目标：{self.contract.objective or '(见首条用户消息)'}\n"
             f"验收条件：\n{criteria_lines}\n"
             f"剩余预算：步数 {progress.steps_used}/{step_limit}，"
@@ -349,11 +356,19 @@ class GoalModePolicy:
 
 
 def render_mode_instructions(
-    mode: str, *, goal_contract: GoalContract | None = None
+    mode: str, *, goal_contract: GoalContract | None = None,
+    plan_approval: dict[str, Any] | None = None,
 ) -> str:
     """Render the active mode and its contract for a tail injection."""
     if mode == "plan":
-        return _load_prompt_file("plan_mode.md")
+        if plan_approval is None:
+            return _load_prompt_file("plan_mode.md")
+        scope = json.dumps(plan_approval.get("plan"), ensure_ascii=False)
+        return (
+            f"{_load_prompt_file('plan_approved.md')}\n\n"
+            f"Approval epoch: {plan_approval['mode_epoch_id']}\n"
+            f"Approved plan: {escape_control_labels(scope)}"
+        )
     if mode == "goal":
         extra = _load_prompt_file("goal_mode.md")
         if goal_contract is not None:

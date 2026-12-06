@@ -41,6 +41,7 @@ from ..events import (
     TOOL_CALL,
     TOOL_RESULT,
     TURN_END,
+    TURN_ROLLED_BACK,
     TURN_START,
     USER_MESSAGE,
     SessionEvent,
@@ -60,14 +61,18 @@ from ..session.projection import (
     _filter_rolled_back, covered_sequence, derive_messages, latest_compaction, latest_snapshot,
     mode_injection_identity, read_context,
 )
+from ..session.provenance import tool_source
 from ..tools.registry import ToolArgumentError, parse_arguments
-from .hooks import HookBus, make_default_hook_bus
+from .hooks import ExecutionDecision, HookBus, make_default_hook_bus
 from .modes import (
     GoalCircuitBreakerTripped,
     GoalContract,
     GoalModePolicy,
+    PLAN_DRAFTING,
+    PLAN_EXECUTING,
     attach_mode_hooks,
     compute_goal_progress,
+    latest_plan_approval,
     mode_epoch_events,
     model_mode_switch_denial,
     render_mode_instructions,
@@ -161,15 +166,31 @@ def _epoch_fields(ctx: RuntimeContext) -> dict[str, Any]:
     return {key: ctx.metadata.get(key) for key in ("turn_id", "mode_epoch_id")}
 
 
-def _mode_injection(ctx: RuntimeContext) -> dict[str, Any]:
-    instructions = render_mode_instructions(ctx.execution_mode, goal_contract=ctx.metadata.get("goal_contract"))
-    return {**make_context_injected_data("mode", ctx.execution_mode, instructions), **_epoch_fields(ctx)}
+def _mode_injection(
+    ctx: RuntimeContext, plan_approval: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    phase = ctx.execution_mode
+    if phase == "plan":
+        phase = PLAN_EXECUTING if plan_approval is not None else PLAN_DRAFTING
+    instructions = render_mode_instructions(
+        ctx.execution_mode, goal_contract=ctx.metadata.get("goal_contract"), plan_approval=plan_approval,
+    )
+    data = {**make_context_injected_data("mode", phase, instructions), **_epoch_fields(ctx)}
+    if ctx.execution_mode == "plan":
+        data["plan_phase"] = phase
+    return data
 
 
 async def _ensure_mode_injection(ctx: RuntimeContext, log: list[SessionEvent]) -> SessionEvent | None:
     if ctx.execution_mode == "standard" and not ctx.metadata.get("entered_standard_mode"):
         return None
-    data = _mode_injection(ctx)
+    approval = None
+    if ctx.execution_mode == "plan":
+        plan_events = await ctx.store.read(
+            ctx.session_id, include_types=(TURN_START, TURN_END, MODE_CHANGED, TURN_ROLLED_BACK, PLAN_APPROVED),
+        )
+        approval = latest_plan_approval(plan_events, ctx.metadata["mode_epoch_id"])
+    data = _mode_injection(ctx, approval.data if approval else None)
     identity = mode_injection_identity(data)
     active = _filter_rolled_back(log)
     cutoff = covered_sequence(latest_compaction(active))
@@ -271,6 +292,8 @@ async def _execute_tool_calls(
             yield ("event", ev_call)
 
         decision = absolute_command_denial(ctx, call)
+        if call.name == "submit_plan" and ctx.execution_mode != "plan":
+            decision = ExecutionDecision(action="deny", reason="submit_plan requires Plan mode.")
         if decision is None:
             permission = effective_tool_permission(ctx, call, ctx.tools.get_permission(call.name))
             decision = await hooks.emit_pre_execute(ctx, call, permission)
@@ -376,13 +399,27 @@ async def _execute_tool_calls(
             stops_turn=output.stops_turn,
             ui_diff=output.ui_diff,
             citations=output.citations or None,
+            source=tool_source(call.name, output.source),
         )
         result.update(_epoch_fields(ctx), fingerprint=fingerprint)
         if switch_denied:
             result["error_kind"] = "mode_switch_denied"
         entries = [(TOOL_RESULT, result)]
-        if authorized and call.name == "submit_plan" and ctx.execution_mode == "plan" and not output.is_error:
-            entries.append((PLAN_APPROVED, {**_epoch_fields(ctx), **binding.to_dict()}))
+        plan_submission = authorized and call.name == "submit_plan" and ctx.execution_mode == "plan"
+        if plan_submission and not output.is_error:
+            approval_data = {
+                **_epoch_fields(ctx), **binding.to_dict(), "plan_phase": PLAN_EXECUTING,
+                "plan": parse_arguments(call.arguments),
+            }
+            entries.extend([
+                (PLAN_APPROVED, approval_data),
+                (CONTEXT_INJECTED, _mode_injection(ctx, approval_data)),
+            ])
+        if plan_submission:
+            entries.extend(
+                _not_executed(rest, ctx, "Submit the plan separately. Start execution in a fresh step after review.")
+                for rest in calls[index + 1:]
+            )
         completion = tool_ctx.metadata.get("goal_completion") if call.name == "complete_goal" else None
         if completion is not None and not output.is_error:
             epoch = _epoch_fields(ctx)
@@ -397,9 +434,9 @@ async def _execute_tool_calls(
                 **epoch,
                 **make_context_injected_data(
                     "goal", "completion_report",
-                    "The goal's completion has been verified and recorded. Write the final reply "
-                    "to the user in their language. Describe what was done and the verification "
-                    "results using the submitted summary and evidence. Reply with text only.",
+                    "The runtime recorded the agent's completion submission. Write the final reply "
+                    "in the user's language. Report checks and results supported by actual tool observations "
+                    "and disclose any unchecked criteria. Reply with text only.",
                 ),
             }))
         for event in await ctx.store.append_many(ctx.session_id, entries):
@@ -412,6 +449,9 @@ async def _execute_tool_calls(
         if interrupted:
             yield ("event", await _append_step_end(ctx, step, stopped=True))
             yield ("status", "interrupted")
+            return
+        if plan_submission:
+            yield ("status", "completed")
             return
 
         if quota_error := tool_ctx.metadata.get("llm_quota_error"):
@@ -658,7 +698,7 @@ async def _finish_goal_report(
         text = text.strip()
     finish_reason = report.finish_reason if report is not None else "stop"
     if not text:
-        text = f"Goal completed: {completion['summary']}"
+        text = f"Goal completion submitted: {completion['summary']}"
         if completion["evidence"]:
             text += "\n\nEvidence:\n" + "\n".join(f"- {item}" for item in completion["evidence"])
         status = "fallback"
@@ -913,6 +953,7 @@ async def _run_steps(
             "mode": ctx.execution_mode,
             "model_id": ctx.model.model_id,
             "context_window": ctx.model.context_window,
+            "spotlight_version": 1,
         }
         if replay_source:
             snapshot_data["reasoning_replay_source"] = replay_source
@@ -1372,6 +1413,8 @@ def turn_start_entries(
         **_epoch_fields(ctx), "mode": ctx.execution_mode, "limits": limits,
         "approval_mode": ctx.metadata.get("approval_mode", DEFAULT_APPROVAL_MODE),
     }
+    if ctx.execution_mode == "plan":
+        turn_data["plan_phase"] = PLAN_DRAFTING
     if contract is not None:
         turn_data["goal_contract"] = contract.to_dict()
     entries.append((TURN_START, turn_data))
@@ -1621,6 +1664,13 @@ async def _resume_turn(
             is_error=True,
         )
         yield await _append_yield(ctx, TOOL_RESULT, {**result, **_epoch_fields(ctx)})
+        if target_call.name == "submit_plan":
+            for event in await ctx.store.append_many(ctx.session_id, [
+                _not_executed(rest, ctx, "The plan was declined. Revisit the scope before executing.")
+                for rest in calls[start_index:]
+            ]):
+                yield event
+            start_index = len(calls)
 
     batch_status = "completed"
     async for kind, payload in _execute_tool_calls(

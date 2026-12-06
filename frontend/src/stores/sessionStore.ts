@@ -431,6 +431,17 @@ export const useSessionStore = create<SessionState>((set, get) => {
 
       set({
         activeSessionId: sessionId,
+        ...(get().activeSessionId !== sessionId ? {
+          activeSessionDetail: null,
+          sessionStatus: null,
+          turnsSummary: [],
+          events: [],
+          eventsHasMore: false,
+          eventsNextBefore: null,
+          eventsTotalCount: 0,
+          loadingOlderEvents: false,
+          promptView: null,
+        } : {}),
         loadingSession: true,
         streamError: null,
         isStreaming: false,
@@ -534,7 +545,6 @@ export const useSessionStore = create<SessionState>((set, get) => {
       });
       useProjectStore.getState().upsertSessionInTree(created);
       set((s) => ({ sessions: [created, ...s.sessions] }));
-      await get().selectSession(created.id);
       return created;
     },
 
@@ -616,7 +626,7 @@ export const useSessionStore = create<SessionState>((set, get) => {
 
     sendMessage: async (content, opts) => {
       const trimmed = content.trim();
-      if (!trimmed || get().isStreaming) return;
+      if (!trimmed || get().isStreaming || get().loadingSession) return;
 
       const currentSessionId = get().activeSessionId;
       const mode = opts?.modeOverride ?? useUiStore.getState().mode;
@@ -670,10 +680,10 @@ export const useSessionStore = create<SessionState>((set, get) => {
             {
               onSessionResolved: ({ sessionId, projectId }) => {
                 resolvedId = sessionId;
-                set({ activeSessionId: sessionId });
                 if (projectId) {
                   useProjectStore.getState().selectProject(projectId);
                 }
+                set({ activeSessionId: sessionId });
                 void useProjectStore.getState().fetchProjectTree(projectId);
               },
               onEvent: (ev) => {
@@ -681,8 +691,8 @@ export const useSessionStore = create<SessionState>((set, get) => {
                   const sess = ev.data.session as unknown as SessionOut;
                   if (sess.id) {
                     resolvedId = sess.id;
-                    set({ activeSessionId: sess.id });
                     useProjectStore.getState().upsertSessionInTree(sess);
+                    set({ activeSessionId: sess.id });
                   }
                 }
                 batcher.push(ev);

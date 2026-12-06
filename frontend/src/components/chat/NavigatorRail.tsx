@@ -98,10 +98,10 @@ export function NavigatorRail({ turns, activeTurnSeq, onJumpToTurn }: NavigatorR
       data-testid="navigator-rail"
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
-      className="absolute inset-y-0 left-0 z-20 hidden w-[16px] flex-col items-center justify-center sm:flex"
+      className="absolute inset-y-0 left-0 z-20 hidden w-7 flex-col items-center justify-center sm:flex"
     >
       {/* Tick Track */}
-      <div className="flex max-h-[70%] flex-col items-center justify-center gap-1.5 py-2">
+      <div className="flex max-h-[70%] flex-col items-center overflow-y-auto [scrollbar-width:none]">
         {userTurns.slice(-36).map((t, idx) => {
           const isActive = t.userSeq === activeTurnSeq;
           const hasError = t.errors.length > 0;
@@ -124,14 +124,13 @@ export function NavigatorRail({ turns, activeTurnSeq, onJumpToTurn }: NavigatorR
               onClick={() => onJumpToTurn(t.userSeq)}
               title={`#${idx + 1}: ${t.userContent.slice(0, 60)}`}
               aria-label={`跳转到第 ${idx + 1} 轮提问`}
-              className="rounded-full transition-all"
-              style={{
-                width: '3px',
-                height: isActive ? '18px' : '8px',
-                backgroundColor: bgColor,
-                transitionDuration: 'var(--dur-fast)',
-              }}
-            />
+              className="grid h-7 w-7 shrink-0 place-items-center rounded-[6px] hover:bg-[var(--hover-wash)]"
+            >
+              <span
+                className="w-[3px] rounded-full transition-[height,background-color]"
+                style={{ height: isActive ? '18px' : '8px', backgroundColor: bgColor }}
+              />
+            </button>
           );
         })}
       </div>
@@ -140,7 +139,7 @@ export function NavigatorRail({ turns, activeTurnSeq, onJumpToTurn }: NavigatorR
       {popoverOpen && (
         <div
           data-testid="navigator-outline-popover"
-          className="optical-popover absolute left-[20px] top-1/2 z-30 flex max-h-[68%] w-[260px] -translate-y-1/2 flex-col overflow-hidden rounded-[12px] p-2.5"
+          className="optical-popover absolute left-8 top-1/2 z-30 flex max-h-[68%] w-[260px] -translate-y-1/2 flex-col overflow-hidden rounded-[12px] p-2.5"
         >
           <div className="mb-2 flex items-center justify-between gap-2 px-0.5">
             <span className="text-[11.5px] font-semibold" style={{ color: 'var(--fg-primary)' }}>

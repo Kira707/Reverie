@@ -226,6 +226,7 @@ def make_tool_result_data(
     stops_turn: bool = False,
     ui_diff: str | None = None,
     citations: list[dict[str, Any]] | None = None,
+    source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Canonical payload for ``tool/result`` events.
 
@@ -243,4 +244,7 @@ def make_tool_result_data(
         data["ui_diff"] = ui_diff
     if citations:
         data["citations"] = list(citations)
+    if source:
+        data["source_kind"] = source["source_kind"]
+        data["source"] = source
     return data

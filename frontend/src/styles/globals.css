@@ -73,16 +73,16 @@
   backdrop-filter: blur(20px);
 }
 
+@container workbench-inspector (max-width: 449px) {
+  .rev-inspector-tree,
+  .rev-inspector-tree-toggle {
+    display: none;
+  }
+}
+
 /* Brand gradient typography (Welcome headline & subtle accents) */
 .rev-brand-text {
   background: var(--brand-gradient-vivid);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-
-.rev-thinking-text {
-  background: linear-gradient(90deg, #6A6DF2 0%, #B768DF 55%, #E37AB0 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
@@ -105,11 +105,9 @@
   position: relative;
 }
 
-.rev-composer-aura::before {
-  content: '';
+.rev-ambient-glow {
   position: absolute;
-  left: -4%;
-  right: -4%;
+  inset-inline: 0;
   bottom: 0;
   height: 175px;
   pointer-events: none;
@@ -124,22 +122,22 @@
 }
 
 /* Active-only GPU-composited breathing (strictly 0fps when idle & blurred, USR-09) */
-.rev-composer-aura:hover::before,
-.rev-composer-aura:focus-within::before,
-.rev-composer-aura[data-streaming='true']::before {
+.rev-composer-aura:hover > .rev-ambient-glow,
+.rev-composer-aura:focus-within > .rev-ambient-glow,
+.rev-composer-aura[data-streaming='true'] > .rev-ambient-glow {
   will-change: transform, opacity;
   animation: rev-aura-breathe 4.4s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .rev-composer-aura:hover::before,
-  .rev-composer-aura:focus-within::before,
-  .rev-composer-aura[data-streaming='true']::before {
+  .rev-composer-aura:hover > .rev-ambient-glow,
+  .rev-composer-aura:focus-within > .rev-ambient-glow,
+  .rev-composer-aura[data-streaming='true'] > .rev-ambient-glow {
     animation: none;
   }
 }
 
-:root[data-theme='dark'] .rev-composer-aura::before {
+:root[data-theme='dark'] .rev-ambient-glow {
   background:
     radial-gradient(48% 120% at 18% 100%, rgba(91, 139, 255, 0.13) 0%, rgba(91, 139, 255, 0) 74%),
     radial-gradient(42% 115% at 50% 100%, rgba(154, 114, 238, 0.115) 0%, rgba(154, 114, 238, 0) 72%),

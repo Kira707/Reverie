@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { useUiStore } from '@/stores/uiStore';
 import { MobileBottomSheet } from './MobileBottomSheet';
@@ -58,21 +58,26 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
     }
   }, [isMobile]);
 
+  const visibleLeftWidth = leftOpen && !rightFullscreen ? `min(${leftWidth}px, 26vw)` : '0px';
+
   return (
     <div
       data-layout-mode={isMobile ? 'mobile' : 'desktop'}
       className="relative flex h-full w-full overflow-hidden"
-      style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--fg-primary)' }}
+      style={{
+        backgroundColor: 'var(--bg-canvas)',
+        color: 'var(--fg-primary)',
+        '--workbench-left-width': visibleLeftWidth,
+      } as CSSProperties}
     >
       {/* Desktop Left Sidebar vs Mobile Overlay Drawer */}
       {!isMobile ? (
         <>
           <aside
             data-testid="left-sidebar-pane"
-            className="h-full shrink-0 overflow-hidden transition-[width,opacity]"
+            className="h-full shrink-0 overflow-hidden transition-[width] motion-reduce:transition-none"
             style={{
-              width: leftOpen && !rightFullscreen ? `${leftWidth}px` : '0px',
-              opacity: leftOpen && !rightFullscreen ? 1 : 0,
+              width: visibleLeftWidth,
               backgroundColor: 'var(--bg-rail)',
               borderRight:
                 leftOpen && !rightFullscreen ? '1px solid var(--border-subtle)' : 'none',
@@ -80,8 +85,9 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
               transitionTimingFunction: 'var(--ease-spring-panel)',
             }}
             aria-hidden={!leftOpen || rightFullscreen}
+            inert={!leftOpen || rightFullscreen}
           >
-            <div className="flex h-full flex-col" style={{ width: `${leftWidth}px` }}>
+            <div className="flex h-full w-full flex-col">
               {leftPane}
             </div>
           </aside>
@@ -119,8 +125,11 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
       {/* Center Stage (hidden smoothly when Right Sidebar enters fullscreen) */}
       {(!rightFullscreen || isMobile) && (
         <main
-          className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden"
-          style={{ backgroundColor: 'var(--bg-canvas)' }}
+          className="relative flex h-full min-w-0 flex-1 flex-col overflow-clip"
+          style={{
+            backgroundColor: 'var(--bg-canvas)',
+            minWidth: isMobile ? undefined : 'clamp(390px, 50vw, 480px)',
+          }}
         >
           {centerPane}
         </main>
@@ -140,16 +149,16 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
 
           <aside
             data-testid="right-sidebar-pane"
-            className={`h-full overflow-hidden transition-[width,opacity] ${
-              rightFullscreen && rightOpen ? 'min-w-0 flex-1' : 'shrink-0'
+            className={`h-full overflow-hidden transition-[width] motion-reduce:transition-none ${
+              rightFullscreen && rightOpen ? 'min-w-0 flex-1' : 'min-w-0'
             }`}
             style={{
               width: rightOpen
                 ? rightFullscreen
                   ? undefined
-                  : `${rightWidth}px`
+                  : `min(${rightWidth}px, max(0px, calc(100% - var(--workbench-left-width) - clamp(390px, 50vw, 480px))))`
                 : '0px',
-              opacity: rightOpen ? 1 : 0,
+              container: 'workbench-inspector / inline-size',
               backgroundColor: 'var(--bg-surface)',
               borderLeft:
                 rightOpen && !rightFullscreen ? '1px solid var(--border-subtle)' : 'none',
@@ -157,11 +166,9 @@ export function ThreePaneShell({ leftPane, centerPane, rightPane }: ThreePaneShe
               transitionTimingFunction: 'var(--ease-spring-panel)',
             }}
             aria-hidden={!rightOpen}
+            inert={!rightOpen}
           >
-            <div
-              className="flex h-full w-full flex-col"
-              style={rightFullscreen ? undefined : { width: `${rightWidth}px` }}
-            >
+            <div className="flex h-full w-full flex-col">
               {rightPane}
             </div>
           </aside>

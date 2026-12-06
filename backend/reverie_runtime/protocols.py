@@ -71,6 +71,7 @@ class ToolOutput:
     stops_turn: bool = False
     ui_diff: str | None = None
     citations: list[dict[str, Any]] = field(default_factory=list)
+    source: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

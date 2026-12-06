@@ -6,8 +6,10 @@
 import type {
   GoalProgressSnapshot,
   InteractionQuestion,
+  PlanPhase,
   RagCitation,
   SessionEvent,
+  ToolSource,
   UserAttachment,
 } from './events';
 
@@ -784,7 +786,19 @@ export interface TurnTraceBlockOut {
   content: string;
   estimated_tokens: number;
   cache_hit: boolean;
+  trust_level?: PromptTrustLevel | null;
+  source?: ToolSource | null;
+  plan_phase?: PlanPhase | null;
 }
+
+export type PromptTrustLevel =
+  | 'system_core'
+  | 'runtime_control'
+  | 'user_direct'
+  | 'delegated_instruction'
+  | 'external_data'
+  | 'generated_summary'
+  | 'tool_result';
 
 export interface TurnTraceOut {
   session_id: string;
@@ -819,6 +833,9 @@ export interface PromptBlockOut {
   seq_range: [number, number] | null;
   estimated_tokens: number;
   cached_prefix: boolean;
+  trust_level?: PromptTrustLevel | null;
+  source?: ToolSource | null;
+  plan_phase?: PlanPhase | null;
 }
 
 export interface StructuredPromptViewOut {

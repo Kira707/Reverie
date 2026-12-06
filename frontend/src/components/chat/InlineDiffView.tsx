@@ -32,8 +32,8 @@ export function InlineDiffView({ uiDiff }: InlineDiffViewProps) {
           Unified Diff
         </span>
         <div className="tabular-nums flex items-center gap-2 font-mono">
-          <span style={{ color: 'var(--accent-emerald-solid)' }}>+{parsed.added}</span>
-          <span style={{ color: 'var(--accent-coral-solid)' }}>-{parsed.removed}</span>
+          <span style={{ color: 'var(--fg-emerald)' }}>+{parsed.added}</span>
+          <span style={{ color: 'var(--fg-coral)' }}>-{parsed.removed}</span>
         </div>
       </div>
 
@@ -59,7 +59,7 @@ export function InlineDiffView({ uiDiff }: InlineDiffViewProps) {
                   className="px-3 py-0.5 text-[11.5px]"
                   style={{
                     backgroundColor: 'var(--accent-cobalt-soft)',
-                    color: 'var(--accent-cobalt-solid)',
+                    color: 'var(--fg-cobalt)',
                   }}
                 >
                   {line.text}
@@ -77,10 +77,10 @@ export function InlineDiffView({ uiDiff }: InlineDiffViewProps) {
                 key={idx}
                 className="flex items-stretch"
                 style={{
-                  backgroundImage: isAdd
-                    ? 'linear-gradient(90deg, rgba(76,195,138,0.16), rgba(76,195,138,0.04))'
+                  backgroundColor: isAdd
+                    ? 'var(--accent-emerald-soft)'
                     : isDel
-                      ? 'linear-gradient(90deg, rgba(238,96,85,0.15), rgba(238,96,85,0.04))'
+                      ? 'var(--accent-coral-soft)'
                       : undefined,
                   borderLeft: isAdd
                     ? '2px solid var(--accent-emerald-solid)'
@@ -104,9 +104,9 @@ export function InlineDiffView({ uiDiff }: InlineDiffViewProps) {
                   className="w-4 shrink-0 select-none text-center"
                   style={{
                     color: isAdd
-                      ? 'var(--accent-emerald-solid)'
+                      ? 'var(--fg-emerald)'
                       : isDel
-                        ? 'var(--accent-coral-solid)'
+                        ? 'var(--fg-coral)'
                         : 'var(--fg-placeholder)',
                   }}
                 >

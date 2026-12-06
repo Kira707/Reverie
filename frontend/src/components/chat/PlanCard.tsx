@@ -33,8 +33,6 @@ export function PlanCard({ item, submitting, onApprove, onRequestModify }: PlanC
         backgroundColor: 'var(--bg-tonal-3)',
         border: '1px solid var(--accent-iris-border)',
         boxShadow: 'var(--shadow-card)',
-        backgroundImage:
-          'radial-gradient(80% 48px at 50% 0%, rgba(165, 138, 248, 0.11), transparent)',
       }}
     >
       {/* Section 1: Plan Title */}
@@ -51,7 +49,7 @@ export function PlanCard({ item, submitting, onApprove, onRequestModify }: PlanC
             <ClipboardList size={14} />
           </div>
           <div>
-            <div className="text-[11px] font-medium uppercase tracking-wide" style={{ color: 'var(--accent-iris-solid)' }}>
+            <div className="text-[11px] font-medium uppercase tracking-wide" style={{ color: 'var(--fg-iris)' }}>
               Plan Proposal · 先谋后动
             </div>
             <h3 className="text-[14px] font-semibold" style={{ color: 'var(--fg-primary)' }}>
@@ -67,22 +65,22 @@ export function PlanCard({ item, submitting, onApprove, onRequestModify }: PlanC
               ? {
                   backgroundColor: 'var(--accent-emerald-soft)',
                   border: '1px solid var(--accent-emerald-border)',
-                  color: 'var(--accent-emerald-solid)',
+                  color: 'var(--fg-emerald)',
                 }
               : isPending
                 ? {
                     backgroundColor: 'var(--accent-iris-soft)',
                     border: '1px solid var(--accent-iris-border)',
-                    color: 'var(--accent-iris-solid)',
+                    color: 'var(--fg-iris)',
                   }
                 : {
                     backgroundColor: 'var(--accent-coral-soft)',
                     border: '1px solid var(--accent-coral-border)',
-                    color: 'var(--accent-coral-solid)',
+                    color: 'var(--fg-coral)',
                   }
           }
         >
-          {isApproved ? '已批准 · 写/执行已解锁' : isPending ? '等待方案批准' : '已退回修改'}
+          {isApproved ? '已批准 · 写/执行已解锁' : isPending ? '等待计划审批' : '已退回修改'}
         </span>
       </div>
 
@@ -101,7 +99,7 @@ export function PlanCard({ item, submitting, onApprove, onRequestModify }: PlanC
                 className="tabular-nums mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-semibold"
                 style={{
                   backgroundColor: 'var(--accent-iris-soft)',
-                  color: 'var(--accent-iris-solid)',
+                  color: 'var(--fg-iris)',
                 }}
               >
                 {idx + 1}
@@ -125,7 +123,7 @@ export function PlanCard({ item, submitting, onApprove, onRequestModify }: PlanC
         >
           <div
             className="mb-1 flex items-center gap-1.5 font-semibold"
-            style={{ color: 'var(--accent-amber-solid)' }}
+            style={{ color: 'var(--fg-amber)' }}
           >
             <AlertCircle size={13} />
             <span>潜在风险与边界提示</span>

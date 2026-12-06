@@ -7,9 +7,11 @@ import type {
   EventFilterCategory,
   GoalProgressSnapshot,
   InteractionQuestion,
+  PlanPhase,
   RagCitation,
   SessionEvent,
   ToolArtifact,
+  ToolSource,
   UserAttachment,
 } from './events';
 
@@ -78,6 +80,7 @@ export interface ToolCallItem {
   artifacts: ToolArtifact[];
   uiDiff: string | null;
   citations: RagCitation[];
+  source?: ToolSource;
   approvalReason: string | null;
   approvalPermission: string | null;
   resolutionStatus: string | null;
@@ -231,6 +234,8 @@ export interface ProjectedSessionState {
   pendingQuestionItem: InteractionQuestionItem | null;
   isPlanPendingApproval: boolean;
   planApproved: boolean;
+  planPhase: PlanPhase | null;
+  collaborationStatus: CollaborationStatus | null;
   goalProgress: GoalProgressSnapshot | null;
   goalCompleted: boolean;
   latestGoalCompletion: GoalCompletionReport | null;
@@ -238,3 +243,11 @@ export interface ProjectedSessionState {
   activeModel: string;
   stepCount: number;
 }
+
+export type CollaborationStatus =
+  | 'awaiting_input'
+  | 'awaiting_plan'
+  | 'awaiting_tool'
+  | 'drafting_plan'
+  | 'executing_plan'
+  | 'blocked';

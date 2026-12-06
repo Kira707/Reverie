@@ -728,7 +728,7 @@ export function WorkspaceFilePane({
             data-testid="toggle-right-filetree-btn"
             onClick={toggleRightFileTree}
             title={rightFileTreeOpen ? '收起文件树' : '展开文件树'}
-            className="flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors"
+            className="rev-inspector-tree-toggle flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors"
             style={{
               backgroundColor: rightFileTreeOpen ? 'var(--bg-active)' : 'transparent',
               color: rightFileTreeOpen ? 'var(--fg-primary)' : 'var(--fg-secondary)',
@@ -940,7 +940,7 @@ export function WorkspaceFilePane({
 
         {/* Hairline Draggable Vertical Divider + Right Workspace File Tree */}
         {rightFileTreeOpen && (
-          <>
+          <div className="rev-inspector-tree flex min-h-0 shrink-0">
             <div
               onPointerDown={startSplitResize}
               className="w-[4px] shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent-cobalt-border)]"
@@ -989,7 +989,7 @@ export function WorkspaceFilePane({
                       setCreateDraft('');
                     }}
                     title={selectedDirPath ? `在 ${selectedDirPath}/ 中新建文件` : '新建文件'}
-                    className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
+                    className="flex size-[26px] shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
                     style={{ color: 'var(--fg-muted)' }}
                   >
                     <FilePlus2 size={13} />
@@ -1001,7 +1001,7 @@ export function WorkspaceFilePane({
                       setCreateDraft('');
                     }}
                     title={selectedDirPath ? `在 ${selectedDirPath}/ 中新建文件夹` : '新建文件夹'}
-                    className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
+                    className="flex size-[26px] shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
                     style={{ color: 'var(--fg-muted)' }}
                   >
                     <FolderPlus size={13} />
@@ -1011,7 +1011,7 @@ export function WorkspaceFilePane({
                     data-testid="workspace-upload-btn"
                     onClick={() => fileUploadInputRef.current?.click()}
                     title={selectedDirPath ? `上传至 ${selectedDirPath}/` : '上传至根目录'}
-                    className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
+                    className="flex size-[26px] shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
                     style={{ color: selectedDirPath ? 'var(--accent-cobalt-solid)' : 'var(--fg-muted)' }}
                   >
                     <Upload size={13} />
@@ -1027,7 +1027,7 @@ export function WorkspaceFilePane({
                       }
                     }}
                     title="项目知识库索引状态 (Hybrid RAG)"
-                    className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
+                    className="flex size-[26px] shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
                     style={{
                       backgroundColor: kbPanelOpen ? 'var(--accent-cobalt-soft)' : 'transparent',
                       color: kbPanelOpen ? 'var(--accent-cobalt-solid)' : 'var(--fg-muted)',
@@ -1039,7 +1039,7 @@ export function WorkspaceFilePane({
                     type="button"
                     onClick={() => projectId && void fetchFiles(projectId)}
                     title="刷新文件树"
-                    className="flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
+                    className="flex size-[26px] shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
                     style={{ color: 'var(--fg-muted)' }}
                   >
                     <RotateCw size={13} />
@@ -1211,7 +1211,7 @@ export function WorkspaceFilePane({
                 )}
               </div>
             </aside>
-          </>
+          </div>
         )}
       </div>
     </div>

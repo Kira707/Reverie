@@ -41,6 +41,30 @@ export const EVENT_TYPES = {
 
 export type EventType = (typeof EVENT_TYPES)[keyof typeof EVENT_TYPES];
 
+export type PlanPhase = 'plan_drafting' | 'plan_approved';
+
+export interface ToolSourceLocation {
+  doc_name?: string;
+  parsed_path?: string;
+  page_no?: number | null;
+  start_line?: number;
+  end_line?: number;
+}
+
+export interface ToolSource extends ToolSourceLocation {
+  source_kind: 'runtime' | 'web_search' | 'web_fetch' | 'mcp' | 'document' | 'workspace';
+  final_url?: string;
+  provider?: string;
+  urls?: string[];
+  server?: string;
+  tool?: string;
+  path?: string;
+  original_path?: string;
+  start_page?: number;
+  end_page?: number;
+  locations?: ToolSourceLocation[];
+}
+
 export type EventFilterCategory =
   | 'session_config'
   | 'turn_step'
@@ -140,6 +164,7 @@ export type ConfigSnapshotEvent = SessionEventBase<
     system_prompt: string;
     tools_hash: string;
     mode: string;
+    spotlight_version?: number;
   }
 >;
 
@@ -148,6 +173,8 @@ export type TurnStartEvent = SessionEventBase<
   {
     turn_id: string;
     mode: string;
+    mode_epoch_id?: string | null;
+    plan_phase?: PlanPhase;
   }
 >;
 
@@ -274,6 +301,8 @@ export type ToolResultEvent = SessionEventBase<
     stops_turn?: boolean;
     ui_diff?: string;
     citations?: RagCitation[];
+    source_kind?: ToolSource['source_kind'];
+    source?: ToolSource;
   }
 >;
 
@@ -323,6 +352,7 @@ export type ContextInjectedEvent = SessionEventBase<
     revoked?: boolean;
     turn_id?: string;
     mode_epoch_id?: string | null;
+    plan_phase?: PlanPhase;
   }
 >;
 
@@ -358,6 +388,8 @@ export type PlanApprovedEvent = SessionEventBase<
     call_index?: number;
     step?: number;
     call_digest?: string;
+    plan_phase?: 'plan_approved';
+    plan?: { title: string; steps: string[]; risks?: string[] };
   }
 >;
 

@@ -53,7 +53,7 @@ async def tool_submit_plan(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
     risk_block = ("\nRisks:\n" + "\n".join(f"- {r}" for r in risks)) if risks else ""
     return ToolOutput(
         content=(
-            f"Plan '{title}' has been APPROVED. Write and execution tools are now unlocked.\n"
+            f"Plan '{title}' approved for this epoch. The normal tool approval policy still applies.\n"
             f"Steps:\n{step_lines}{risk_block}\n"
             "Proceed to execute the plan carefully."
         )
@@ -81,7 +81,7 @@ async def tool_complete_goal(args: dict[str, Any], ctx: ToolContext) -> ToolOutp
     ctx.metadata["goal_completion"] = {"summary": summary, "evidence": evidence}
     ev_block = "\nEvidence:\n" + "\n".join(f"- {e}" for e in evidence)
     return ToolOutput(
-        content=f"Goal completed: {summary}{ev_block}",
+        content=f"Goal completion submitted: {summary}{ev_block}",
         stops_turn=False,
     )
 

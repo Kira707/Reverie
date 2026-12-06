@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="46 12 254 80">
+  <defs>
+    <linearGradient id="base" gradientUnits="userSpaceOnUse" x1="58" y1="22" x2="285" y2="74">
+      <stop offset="0%" stop-color="#646EE8"/>
+      <stop offset="48%" stop-color="#A379E2"/>
+      <stop offset="100%" stop-color="#EA9CB6"/>
+    </linearGradient>
+    <linearGradient id="depth" gradientUnits="userSpaceOnUse" x1="150" y1="26" x2="164" y2="72">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity=".28"/>
+      <stop offset="42%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="72%" stop-color="#281C54" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#281C54" stop-opacity=".2"/>
+    </linearGradient>
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="150%">
+      <feOffset in="SourceAlpha" dx="0" dy="1.5" result="offset"/>
+      <feGaussianBlur in="offset" stdDeviation="1" result="blur"/>
+      <feFlood flood-color="#3A2F6E" flood-opacity=".16" result="color"/>
+      <feComposite in="color" in2="blur" operator="in" result="shade"/>
+      <feMerge><feMergeNode in="shade"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="sparkle" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="2" stdDeviation="1.8" flood-color="#7B62B8" flood-opacity=".22"/>
+    </filter>
+  </defs>
+  <g filter="url(#shadow)" font-family="Google Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
+     font-size="58" font-weight="500" letter-spacing="-.025em" text-anchor="middle">
+    <text x="154" y="70" fill="url(#base)">Reverie</text>
+    <text x="154" y="70" fill="url(#depth)">Reverie</text>
+  </g>
+  <g fill="url(#base)" filter="url(#sparkle)">
+    <path d="M 270 19 Q 270 30 281 30 Q 270 30 270 41 Q 270 30 259 30 Q 270 30 270 19 Z"/>
+    <path d="M 285 38.5 Q 285 43 289.5 43 Q 285 43 285 47.5 Q 285 43 280.5 43 Q 285 43 285 38.5 Z" opacity=".82"/>
+  </g>
+</svg>

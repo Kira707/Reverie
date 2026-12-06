@@ -23,6 +23,7 @@ from ..events import (
     SessionEvent,
     context_content_hash,
 )
+from .provenance import historical_summary, result_source, spotlight
 
 if TYPE_CHECKING:
     from ..protocols import EventStore
@@ -200,6 +201,7 @@ def _project(
     skills_catalogue: str | None = None,
     reasoning_replay_source: str | None = None,
     include_blocks: bool = True,
+    spotlight_enabled: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Single-pass projection returning both LLM ``messages`` and Inspector ``blocks``."""
     active = _filter_rolled_back(log)
@@ -231,6 +233,7 @@ def _project(
                         "seq_range": [snapshot.seq, snapshot.seq],
                         "estimated_tokens": estimate_tokens(sys_prompt),
                         "cached_prefix": True,
+                        "trust_level": "system_core",
                     }
                 )
 
@@ -267,7 +270,8 @@ def _project(
 
     # Step 4: append compaction summary right after static prefix (never mutating system msg).
     if summary_text and baseline is not None:
-        summary_msg = f"[历史上下文摘要 (覆盖至 seq={covers_to_seq})]\n{summary_text}"
+        body = historical_summary(summary_text) if spotlight_enabled else summary_text
+        summary_msg = f"[历史上下文摘要 (覆盖至 seq={covers_to_seq})]\n{body}"
         messages.append({"role": "user", "content": summary_msg})
         if include_blocks:
             blocks.append(
@@ -280,6 +284,7 @@ def _project(
                     "seq_range": [0, covers_to_seq],
                     "estimated_tokens": estimate_tokens(summary_msg),
                     "cached_prefix": False,
+                    "trust_level": "generated_summary",
                 }
             )
 
@@ -309,6 +314,7 @@ def _project(
                         "seq_range": [ev.seq, ev.seq],
                         "estimated_tokens": estimate_tokens(text),
                         "cached_prefix": False,
+                        "trust_level": "runtime_control" if ev.data.get("is_synthetic") else "user_direct",
                     }
                 )
 
@@ -342,6 +348,8 @@ def _project(
                         "seq_range": [ev.seq, ev.seq],
                         "estimated_tokens": estimate_tokens(injected_text),
                         "cached_prefix": False,
+                        "trust_level": "runtime_control" if source in ("mode", "goal") else "delegated_instruction",
+                        "plan_phase": ev.data.get("plan_phase"),
                     }
                 )
 
@@ -401,6 +409,10 @@ def _project(
                 else:
                     tool_content = ORPHAN_TOOL_RESULT_PLACEHOLDER
                     res_seq = ev.seq
+                provenance = result_source(res_ev.data) if res_ev is not None else None
+                external = provenance is not None and provenance["source_kind"] != "runtime"
+                if external and spotlight_enabled:
+                    tool_content = spotlight(tool_content, provenance)
 
                 messages.append(
                     {
@@ -420,6 +432,8 @@ def _project(
                             "seq_range": [res_seq, res_seq],
                             "estimated_tokens": estimate_tokens(tool_content),
                             "cached_prefix": False,
+                            "trust_level": "external_data" if external else "tool_result",
+                            "source": provenance,
                         }
                     )
 
@@ -540,6 +554,7 @@ def build_turn_trace(
     _, raw_blocks = _project(
         prefix_events, tools_schema=tools_schema,
         reasoning_replay_source=snapshot_data.get("reasoning_replay_source"),
+        spotlight_enabled=bool(snapshot_data.get("spotlight_version")) or not isinstance(request_seq, int),
     )
     last_cached = int(last.data.get("cached_tokens") or 0) if last else 0
 
@@ -561,6 +576,9 @@ def build_turn_trace(
                 "content": blk["content"],
                 "estimated_tokens": est,
                 "cache_hit": cache_hit,
+                "trust_level": blk.get("trust_level"),
+                "source": blk.get("source"),
+                "plan_phase": blk.get("plan_phase"),
             }
         )
 

@@ -164,6 +164,7 @@ def make_l3_artifact_offload_hook(
                 stops_turn=output.stops_turn,
                 ui_diff=output.ui_diff,
                 citations=output.citations,
+                source=output.source,
             )
         preview = encoded[:preview_bytes].decode("utf-8", errors="ignore")
         new_content = (
@@ -186,6 +187,7 @@ def make_l3_artifact_offload_hook(
             stops_turn=output.stops_turn,
             ui_diff=output.ui_diff,
             citations=list(output.citations),
+            source=output.source,
         )
 
     return _offload

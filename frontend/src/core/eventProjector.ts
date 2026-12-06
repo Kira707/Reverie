@@ -13,13 +13,16 @@ import {
   EVENT_TYPES,
   MODEL_PROJECTION_EVENT_TYPES,
   type GoalProgressSnapshot,
+  type PlanPhase,
   type RagCitation,
   type SessionEvent,
+  type ToolSource,
 } from '@/types/events';
 import type {
   AnnotatedEvent,
   AssistantStepBlock,
   CompactionDividerItem,
+  CollaborationStatus,
   ContextWaterline,
   GoalCompletionReport,
   InteractionQuestionItem,
@@ -344,6 +347,13 @@ export function mergeSortedEvents(
 
 const CHILD_SESSION_REGEX = /child_session_id=([0-9a-fA-F-]{8,64})/;
 
+function legacyToolSource(name: string): ToolSource | undefined {
+  if (name === 'web_search' || name === 'web_fetch') return { source_kind: name };
+  if (name === 'kb_search') return { source_kind: 'document' };
+  if (name.startsWith('mcp_')) return { source_kind: 'mcp' };
+  return undefined;
+}
+
 export interface ProjectOptions {
   contextWindow?: number;
   defaultModel?: string;
@@ -411,6 +421,8 @@ export function projectSessionUiState(
   let currentTurn: RenderTurn | null = null;
   let currentStep: AssistantStepBlock | null = null;
   let currentMode = 'standard';
+  let currentModeEpoch: string | null = null;
+  let planPhase: PlanPhase | null = null;
   let stepCounter = 0;
 
   let reasoningStartMs: number | null = null;
@@ -429,6 +441,7 @@ export function projectSessionUiState(
   let turnActive = false;
   let sawErrorInTurn = false;
   let lastTurnStoppedReason: string | null = null;
+  let lastTurnOutcome: string | null = null;
   const unresolvedApprovals = new Set<string>();
   const unresolvedQuestions = new Set<string>();
   let planApproved = false;
@@ -556,14 +569,19 @@ export function projectSessionUiState(
         turnActive = true;
         sawErrorInTurn = false;
         lastTurnStoppedReason = null;
+        lastTurnOutcome = null;
         break;
       }
 
       case EVENT_TYPES.TURN_START: {
         if (ev.data.mode) currentMode = ev.data.mode;
+        currentModeEpoch = ev.data.mode_epoch_id ?? null;
+        planPhase = currentMode === 'plan' ? (ev.data.plan_phase ?? 'plan_drafting') : null;
+        planApproved = false;
         turnActive = true;
         sawErrorInTurn = false;
         lastTurnStoppedReason = null;
+        lastTurnOutcome = null;
         if (currentTurn) {
           currentTurn.mode = currentMode;
           currentTurn.isRunning = true;
@@ -751,7 +769,10 @@ export function projectSessionUiState(
       }
 
       case EVENT_TYPES.PLAN_APPROVED: {
-        planApproved = true;
+        if (!currentModeEpoch || currentModeEpoch === ev.data.mode_epoch_id) {
+          planApproved = true;
+          planPhase = ev.data.plan_phase ?? 'plan_approved';
+        }
         const callId = ev.data.call_id;
         if (callId) {
           unresolvedApprovals.delete(callId);
@@ -885,7 +906,7 @@ export function projectSessionUiState(
           }
         }
 
-        if (ev.data.name === 'submit_plan' && !ev.data.is_error) {
+        if (!currentModeEpoch && ev.data.name === 'submit_plan' && !ev.data.is_error) {
           planApproved = true;
         }
         if (ev.data.name === 'complete_goal' && !ev.data.is_error) {
@@ -894,6 +915,7 @@ export function projectSessionUiState(
 
         let item = toolIndex.get(callId);
         const resultContent = ev.data.content ?? '';
+        const source = ev.data.source ?? legacyToolSource(ev.data.name);
         const regexChildMatch =
           ev.data.name === 'subagent' ? CHILD_SESSION_REGEX.exec(resultContent) : null;
         const fallbackChildId = regexChildMatch?.[1] ?? null;
@@ -916,6 +938,7 @@ export function projectSessionUiState(
             artifacts: Array.isArray(ev.data.artifacts) ? ev.data.artifacts : [],
             uiDiff: ev.data.ui_diff ?? null,
             citations,
+            source,
             suspensionId: null,
             approvalReason: null,
             approvalPermission: null,
@@ -939,6 +962,7 @@ export function projectSessionUiState(
           item.artifacts = Array.isArray(ev.data.artifacts) ? ev.data.artifacts : [];
           item.uiDiff = ev.data.ui_diff ?? null;
           item.citations = citations;
+          item.source = source;
           if (!item.childSessionId && fallbackChildId) {
             item.childSessionId = fallbackChildId;
           }
@@ -958,6 +982,12 @@ export function projectSessionUiState(
       }
 
       case EVENT_TYPES.CONTEXT_INJECTED: {
+        if (ev.data.source === 'mode' && ev.data.plan_phase &&
+            (!currentModeEpoch || currentModeEpoch === ev.data.mode_epoch_id)) {
+          currentMode = 'plan';
+          planPhase = ev.data.plan_phase;
+          planApproved = planPhase === 'plan_approved';
+        }
         if (currentTurn) {
           currentTurn.injections.push({
             seq: ev.seq,
@@ -973,6 +1003,9 @@ export function projectSessionUiState(
         const nextMode = String(ev.data.to_mode || currentMode);
         const prevMode = String(ev.data.from_mode || currentMode);
         currentMode = nextMode;
+        currentModeEpoch = ev.data.mode_epoch_id ?? null;
+        planPhase = nextMode === 'plan' ? 'plan_drafting' : null;
+        planApproved = false;
         if (currentTurn) {
           currentTurn.mode = nextMode;
           currentTurn.modeChanges.push({
@@ -1026,7 +1059,9 @@ export function projectSessionUiState(
           currentTurn.interrupts.push({
             seq: ev.seq,
             where: ev.data.where ?? 'runtime',
-            message: ev.data.message ?? '已协作式中断执行',
+            message: ev.data.message === 'user_requested'
+              ? '已手动停止生成'
+              : ev.data.message ?? '已中断生成',
           });
         }
         break;
@@ -1049,6 +1084,7 @@ export function projectSessionUiState(
       case EVENT_TYPES.TURN_END: {
         turnActive = false;
         lastTurnStoppedReason = ev.data.stop_reason ?? 'stop';
+        lastTurnOutcome = ev.data.outcome ?? null;
         if (lastTurnStoppedReason === 'error') {
           sawErrorInTurn = true;
         }
@@ -1062,7 +1098,7 @@ export function projectSessionUiState(
         if (currentTurn) {
           currentTurn.isRunning = false;
           currentTurn.stopReason = lastTurnStoppedReason;
-          currentTurn.outcome = ev.data.outcome ?? null;
+          currentTurn.outcome = lastTurnOutcome;
           currentTurn.finishReason = ev.data.finish_reason ?? null;
           currentTurn.truncated = Boolean(ev.data.truncated);
         }
@@ -1119,6 +1155,21 @@ export function projectSessionUiState(
     derivedStatus = 'error';
   }
 
+  let collaborationStatus: CollaborationStatus | null = null;
+  if (derivedStatus === 'awaiting_input' || options.sessionStatus === 'awaiting_input') {
+    collaborationStatus = 'awaiting_input';
+  } else if (derivedStatus === 'awaiting_approval' || options.sessionStatus === 'awaiting_approval') {
+    collaborationStatus = isPlanPendingApproval || options.pendingInteraction?.name === 'submit_plan'
+      ? 'awaiting_plan'
+      : 'awaiting_tool';
+  } else if (lastTurnOutcome === 'blocked') {
+    collaborationStatus = 'blocked';
+  } else if (turnActive && planPhase === 'plan_approved') {
+    collaborationStatus = 'executing_plan';
+  } else if (turnActive && planPhase === 'plan_drafting') {
+    collaborationStatus = 'drafting_plan';
+  }
+
   const profileHint = inferModelProfile(activeModel);
   const contextWindow =
     options.contextWindow && options.contextWindow > 0
@@ -1168,6 +1219,8 @@ export function projectSessionUiState(
     pendingQuestionItem,
     isPlanPendingApproval,
     planApproved,
+    planPhase,
+    collaborationStatus,
     goalProgress,
     goalCompleted,
     latestGoalCompletion,

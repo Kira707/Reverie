@@ -85,6 +85,7 @@ export function LoginPage() {
       className="rev-composer-aura relative flex h-full w-full flex-col items-center justify-center overflow-auto px-4 py-8"
       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--fg-primary)' }}
     >
+      <div className="rev-ambient-glow" aria-hidden="true" />
       {/* Top-right Theme Toggle */}
       <button
         type="button"

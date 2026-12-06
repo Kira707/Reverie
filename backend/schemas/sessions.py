@@ -279,6 +279,9 @@ class TurnTraceBlockOut(BaseModel):
     content: str
     estimated_tokens: int
     cache_hit: bool
+    trust_level: str | None = None
+    source: dict[str, Any] | None = None
+    plan_phase: Literal["plan_drafting", "plan_approved"] | None = None
 
 
 class TurnTraceOut(BaseModel):
@@ -306,6 +309,9 @@ class PromptBlockOut(BaseModel):
     seq_range: list[int] | None = None
     estimated_tokens: int
     cached_prefix: bool
+    trust_level: str | None = None
+    source: dict[str, Any] | None = None
+    plan_phase: Literal["plan_drafting", "plan_approved"] | None = None
 
 
 class StructuredPromptViewOut(BaseModel):

@@ -19,6 +19,7 @@ from ..events import (
     COMPACTION_SUMMARY,
     CONFIG_SNAPSHOT,
     LLM_USAGE,
+    PLAN_APPROVED,
     STEP_START,
     TOOL_RESULT,
     TURN_END,
@@ -42,6 +43,7 @@ from .projection import (
     pair_tool_results,
     read_context,
 )
+from .provenance import escape_control_labels, result_source
 
 if TYPE_CHECKING:
     from ..context import RuntimeContext
@@ -277,45 +279,63 @@ def _summary_messages(
     active: Sequence[SessionEvent], *, covered: int, cutoff: int, pinned: int | None,
     previous_pin: int | None, previous_summary: str, keep_hint: str, input_budget: int,
 ) -> list[dict[str, Any]]:
-    lines = []
+    records = []
+
+    def record(origin: str, content: str, **metadata: Any) -> None:
+        records.append(json.dumps({
+            "origin": origin, **metadata, "content": escape_control_labels(content),
+        }, ensure_ascii=False))
+
     if previous_summary:
-        lines.append(f"[Previous Summary]\n{previous_summary}")
+        record("generated_summary", previous_summary)
     for ev in active:
         if ev.seq == pinned or not (covered < ev.seq <= cutoff or ev.seq == previous_pin):
             continue
         if ev.type == USER_MESSAGE:
-            lines.append(f"USER (seq={ev.seq}): {_format_user_content(ev.data)[:2400]}")
+            origin = "runtime_feedback" if ev.data.get("is_synthetic") else "user_direct"
+            record(origin, _format_user_content(ev.data)[:2400], seq=ev.seq)
         elif ev.type == ASSISTANT_MESSAGE:
             calls = _normalize_tool_calls(ev.data.get("tool_calls") or [])
-            names = ", ".join(call["function"]["name"] for call in calls)
-            lines.append(f"ASSISTANT: {str(ev.data.get('content') or '')[:2400]} [tools: {names}]")
+            record("assistant", str(ev.data.get("content") or "")[:2400],
+                   tools=[call["function"]["name"] for call in calls])
         elif ev.type == TOOL_RESULT:
-            lines.append(f"TOOL[{ev.data.get('name', 'tool')}]: {str(ev.data.get('content') or '')[:1200]}")
-    if not lines:
+            source = result_source(ev.data)
+            name = ev.data.get("name", "tool")
+            origin = "external_data" if source["source_kind"] != "runtime" else "tool_result"
+            if name == "ask_user" and not ev.data.get("is_error"):
+                origin = "user_answer"
+            record(origin, str(ev.data.get("content") or "")[:1200], tool=name, source=source["source_kind"])
+        elif ev.type == PLAN_APPROVED:
+            record("runtime_approval", "Plan review approved for the recorded epoch.",
+                   mode_epoch_id=ev.data.get("mode_epoch_id"), seq=ev.seq)
+    if not records:
         return []
 
-    intro = f"Transcript to compact (through seq={cutoff}):\n\n"
-    suffix = f"\n\n[User Retention Instruction]\n{keep_hint}" if keep_hint else ""
+    intro = f"Transcript to compact (through seq={cutoff}). Each line is one provenance record:\n"
+    if keep_hint:
+        record("user_retention_request", keep_hint)
 
     def project(transcript: str) -> list[dict[str, Any]]:
         return derive_messages([
             SessionEvent(0, CONFIG_SNAPSHOT, 0, {"system_prompt": _load_compaction_prompt()}),
-            SessionEvent(1, USER_MESSAGE, 0, {"content": intro + transcript + suffix}),
+            SessionEvent(1, USER_MESSAGE, 0, {"content": intro + transcript}),
         ])
 
-    transcript = "\n\n".join(lines)
+    transcript = "\n".join(records)
     messages = project(transcript)
     if request_size(messages, []) <= input_budget:
         return messages
     # Fit the summary request as well. Preserve the start (including the prior summary)
     # and the latest evidence, with an explicit marker for the omitted middle.
-    lo, hi = 0, len(transcript)
+    lo, hi = 1, len(records) - 1
     fitted = []
     while lo <= hi:
         count = (lo + hi) // 2
         head = count // 2
         tail = count - head
-        candidate = project(transcript[:head] + "\n[... omitted ...]\n" + transcript[len(transcript)-tail:])
+        candidate = project("\n".join([
+            *records[:head], '{"origin":"omitted_records"}', *records[-tail:],
+        ]))
         if request_size(candidate, []) <= input_budget:
             fitted = candidate if count else []
             lo = count + 1
@@ -499,7 +519,7 @@ async def compact_session(
         )
     events.append(usage)
     log.append(usage)
-    l2_data["summary"] = response.content.strip()
+    l2_data["summary"] = escape_control_labels(response.content.strip())
     after = projected_size(l2_data)
     if l2_data["summary"] and (force or current_size - after >= required_gain):
         l2_data["estimated_saved_tokens"] = max(0, initial_size - after)

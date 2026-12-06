@@ -131,7 +131,7 @@ export function ModelSelectorPopover() {
         {supportsThinking && activeEffortMeta.short && (
           <span
             data-testid="model-thinking-badge"
-            className="rev-thinking-text text-[12.5px] font-medium"
+            className="shrink-0 text-[12.5px] font-medium text-[var(--fg-iris)]"
           >
             {activeEffortMeta.short}
           </span>

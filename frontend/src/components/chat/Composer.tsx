@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
   Check,
@@ -16,14 +16,24 @@ import { useProjectStore } from '@/stores/projectStore';
 import { useSessionStore } from '@/stores/sessionStore';
 import { useUiStore } from '@/stores/uiStore';
 import type { ApprovalMode, ExecutionMode } from '@/types/api';
-import type { ContextWaterline } from '@/types/ui';
+import type { CollaborationStatus, ContextWaterline } from '@/types/ui';
 import { ModelSelectorPopover } from './ModelSelectorPopover';
 import { StatusRingPopover } from './StatusRingPopover';
 
 interface ComposerProps {
   projectId: string | null;
   waterline: ContextWaterline;
+  collaborationStatus?: CollaborationStatus | null;
 }
+
+const COLLABORATION_LABELS: Record<CollaborationStatus, string> = {
+  awaiting_input: '等待回答',
+  awaiting_plan: '等待计划审批',
+  awaiting_tool: '等待工具审批',
+  drafting_plan: '正在拟定计划',
+  executing_plan: '按已批计划执行',
+  blocked: '执行受阻',
+};
 
 const APPROVAL_MODE_OPTIONS: Array<{
   id: ApprovalMode;
@@ -89,13 +99,14 @@ const SLASH_COMMANDS: Array<{
  * - Slash command autocomplete (/plan, /goal) + dismissible active mode chip (Standard hidden)
  * - Bottom-right: Circular Status Ring (○ X%) + pure-icon Send/Stop button
  */
-export function Composer({ projectId, waterline }: ComposerProps) {
+export function Composer({ projectId, waterline, collaborationStatus }: ComposerProps) {
   const { mode, setMode, composerFocusNonce, showToast } = useUiStore();
   const { uploadFile } = useProjectStore();
   const {
     composerDraft,
     pendingAttachments,
     isStreaming,
+    loadingSession,
     approvalMode,
     goalContract,
     setComposerDraft,
@@ -117,9 +128,11 @@ export function Composer({ projectId, waterline }: ComposerProps) {
   const plusRef = useRef<HTMLDivElement | null>(null);
   const approvalRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    // Keep native editing independent of streamed React renders.
+    if (el.value !== composerDraft) el.value = composerDraft;
     el.style.height = 'auto';
     el.style.height = `${Math.min(200, Math.max(48, el.scrollHeight))}px`;
   }, [composerDraft]);
@@ -147,7 +160,7 @@ export function Composer({ projectId, waterline }: ComposerProps) {
   const slashQuery = composerDraft.startsWith('/') && !composerDraft.includes(' ')
     ? composerDraft.toLowerCase()
     : null;
-  const matchedSlash = slashQuery
+  const matchedSlash = slashQuery && !loadingSession
     ? SLASH_COMMANDS.filter((c) => c.command.startsWith(slashQuery))
     : [];
 
@@ -158,7 +171,7 @@ export function Composer({ projectId, waterline }: ComposerProps) {
   };
 
   const handleSend = () => {
-    if (isStreaming) return;
+    if (isStreaming || loadingSession) return;
     const trimmed = composerDraft.trim();
     if (!trimmed) return;
     if (trimmed === '/plan') {
@@ -220,6 +233,7 @@ export function Composer({ projectId, waterline }: ComposerProps) {
       data-streaming={isStreaming ? 'true' : 'false'}
       className="rev-composer-aura shrink-0 px-4 pb-5 pt-2"
     >
+      <div className="rev-ambient-glow" aria-hidden="true" />
       <div className="relative mx-auto w-full max-w-[760px]">
         {/* Slash Command Autocomplete Popover */}
         {matchedSlash.length > 0 && (
@@ -328,15 +342,35 @@ export function Composer({ projectId, waterline }: ComposerProps) {
         {/* Main Floating Composer Card */}
         <div className="rev-composer-card rounded-[20px]">
           {/* Active Mode Micro-Chip (Standard is hidden by default) + Attachments */}
-          {(mode !== 'standard' || pendingAttachments.length > 0) && (
+          {(mode !== 'standard' || collaborationStatus || pendingAttachments.length > 0) && (
             <div className="flex flex-wrap items-center gap-1.5 px-4 pt-3">
+              {collaborationStatus && (
+                <span
+                  role="status"
+                  data-collaboration-status={collaborationStatus}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[12px] text-[var(--fg-secondary)]"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{
+                      backgroundColor: collaborationStatus === 'blocked'
+                        ? 'var(--accent-coral-solid)'
+                        : collaborationStatus === 'executing_plan' || collaborationStatus === 'drafting_plan'
+                          ? 'var(--accent-iris-solid)'
+                          : 'var(--accent-amber-solid)',
+                    }}
+                  />
+                  {COLLABORATION_LABELS[collaborationStatus]}
+                </span>
+              )}
               {mode === 'plan' && (
                 <span
                   data-testid="active-mode-chip"
                   className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-medium"
                   style={{
                     backgroundColor: 'var(--accent-iris-soft)',
-                    color: 'var(--accent-iris-solid)',
+                    color: 'var(--fg-iris)',
                   }}
                 >
                   <ListChecks size={13} />
@@ -358,7 +392,7 @@ export function Composer({ projectId, waterline }: ComposerProps) {
                   className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-medium"
                   style={{
                     backgroundColor: 'var(--accent-amber-soft)',
-                    color: 'var(--accent-amber-solid)',
+                    color: 'var(--fg-amber)',
                   }}
                 >
                   <Target size={13} />
@@ -417,8 +451,8 @@ export function Composer({ projectId, waterline }: ComposerProps) {
             <textarea
               ref={textareaRef}
               rows={2}
-              value={composerDraft}
-              onChange={(e) => setComposerDraft(e.target.value)}
+              defaultValue={composerDraft}
+              onInput={(e) => setComposerDraft(e.currentTarget.value)}
               onKeyDown={handleKeyDown}
               placeholder="描述任务或提出问题...（Enter 发送，Shift + Enter 换行）"
               className="rev-scroll max-h-[200px] w-full resize-none bg-transparent text-[14.5px] leading-[1.6] outline-none placeholder:text-[var(--fg-placeholder)]"
@@ -429,7 +463,7 @@ export function Composer({ projectId, waterline }: ComposerProps) {
           {/* Bottom Control Row */}
           <div className="flex items-center justify-between gap-2 px-3.5 pb-3 pt-1">
             {/* Left: Circular "+" Button + Model Selector Pill */}
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -441,6 +475,7 @@ export function Composer({ projectId, waterline }: ComposerProps) {
                 <button
                   type="button"
                   data-testid="composer-plus-btn"
+                  disabled={loadingSession}
                   onClick={() => setPlusMenuOpen((v) => !v)}
                   title="附件与模式"
                   className="rev-composer-plus-btn flex h-[32px] w-[32px] items-center justify-center rounded-full"
@@ -527,7 +562,7 @@ export function Composer({ projectId, waterline }: ComposerProps) {
             </div>
 
             {/* Right: 3-tier Approval Switcher + Circular Status Ring (○ X%) + Send / Stop */}
-            <div className="flex items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1.5">
               {/* Approval Mode Switcher (USR-04: directly left of StatusRingPopover) */}
               <div ref={approvalRef} className="relative">
                 <button
@@ -550,6 +585,7 @@ export function Composer({ projectId, waterline }: ComposerProps) {
                   <div
                     data-testid="approval-mode-popover"
                     className="optical-popover absolute bottom-10 right-0 z-40 w-[248px] rounded-[14px] p-1.5 text-[12.5px]"
+                    style={{ backgroundColor: 'var(--bg-elevated)' }}
                   >
                     <div
                       className="px-2.5 py-1 text-[11px] font-medium"
@@ -623,16 +659,16 @@ export function Composer({ projectId, waterline }: ComposerProps) {
                 <button
                   type="button"
                   data-testid="composer-send-btn"
-                  disabled={!hasText}
+                  disabled={!hasText || loadingSession}
                   onClick={handleSend}
                   title="发送"
                   aria-label="发送"
                   className="flex h-[36px] w-[36px] items-center justify-center rounded-[11px] transition-all"
                   style={{
-                    backgroundColor: hasText
+                    backgroundColor: hasText && !loadingSession
                       ? 'var(--accent-cobalt-solid)'
                       : 'var(--send-disabled-bg)',
-                    color: hasText ? '#FFFFFF' : 'var(--send-disabled-fg)',
+                    color: hasText && !loadingSession ? '#FFFFFF' : 'var(--send-disabled-fg)',
                   }}
                 >
                   <ArrowUp size={17} strokeWidth={2.2} />

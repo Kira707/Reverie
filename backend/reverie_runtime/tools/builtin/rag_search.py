@@ -41,6 +41,13 @@ async def tool_kb_search(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     return ToolOutput(
         content="\n\n---\n\n".join(blocks),
         citations=citations,
+        source={
+            "source_kind": "document",
+            "locations": [
+                {key: citation[key] for key in ("doc_name", "parsed_path", "page_no", "start_line", "end_line")}
+                for citation in citations
+            ],
+        },
     )
 
 

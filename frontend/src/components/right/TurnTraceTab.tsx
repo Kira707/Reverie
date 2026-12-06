@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight, Loader2, RotateCw, Wrench } from 'lucide-react';
 import { getTurnTraceApi, listSessionTurnsApi } from '@/api/client';
+import { SourceBadge } from '@/components/common/SourceBadge';
 import { formatCompactTokens } from '@/core/eventProjector';
-import type { TurnSummaryOut, TurnTraceOut } from '@/types/api';
+import type { PromptTrustLevel, TurnSummaryOut, TurnTraceOut } from '@/types/api';
+
+const TRUST_LABELS: Record<PromptTrustLevel, string> = {
+  system_core: '静态系统指令',
+  runtime_control: '运行时状态',
+  user_direct: '用户输入',
+  delegated_instruction: '受托指令',
+  external_data: '外部证据',
+  generated_summary: '生成摘要',
+  tool_result: '工具观测',
+};
 
 interface TurnTraceTabProps {
   sessionId: string | null;
@@ -86,6 +97,8 @@ export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps)
         <div className="flex items-center justify-between gap-2">
           {turns.length > 0 ? (
             <select
+              aria-label="选择对话轮次"
+              aria-describedby="turn-trace-snapshot-description"
               value={selectedTurn ?? ''}
               onChange={(e) => {
                 const idx = Number.parseInt(e.target.value, 10);
@@ -94,7 +107,7 @@ export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps)
                   void loadTurnTrace(sessionId, idx);
                 }
               }}
-              className="h-8 max-w-[260px] truncate rounded-[8px] px-2.5 text-[12.5px] outline-none"
+              className="h-8 min-w-0 max-w-[260px] truncate rounded-[8px] px-2.5 text-[12.5px] outline-none"
               style={{
                 backgroundColor: 'var(--bg-subtle)',
                 color: 'var(--fg-primary)',
@@ -122,6 +135,10 @@ export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps)
             <RotateCw size={13} className={loading ? 'animate-rev-spin' : ''} />
           </button>
         </div>
+
+        <p id="turn-trace-snapshot-description" className="text-[11.5px] text-[var(--fg-muted)]">
+          当轮送模的上下文快照
+        </p>
 
         {trace && (
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px]" style={{ color: 'var(--fg-secondary)' }}>
@@ -252,7 +269,7 @@ export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps)
                     }
                     className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12.5px]"
                   >
-                    <div className="flex min-w-0 items-center gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                       <span style={{ color: 'var(--fg-muted)' }}>
                         {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                       </span>
@@ -262,6 +279,13 @@ export function TurnTraceTab({ sessionId, initialTurnIndex }: TurnTraceTabProps)
                       >
                         {block.title}
                       </span>
+                      {block.source && block.trust_level === 'external_data' ? (
+                        <SourceBadge source={block.source} />
+                      ) : block.trust_level ? (
+                        <span data-trust-level={block.trust_level} className="text-[11px] text-[var(--fg-muted)]">
+                          {TRUST_LABELS[block.trust_level]}
+                        </span>
+                      ) : null}
                     </div>
 
                     <div className="flex shrink-0 items-center gap-2 text-[11.5px]">

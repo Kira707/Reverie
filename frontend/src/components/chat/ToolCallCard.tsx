@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatCompactTokens, formatDurationMs } from '@/core/eventProjector';
+import { SourceBadge } from '@/components/common/SourceBadge';
 import { parseUnifiedDiff } from '@/core/parsers';
 import { useUiStore } from '@/stores/uiStore';
 import type { ToolCallItem } from '@/types/ui';
@@ -80,7 +81,7 @@ export function ToolCallCard({
           </span>
 
           <span
-            className="shrink-0 font-mono text-[12px] font-medium"
+            className="max-w-[40%] shrink-0 truncate font-mono text-[12px] font-medium"
             style={{ color: 'var(--fg-secondary)' }}
           >
             {item.name}
@@ -93,10 +94,12 @@ export function ToolCallCard({
             {item.summary !== item.name ? item.summary : ''}
           </span>
 
+          {item.source && <SourceBadge source={item.source} />}
+
           {diffStats && (diffStats.added > 0 || diffStats.removed > 0) && (
             <span className="tabular-nums flex shrink-0 items-center gap-1 font-mono text-[11px]">
-              <span style={{ color: 'var(--accent-emerald-solid)' }}>+{diffStats.added}</span>
-              <span style={{ color: 'var(--accent-coral-solid)' }}>-{diffStats.removed}</span>
+              <span style={{ color: 'var(--fg-emerald)' }}>+{diffStats.added}</span>
+              <span style={{ color: 'var(--fg-coral)' }}>-{diffStats.removed}</span>
             </span>
           )}
 
@@ -105,7 +108,7 @@ export function ToolCallCard({
               className="tabular-nums shrink-0 rounded-full px-2 py-0.5 text-[10.5px]"
               style={{
                 backgroundColor: 'var(--accent-cobalt-soft)',
-                color: 'var(--accent-cobalt-solid)',
+                color: 'var(--fg-cobalt)',
               }}
             >
               {item.citations.length} 处参考

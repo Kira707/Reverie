@@ -119,12 +119,13 @@ export function StatusRingPopover({ waterline }: StatusRingPopoverProps) {
         <div
           data-testid="status-ring-popover"
           className="optical-popover absolute bottom-10 right-0 z-40 w-[290px] rounded-[16px] p-4 text-[12.5px]"
+          style={{ backgroundColor: 'var(--bg-elevated)' }}
         >
           <div className="mb-3 flex items-center justify-between">
             <span className="font-medium" style={{ color: 'var(--fg-primary)' }}>
               会话状态概览
             </span>
-            <span className="tabular-nums text-[12px] font-medium" style={{ color: ringColor }}>
+            <span className="tabular-nums text-[12px] font-medium" style={{ color: 'var(--fg-secondary)' }}>
               {pct}%
             </span>
           </div>
@@ -145,7 +146,7 @@ export function StatusRingPopover({ waterline }: StatusRingPopoverProps) {
               <div className="flex items-center justify-between">
                 <span style={{ color: 'var(--fg-muted)' }}>自动压缩阈值</span>
                 <span className="tabular-nums font-medium" style={{ color: 'var(--fg-secondary)' }}>
-                  {formatCompactTokens(softCompactTokens)}
+                  {formatCompactTokens(softCompactTokens)} tokens
                 </span>
               </div>
             )}
@@ -154,7 +155,7 @@ export function StatusRingPopover({ waterline }: StatusRingPopoverProps) {
               <span style={{ color: 'var(--fg-muted)' }}>缓存命中率</span>
               <span
                 className="tabular-nums font-medium"
-                style={{ color: 'var(--accent-cobalt-solid)' }}
+                style={{ color: 'var(--fg-cobalt)' }}
               >
                 {Math.round(cacheHitRate * 100)}%
                 {cachedTokens > 0 ? ` (${formatCompactTokens(cachedTokens)})` : ''}

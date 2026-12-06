@@ -234,14 +234,18 @@ class MCPBridge:
                 _sess: MCPClientSessionLike = session,
                 _rname: str = remote_name,
             ) -> ToolOutput:
+                source = {"source_kind": "mcp", "server": server_name, "tool": _rname}
                 try:
                     res = await _sess.call_tool(_rname, args)
                 except Exception:
                     return ToolOutput(
                         content="MCP tool call failed.",
                         is_error=True,
+                        source=source,
                     )
-                return _format_mcp_result(res)
+                output = _format_mcp_result(res)
+                output.source = source
+                return output
 
             pending.append((spec, _invoke))
 

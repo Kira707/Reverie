@@ -12,6 +12,7 @@ import codecs
 import difflib
 import fnmatch
 import io
+import json
 import os
 import re
 import shutil
@@ -30,6 +31,7 @@ _READ_CHUNK_BYTES = 64 * 1024
 _READ_OUTPUT_BYTES = 64 * 1024
 _READ_LINE_BYTES = 16 * 1024
 _LINE_END = re.compile(r"[\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+_PAGE_MARKER = re.compile(r"(?:-{5,}|<!--\s*page\s*(\d+)\s*-->)", re.IGNORECASE)
 _MAX_GLOB_RESULTS = 200
 _SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv"})
 
@@ -44,7 +46,26 @@ def _unified_diff(rel_path: str, before: str, after: str) -> str:
     return "".join(lines)
 
 
-def _scan_read_lines(root: Path, rel: str, start: int, end: int) -> tuple[int, list[str]]:
+def _parsed_original(root: Path, rel: str) -> str | None:
+    try:
+        with open_contained_file(root, ".parsed/catalog.json") as stream:
+            raw = json.load(stream)
+    except (OSError, ValueError):
+        return None
+    documents = raw.get("documents", raw) if isinstance(raw, dict) else None
+    if not isinstance(documents, dict):
+        return None
+    matches = [
+        key for key, entry in documents.items()
+        if isinstance(entry, dict) and entry.get("parsed_path") == rel
+        and (entry.get("parse_status") == "ready" or entry.get("status") == "completed")
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _scan_read_lines(
+    root: Path, rel: str, start: int, end: int, *, track_pages: bool = False,
+) -> tuple[int, list[str], tuple[int, int] | None]:
     decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(), True)
     rows: list[str] = []
     fragments: list[str] = []
@@ -54,9 +75,20 @@ def _scan_read_lines(root: Path, rel: str, start: int, end: int) -> tuple[int, l
     clipped = False
     line_open = False
     budget_exhausted = False
+    marker_candidate = ""
+    page = 1
+    first_page = last_page = None
 
     def consume(segment: str, *, newline: bool) -> None:
         nonlocal line_number, line_bytes, clipped, line_open, output_bytes, budget_exhausted
+        nonlocal marker_candidate, page, first_page, last_page
+        if track_pages and line_number <= end:
+            marker_candidate += segment[:max(0, 129 - len(marker_candidate))]
+            if newline:
+                marker = _PAGE_MARKER.fullmatch(marker_candidate.strip()) if len(marker_candidate) < 129 else None
+                if marker:
+                    page = int(marker[1]) if marker[1] and len(marker[1]) <= 9 else page + 1
+                marker_candidate = ""
         if start <= line_number <= end and not budget_exhausted:
             if segment and not clipped:
                 raw = segment.encode("utf-8")
@@ -74,6 +106,9 @@ def _scan_read_lines(root: Path, rel: str, start: int, end: int) -> tuple[int, l
                 else:
                     rows.append(prefix + "".join(fragments) + marker)
                     output_bytes += row_bytes
+                    if first_page is None:
+                        first_page = page
+                    last_page = page
                 fragments.clear()
                 line_bytes = 0
                 clipped = False
@@ -85,7 +120,7 @@ def _scan_read_lines(root: Path, rel: str, start: int, end: int) -> tuple[int, l
 
     with open_contained_file(root, rel) as source:
         if os.fstat(source.fileno()).st_size == 0:
-            return 0, []
+            return 0, [], None
         while True:
             raw = source.read(_READ_CHUNK_BYTES)
             text = decoder.decode(raw, final=not raw)
@@ -98,7 +133,8 @@ def _scan_read_lines(root: Path, rel: str, start: int, end: int) -> tuple[int, l
                 break
     if line_open:
         consume("", newline=True)
-    return line_number - 1, rows
+    pages = (first_page, last_page) if track_pages and first_page is not None and last_page is not None else None
+    return line_number - 1, rows, pages
 
 
 async def tool_read(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
@@ -109,22 +145,36 @@ async def tool_read(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     if end < start:
         raise ValueError(f"end_line ({end}) must be >= start_line ({start})")
 
-    total, numbered = await asyncio.to_thread(_scan_read_lines, ctx.workspace_root, rel, start, end)
+    parsed = rel.casefold().startswith(".parsed/") and rel.casefold().endswith(".md")
+    original = await asyncio.to_thread(_parsed_original, ctx.workspace_root, rel) if parsed else None
+    source: dict[str, Any] = {"source_kind": "document" if parsed else "workspace", "path": rel}
+    if parsed:
+        source["parsed_path"] = rel
+    if original:
+        source["original_path"] = original
+    total, numbered, pages = await asyncio.to_thread(
+        _scan_read_lines, ctx.workspace_root, rel, start, end,
+        track_pages=bool(original and original.casefold().endswith(".pdf")),
+    )
     if total == 0:
-        return ToolOutput(content=f"[{rel}] (empty file, 0 lines)")
+        return ToolOutput(content=f"[{rel}] (empty file, 0 lines)", source=source)
 
     if start > total:
         return ToolOutput(
             content=f"[{rel}] start_line={start} exceeds total lines ({total}).",
             is_error=True,
+            source=source,
         )
 
     end = start + len(numbered) - 1
+    source.update(start_line=start, end_line=end)
+    if pages:
+        source.update(start_page=pages[0], end_page=pages[1])
     header = f"[{rel} | lines {start}-{end} of {total}]"
     footer = ""
     if end < total:
         footer = f"\n... ({total - end} more lines; call read with start_line={end + 1} to continue)"
-    return ToolOutput(content=f"{header}\n" + "\n".join(numbered) + footer)
+    return ToolOutput(content=f"{header}\n" + "\n".join(numbered) + footer, source=source)
 
 
 async def tool_write(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:

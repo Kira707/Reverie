@@ -425,12 +425,14 @@ async def tool_web_fetch(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     except httpx.HTTPError as exc:
         return ToolOutput(content=f"web_fetch transport error: {exc}", is_error=True)
 
+    source = {"source_kind": "web_fetch", "final_url": final_url}
     if status_code >= 400:
         return ToolOutput(
             content=f"web_fetch received HTTP {status_code} from {final_url}\n\n{body[:1000]}",
             is_error=True,
+            source=source,
         )
-    return ToolOutput(content=f"[URL: {final_url} | HTTP {status_code}]\n\n{body}")
+    return ToolOutput(content=f"[URL: {final_url} | HTTP {status_code}]\n\n{body}", source=source)
 
 
 @dataclass
@@ -799,7 +801,10 @@ def _format_search(
             f"{i}. [Provider: {provider}] **{row.title}**\n   URL: {row.url}\n   {row.snippet}"
             for i, row in enumerate(results, start=1)
         ]
-        return ToolOutput(content="\n\n".join(lines))
+        return ToolOutput(
+            content="\n\n".join(lines),
+            source={"source_kind": "web_search", "provider": provider, "urls": [row.url for row in results]},
+        )
     no_results = "no_results" in diagnostics.values()
     status = "no_results" if no_results else "all_providers_failed"
     message = "No web results found." if no_results else "All web search providers failed."

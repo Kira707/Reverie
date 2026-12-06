@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
 from backend.reverie_runtime.events import (
-    AGENT_ERROR, ASSISTANT_MESSAGE, GOAL_COMPLETION, INTERACTION_CONSUMED, LLM_USAGE, MODE_CHANGED,
+    AGENT_ERROR, ASSISTANT_MESSAGE, CONTEXT_INJECTED, GOAL_COMPLETION, INTERACTION_CONSUMED, LLM_USAGE, MODE_CHANGED,
     PLAN_APPROVED, SESSION_FORKED, SUBAGENT_END, SUBAGENT_START, TOOL_APPROVAL, TOOL_CALL,
     TOOL_RESULT, TURN_START, USER_MESSAGE,
 )
@@ -170,7 +170,7 @@ async def test_goal_report_fallback_and_closure(tmp_path, failure):
     assert events[-1].data["stop_reason"] == "goal_completed"
     assert events[-1].data["outcome"] == "completed"
     assert next(ev.data["content"] for ev in reversed(events) if ev.type == ASSISTANT_MESSAGE) == (
-        "Goal completed: Verified result\n\nEvidence:\n- test passed"
+        "Goal completion submitted: Verified result\n\nEvidence:\n- test passed"
     )
     assert next(ev for ev in events if ev.type == TOOL_RESULT and ev.data["tool_call_id"] == "skip").data[
         "error_kind"
@@ -220,6 +220,29 @@ async def test_dynamic_mode_replaces_plan_hooks_and_plan_approval_is_epoch_local
     assert {event.data["mode_epoch_id"] for event in resumed if event.type == LLM_USAGE} == {
         initial, plan_again,
     }
+
+
+async def test_plan_approval_appends_current_scope_and_defers_batch_siblings(tmp_path):
+    plan = call("submit_plan", "plan", title="Update report", steps=["Write the approved report"])
+    model = ScriptedModel(
+        batch(plan, call("write", "early-write", path="early.txt", content="Proposed")),
+        batch(call("write", "approved-write", path="report.txt", content="Approved report")),
+        LLMResult(content="Report written."),
+    )
+    ctx = runtime(tmp_path, model, execution_mode="plan")
+    drafted = [event async for event in run_turn(ctx, "Review my report plan")]
+    resumed = [event async for event in resume_turn(replace(ctx, metadata={}), "plan", True)]
+    draft = next(event for event in drafted if event.type == CONTEXT_INJECTED)
+    approved = next(event for event in resumed if event.type == CONTEXT_INJECTED)
+    assert draft.data["plan_phase"] == "plan_drafting"
+    assert approved.data["plan_phase"] == "plan_approved"
+    assert approved.data["mode_epoch_id"] == draft.data["mode_epoch_id"]
+    assert "Write the approved report" in approved.data["content"]
+    assert "supersede earlier mode instructions" in model.requests[1][0][-1]["content"]
+    assert model.requests[1][0][0] == model.requests[0][0][0]
+    assert model.requests[1][1] == model.requests[0][1]
+    assert not (tmp_path / "early.txt").exists()
+    assert (tmp_path / "report.txt").read_text() == "Approved report"
 
 
 async def test_next_goal_turn_starts_without_prior_completion_or_cost(tmp_path):

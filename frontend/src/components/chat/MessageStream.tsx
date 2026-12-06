@@ -334,7 +334,7 @@ export function TurnView({
       ))}
 
       {/* Subtle Context Injection Notices (borderless) */}
-      {turn.injections.map((inj) => (
+      {turn.injections.filter((inj) => inj.source !== 'mode' && inj.source !== 'goal').map((inj) => (
         <div
           key={inj.seq}
           className="flex items-center gap-1.5 py-0.5 text-[12px]"
@@ -510,7 +510,7 @@ export function TurnView({
             className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px]"
             style={{
               backgroundColor: 'var(--accent-amber-soft)',
-              color: 'var(--accent-amber-solid)',
+              color: 'var(--fg-amber)',
             }}
           >
             <AlertTriangle size={12} />
@@ -538,6 +538,9 @@ export function TurnView({
           >
             <PauseCircle size={14} />
             <span>{intr.message}</span>
+            {intr.message === '已手动停止生成' && turn.steps.some((step) => step.content) && (
+              <span className="text-[var(--fg-secondary)]">应你的要求结束本轮，已保留生成的内容。</span>
+            )}
           </div>
         ))}
 

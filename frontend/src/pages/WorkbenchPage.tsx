@@ -76,7 +76,7 @@ export function WorkbenchPage() {
             ? activeSessionDetail.model_overrides_json.model
             : undefined),
         initialGoalProgress: activeSessionDetail?.goal_progress ?? null,
-        sessionStatus: isStreaming ? 'running' : activeSessionDetail?.status,
+        sessionStatus: isStreaming ? 'running' : sessionStatus?.status ?? activeSessionDetail?.status,
         pendingInteraction: sessionStatus?.pending_interaction ?? null,
       }),
     [
@@ -84,6 +84,7 @@ export function WorkbenchPage() {
       sessionStatus?.context_window,
       sessionStatus?.context.limit_tokens,
       sessionStatus?.pending_interaction,
+      sessionStatus?.status,
       activeSessionDetail?.model_id,
       activeSessionDetail?.model_overrides_json,
       activeSessionDetail?.goal_progress,
@@ -154,29 +155,35 @@ export function WorkbenchPage() {
   }, [authUserId]);
 
   useEffect(() => {
-    void (async () => {
-      await fetchProjectTree(routeProjectId ?? null);
-      if (routeSessionId) {
-        if (useSessionStore.getState().activeSessionId !== routeSessionId) {
-          await selectSession(routeSessionId);
-        }
-      } else if (useSessionStore.getState().activeSessionId !== null) {
-        enterWelcomeMode();
+    if (routeSessionId) {
+      if (useSessionStore.getState().activeSessionId !== routeSessionId) {
+        void selectSession(routeSessionId);
       }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [routeProjectId, routeSessionId]);
+    } else if (useSessionStore.getState().activeSessionId !== null) {
+      enterWelcomeMode();
+    }
+  }, [routeSessionId, enterWelcomeMode, selectSession]);
 
   useEffect(() => {
-    if (activeSessionId && routeSessionId !== activeSessionId) {
+    const { projectTree: knownProjects } = useProjectStore.getState();
+    if (!knownProjects.length || (routeProjectId && !knownProjects.some((p) => p.id === routeProjectId))) {
+      void fetchProjectTree(routeProjectId ?? null);
+    }
+  }, [authUserId, routeProjectId, fetchProjectTree]);
+
+  useEffect(() => {
+    if (activeSessionId && routeSessionId !== activeSessionId &&
+        useSessionStore.getState().activeSessionId === activeSessionId) {
       const targetProj =
-        activeSessionDetail?.project_id ?? activeProjectId ?? projectTree[0]?.id;
+        projectTree.find((p) => p.sessions.some((s) => s.id === activeSessionId))?.id ??
+        (activeSessionDetail?.id === activeSessionId ? activeSessionDetail.project_id : activeProjectId);
       if (targetProj) {
         navigate(`/workbench/${targetProj}/${activeSessionId}`, { replace: true });
       }
     }
   }, [
     activeSessionId,
+    activeSessionDetail?.id,
     activeSessionDetail?.project_id,
     activeProjectId,
     projectTree,
@@ -208,13 +215,12 @@ export function WorkbenchPage() {
   };
 
   const handleCreateSessionInProject = async (projectId: string) => {
-    selectProject(projectId);
-    const created = await createSession({
-      project_id: projectId,
-      title: '新会话',
-      mode: 'standard',
-    });
-    navigate(`/workbench/${projectId}/${created.id}`);
+    try {
+      const created = await createSession({ project_id: projectId, title: '新会话', mode: 'standard' });
+      navigate(`/workbench/${created.project_id}/${created.id}`);
+    } catch (err) {
+      useUiStore.getState().showToast(err instanceof Error ? err.message : '创建会话失败', 'error');
+    }
   };
 
   const handlePlanRequestModify = (
@@ -232,7 +238,7 @@ export function WorkbenchPage() {
   };
 
   const activeProject =
-    projectTree.find((p) => p.id === (activeSessionDetail?.project_id ?? activeProjectId)) ??
+    projectTree.find((p) => p.id === (routeProjectId ?? activeSessionDetail?.project_id ?? activeProjectId)) ??
     projectTree.find((p) => p.is_default) ??
     projectTree[0] ??
     null;
@@ -278,7 +284,7 @@ export function WorkbenchPage() {
         }
         centerPane={
           <div
-            className="relative flex h-full flex-col overflow-hidden"
+            className="relative flex h-full flex-col overflow-clip"
             onMouseDown={handleCenterInteract}
             onKeyDown={handleCenterInteract}
           >
@@ -330,6 +336,7 @@ export function WorkbenchPage() {
             <Composer
               projectId={activeProject?.id ?? null}
               waterline={projected.waterline}
+              collaborationStatus={projected.collaborationStatus}
             />
           </div>
         }

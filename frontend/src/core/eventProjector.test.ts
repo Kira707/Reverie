@@ -209,6 +209,7 @@ describe('eventProjector (pure deterministic projection)', () => {
     expect(pendingPlan.pendingApprovalItem?.planProposal?.title).toBe('Benchmark Pipeline');
     expect(pendingPlan.pendingApprovalItem?.planProposal?.steps).toEqual(['Index corpus', 'Run eval']);
     expect(pendingPlan.planApproved).toBe(false);
+    expect(pendingPlan.collaborationStatus).toBe('awaiting_plan');
 
     const completed = projectSessionUiState([
       ...events,
@@ -465,5 +466,17 @@ describe('eventProjector (pure deterministic projection)', () => {
     expect(resolved.turns[0]?.questionItems[0]?.status).toBe('answered');
     expect(resolved.turns[0]?.truncated).toBe(true);
     expect(resolved.turns[0]?.finishReason).toBe('length');
+  });
+
+  it('shows the current Plan epoch and distinguishes a blocked turn from review', () => {
+    const draft = ev(1, 'turn/start', { turn_id: 'one', mode: 'plan', mode_epoch_id: 'epoch-1' });
+    const approval = ev(2, 'plan/approved', { mode_epoch_id: 'epoch-1', plan_phase: 'plan_approved' });
+    expect(projectSessionUiState([draft]).collaborationStatus).toBe('drafting_plan');
+    expect(projectSessionUiState([draft, approval]).collaborationStatus).toBe('executing_plan');
+
+    const next = ev(3, 'turn/start', { turn_id: 'two', mode: 'plan', mode_epoch_id: 'epoch-2' });
+    expect(projectSessionUiState([draft, approval, next]).planPhase).toBe('plan_drafting');
+    const blocked = ev(4, 'turn/end', { turn_id: 'two', outcome: 'blocked', stop_reason: 'quota_exceeded' });
+    expect(projectSessionUiState([draft, approval, next, blocked]).collaborationStatus).toBe('blocked');
   });
 });
