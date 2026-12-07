@@ -37,7 +37,7 @@
           },
           {
             "kind": "blocked_external",
-            "ms": 11250,
+            "ms": 10578,
             "step": "全新上下文登录",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -604,7 +604,7 @@
         "warnings": [
           {
             "kind": "warning",
-            "ms": 21641,
+            "ms": 22047,
             "step": "A/L 草稿几何",
             "path": "/workbench/{id}/{id}",
             "status": null,
@@ -613,7 +613,7 @@
           },
           {
             "kind": "warning",
-            "ms": 24422,
+            "ms": 24969,
             "step": "A/D 草稿几何",
             "path": "/workbench/{id}/{id}",
             "status": null,
@@ -624,21 +624,21 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2125,
+            "ms": 2156,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
           },
           {
             "kind": "blocked_external",
-            "ms": 21641,
+            "ms": 22047,
             "step": "A/L 草稿几何",
             "host": "fonts.googleapis.com",
             "resource": "xhr"
           },
           {
             "kind": "blocked_external",
-            "ms": 24406,
+            "ms": 24969,
             "step": "A/D 草稿几何",
             "host": "fonts.googleapis.com",
             "resource": "xhr"
@@ -712,14 +712,14 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2141,
+            "ms": 2125,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
           },
           {
             "kind": "blocked_external",
-            "ms": 35594,
+            "ms": 32203,
             "step": "切换会话与加载历史",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -729,7 +729,7 @@
         "reload_cancelled": [
           {
             "kind": "request_failed",
-            "ms": 35563,
+            "ms": 32187,
             "step": "切换会话与加载历史",
             "path": "/api/events",
             "method": "GET",
@@ -770,7 +770,7 @@
       "iframe_requests": [
         {
           "kind": "response",
-          "ms": 16953,
+          "ms": 17516,
           "step": "上传 PDF 和双分页",
           "path": "/api/projects/{id}/files/raw",
           "method": "GET",
@@ -797,7 +797,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2125,
+            "ms": 2219,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -927,7 +927,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2125,
+            "ms": 2156,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -984,19 +984,19 @@
             "drift": 0,
             "anchor_present": true,
             "anchor": "第01段。",
-            "observed_ms": 409
+            "observed_ms": 402
           },
           "returned": {
-            "height": 2270,
+            "height": 2328,
             "visible": 700,
-            "top": 1570,
+            "top": 1628,
             "bottom": 0
           },
           "tree": [
             0,
             0
           ],
-          "back_ms": 5,
+          "back_ms": 16,
           "back_clicks": 1,
           "follow_deadline_ms": 1800,
           "scroll_action": {
@@ -1019,153 +1019,65 @@
               "length": 1148
             },
             "after": {
-              "height": 1807,
+              "height": 1890,
               "visible": 700,
               "top": 107,
-              "length": 1468
+              "length": 1548
             },
-            "batches": 4,
+            "batches": 5,
+            "drift": 0,
+            "anchor_present": true,
+            "anchor": "第01段。",
+            "observed_ms": 418
+          },
+          "returned": {
+            "height": 1981,
+            "visible": 700,
+            "top": 1281,
+            "bottom": 0
+          },
+          "tree": [
+            0,
+            0
+          ],
+          "back_ms": 16,
+          "back_clicks": 1,
+          "follow_deadline_ms": 1800,
+          "scroll_action": {
+            "from": 727,
+            "to": 107
+          }
+        },
+        {
+          "follow": {
+            "height": 1427,
+            "visible": 700,
+            "top": 727,
+            "bottom": 0
+          },
+          "detached": {
+            "before": {
+              "height": 1427,
+              "visible": 700,
+              "top": 107,
+              "length": 1148
+            },
+            "after": {
+              "height": 1890,
+              "visible": 700,
+              "top": 107,
+              "length": 1548
+            },
+            "batches": 5,
             "drift": 0,
             "anchor_present": true,
             "anchor": "第01段。",
             "observed_ms": 414
           },
           "returned": {
-            "height": 1890,
+            "height": 1981,
             "visible": 700,
-            "top": 1190,
-            "bottom": 0
-          },
-          "tree": [
-            0,
-            0
-          ],
-          "back_ms": 14,
-          "back_clicks": 1,
-          "follow_deadline_ms": 1800,
-          "scroll_action": {
-            "from": 727,
-            "to": 107
-          }
-        },
-        {
-          "follow": {
-            "height": 1427,
-            "visible": 700,
-            "top": 727,
-            "bottom": 0
-          },
-          "detached": {
-            "before": {
-              "height": 1427,
-              "visible": 700,
-              "top": 107,
-              "length": 1148
-            },
-            "after": {
-              "height": 1807,
-              "visible": 700,
-              "top": 107,
-              "length": 1468
-            },
-            "batches": 4,
-            "drift": 0,
-            "anchor_present": true,
-            "anchor": "第01段。",
-            "observed_ms": 408
-          },
-          "returned": {
-            "height": 1890,
-            "visible": 700,
-            "top": 1190,
-            "bottom": 0
-          },
-          "tree": [
-            0,
-            0
-          ],
-          "back_ms": 7,
-          "back_clicks": 1,
-          "follow_deadline_ms": 1800,
-          "scroll_action": {
-            "from": 727,
-            "to": 107
-          }
-        },
-        {
-          "follow": {
-            "height": 1427,
-            "visible": 700,
-            "top": 727,
-            "bottom": 0
-          },
-          "detached": {
-            "before": {
-              "height": 1427,
-              "visible": 700,
-              "top": 107,
-              "length": 1148
-            },
-            "after": {
-              "height": 1807,
-              "visible": 700,
-              "top": 107,
-              "length": 1468
-            },
-            "batches": 4,
-            "drift": 0,
-            "anchor_present": true,
-            "anchor": "第01段。",
-            "observed_ms": 408
-          },
-          "returned": {
-            "height": 1890,
-            "visible": 700,
-            "top": 1190,
-            "bottom": 0
-          },
-          "tree": [
-            0,
-            0
-          ],
-          "back_ms": 7,
-          "back_clicks": 1,
-          "follow_deadline_ms": 1800,
-          "scroll_action": {
-            "from": 727,
-            "to": 107
-          }
-        },
-        {
-          "follow": {
-            "height": 1427,
-            "visible": 700,
-            "top": 727,
-            "bottom": 0
-          },
-          "detached": {
-            "before": {
-              "height": 1427,
-              "visible": 700,
-              "top": 107,
-              "length": 1148
-            },
-            "after": {
-              "height": 1807,
-              "visible": 700,
-              "top": 107,
-              "length": 1468
-            },
-            "batches": 4,
-            "drift": 0,
-            "anchor_present": true,
-            "anchor": "第01段。",
-            "observed_ms": 400
-          },
-          "returned": {
-            "height": 1890,
-            "visible": 700,
-            "top": 1190,
+            "top": 1281,
             "bottom": 0
           },
           "tree": [
@@ -1179,20 +1091,108 @@
             "from": 727,
             "to": 107
           }
+        },
+        {
+          "follow": {
+            "height": 1427,
+            "visible": 700,
+            "top": 727,
+            "bottom": 0
+          },
+          "detached": {
+            "before": {
+              "height": 1427,
+              "visible": 700,
+              "top": 107,
+              "length": 1148
+            },
+            "after": {
+              "height": 1890,
+              "visible": 700,
+              "top": 107,
+              "length": 1548
+            },
+            "batches": 5,
+            "drift": 0,
+            "anchor_present": true,
+            "anchor": "第01段。",
+            "observed_ms": 407
+          },
+          "returned": {
+            "height": 1890,
+            "visible": 700,
+            "top": 1190,
+            "bottom": 0
+          },
+          "tree": [
+            0,
+            0
+          ],
+          "back_ms": 8,
+          "back_clicks": 1,
+          "follow_deadline_ms": 1800,
+          "scroll_action": {
+            "from": 727,
+            "to": 107
+          }
+        },
+        {
+          "follow": {
+            "height": 1427,
+            "visible": 700,
+            "top": 727,
+            "bottom": 0
+          },
+          "detached": {
+            "before": {
+              "height": 1427,
+              "visible": 700,
+              "top": 107,
+              "length": 1148
+            },
+            "after": {
+              "height": 1807,
+              "visible": 700,
+              "top": 107,
+              "length": 1468
+            },
+            "batches": 4,
+            "drift": 0,
+            "anchor_present": true,
+            "anchor": "第01段。",
+            "observed_ms": 413
+          },
+          "returned": {
+            "height": 1890,
+            "visible": 700,
+            "top": 1190,
+            "bottom": 0
+          },
+          "tree": [
+            0,
+            0
+          ],
+          "back_ms": 19,
+          "back_clicks": 1,
+          "follow_deadline_ms": 1800,
+          "scroll_action": {
+            "from": 727,
+            "to": 107
+          }
         }
       ],
       "resume_timing": {
         "samples_ms": [
-          5,
-          14,
-          7,
-          7,
-          6
+          16,
+          16,
+          6,
+          8,
+          19
         ],
-        "median_ms": 7,
-        "max_ms": 14
+        "median_ms": 16,
+        "max_ms": 19
       },
-      "headline": "回读时锚点最大位移 0.0 px；返回距底最大 0 px；达到阈值的中位 7 ms",
+      "headline": "回读时锚点最大位移 0.0 px；返回距底最大 0 px；达到阈值的中位 16 ms",
       "network": {
         "expected": [],
         "unexpected": [],
@@ -1201,7 +1201,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2110,
+            "ms": 2141,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -1446,7 +1446,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2141,
+            "ms": 2157,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -1493,7 +1493,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2110,
+            "ms": 2125,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -1660,7 +1660,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2235,
+            "ms": 2312,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -1774,7 +1774,7 @@
         "requests": [
           {
             "kind": "response",
-            "ms": 20406,
+            "ms": 20937,
             "step": "edit 待批初帧和批准结果",
             "path": "/api/sessions/{id}/interactions/{id}/resolve",
             "method": "POST",
@@ -1789,7 +1789,7 @@
         "requests": [
           {
             "kind": "response",
-            "ms": 22328,
+            "ms": 22953,
             "step": "独立空项目拒绝 write",
             "path": "/api/sessions/{id}/interactions/{id}/resolve",
             "method": "POST",
@@ -1797,7 +1797,7 @@
           }
         ],
         "file_exists": false,
-        "terminal_feedback": "write\nproposed.txt\n等待审批 652ms\n调用参数\n{\n  \"path\": \"proposed.txt\",\n  \"content\": \"待核准记录\\n\"\n}\n执行错误\nUser denied execution of 'write': 保留空白工作区"
+        "terminal_feedback": "write\nproposed.txt\n等待审批 614ms\n调用参数\n{\n  \"path\": \"proposed.txt\",\n  \"content\": \"待核准记录\\n\"\n}\n执行错误\nUser denied execution of 'write': 保留空白工作区"
       },
       "headline": "初帧决定按钮命中 2/2；结构化 Diff 1；拒绝框回车请求 0 次",
       "network": {
@@ -1808,7 +1808,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2125,
+            "ms": 2140,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -1865,7 +1865,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2109,
+            "ms": 2141,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -1903,29 +1903,14 @@
       "interruptions": [
         {
           "interrupt_status": 200,
-          "restored_ms": 122,
-          "sample_offsets_ms": [
-            187.0,
-            906.0
-          ],
-          "text_lengths": [
-            314,
-            314
-          ],
-          "unchanged": true,
-          "user_requested_visible": false,
-          "human_reason": true
-        },
-        {
-          "interrupt_status": 200,
-          "restored_ms": 100,
+          "restored_ms": 126,
           "sample_offsets_ms": [
             188.0,
             906.0
           ],
           "text_lengths": [
-            236,
-            236
+            706,
+            706
           ],
           "unchanged": true,
           "user_requested_visible": false,
@@ -1933,22 +1918,7 @@
         },
         {
           "interrupt_status": 200,
-          "restored_ms": 118,
-          "sample_offsets_ms": [
-            188.0,
-            906.0
-          ],
-          "text_lengths": [
-            236,
-            236
-          ],
-          "unchanged": true,
-          "user_requested_visible": false,
-          "human_reason": true
-        },
-        {
-          "interrupt_status": 200,
-          "restored_ms": 104,
+          "restored_ms": 121,
           "sample_offsets_ms": [
             188.0,
             907.0
@@ -1963,7 +1933,7 @@
         },
         {
           "interrupt_status": 200,
-          "restored_ms": 113,
+          "restored_ms": 122,
           "sample_offsets_ms": [
             187.0,
             906.0
@@ -1975,20 +1945,50 @@
           "unchanged": true,
           "user_requested_visible": false,
           "human_reason": true
+        },
+        {
+          "interrupt_status": 200,
+          "restored_ms": 147,
+          "sample_offsets_ms": [
+            188.0,
+            906.0
+          ],
+          "text_lengths": [
+            549,
+            549
+          ],
+          "unchanged": true,
+          "user_requested_visible": false,
+          "human_reason": true
+        },
+        {
+          "interrupt_status": 200,
+          "restored_ms": 142,
+          "sample_offsets_ms": [
+            188.0,
+            891.0
+          ],
+          "text_lengths": [
+            236,
+            236
+          ],
+          "unchanged": true,
+          "user_requested_visible": false,
+          "human_reason": true
         }
       ],
       "stop_timing": {
         "samples_ms": [
+          126,
+          121,
           122,
-          100,
-          118,
-          104,
-          113
+          147,
+          142
         ],
-        "median_ms": 113,
-        "max_ms": 122
+        "median_ms": 126,
+        "max_ms": 147
       },
-      "headline": "停止到发送中位 113 ms，最大 122 ms；0/5 次显示 user_requested",
+      "headline": "停止到发送中位 126 ms，最大 147 ms；0/5 次显示 user_requested",
       "network": {
         "expected": [],
         "unexpected": [],
@@ -1997,7 +1997,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2141,
+            "ms": 2125,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -2088,7 +2088,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2250,
+            "ms": 2141,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -2136,7 +2136,7 @@
         "used": 29000,
         "limit": 128000,
         "threshold": "自动压缩阈值\n102K tokens",
-        "before_opening_pct": "2%",
+        "before_opening_pct": "23%",
         "api_used": 29000,
         "api_limit": 128000
       },
@@ -2219,7 +2219,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2125,
+            "ms": 2140,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -2267,14 +2267,14 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2141,
+            "ms": 2172,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
           },
           {
             "kind": "blocked_external",
-            "ms": 25985,
+            "ms": 23625,
             "step": "核对技能开关响应、刷新及恢复",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -2284,7 +2284,7 @@
         "reload_cancelled": [
           {
             "kind": "request_failed",
-            "ms": 22813,
+            "ms": 23609,
             "step": "核对技能开关响应、刷新及恢复",
             "path": "/api/events",
             "method": "GET",
@@ -2295,7 +2295,7 @@
           },
           {
             "kind": "request_failed",
-            "ms": 22813,
+            "ms": 23609,
             "step": "核对技能开关响应、刷新及恢复",
             "path": "/api/extensions",
             "method": "GET",
@@ -2358,7 +2358,7 @@
               "inside": true,
               "visible": true,
               "outline": "none 3px rgb(22, 24, 29)",
-              "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
+              "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(59, 108, 246, 0.004) 0px 0px 0px 0.037647px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
               "x": 529.125,
               "y": 463.625,
               "w": 381.75,
@@ -2410,7 +2410,7 @@
               "inside": true,
               "visible": true,
               "outline": "none 3px rgb(22, 24, 29)",
-              "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
+              "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(59, 108, 246, 0.01) 0px 0px 0px 0.078216px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
               "x": 529.125,
               "y": 387.75,
               "w": 381.75,
@@ -2423,7 +2423,7 @@
               "inside": true,
               "visible": true,
               "outline": "none 3px rgb(22, 24, 29)",
-              "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
+              "shadow": "rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(0, 0, 0, 0) 0px 0px 0px 0px, rgba(59, 108, 246, 0.008) 0px 0px 0px 0.051726px, rgba(0, 0, 0, 0) 0px 0px 0px 0px",
               "x": 529.125,
               "y": 463.625,
               "w": 381.75,
@@ -2989,7 +2989,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2141,
+            "ms": 2157,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -3046,7 +3046,7 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 26203,
+            "ms": 20656,
             "step": "独立无注入会话控制台与网络",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
@@ -3060,7 +3060,7 @@
         "expected": [
           {
             "kind": "http",
-            "ms": 19156,
+            "ms": 13281,
             "step": "一次性 503 项目创建与重试",
             "path": "/api/projects",
             "method": "POST",
@@ -3074,7 +3074,7 @@
           {
             "console": {
               "kind": "console_error",
-              "ms": 19156,
+              "ms": 13297,
               "step": "一次性 503 项目创建与重试",
               "path": "/api/projects",
               "status": 503,
@@ -3083,7 +3083,7 @@
             },
             "request": {
               "kind": "http",
-              "ms": 19156,
+              "ms": 13281,
               "step": "一次性 503 项目创建与重试",
               "path": "/api/projects",
               "method": "POST",
@@ -3097,14 +3097,14 @@
         "blocked_external": [
           {
             "kind": "blocked_external",
-            "ms": 2172,
+            "ms": 2141,
             "step": "setup",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"
           },
           {
             "kind": "blocked_external",
-            "ms": 26203,
+            "ms": 20656,
             "step": "独立无注入会话控制台与网络",
             "host": "fonts.googleapis.com",
             "resource": "stylesheet"

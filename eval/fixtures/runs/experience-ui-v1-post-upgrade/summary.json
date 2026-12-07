@@ -1,16 +1,16 @@
 {
   "benchmark": "experience-ui-v1",
   "arm": "post-upgrade-ui",
-  "created_at": "2026-12-07T08:41:34.979073+00:00",
+  "created_at": "2026-12-07T09:12:05.028617+00:00",
   "environment": {
     "os": "Windows 10 (AMD64)",
     "python": "3.12.11",
     "playwright": "1.65.2",
-    "backend_commit": "7faf733f5ed754629ba377bba09ed21112a2ad99",
+    "backend_commit": "c37ae0af12dd3fe49592a7b96c5b7750d3fad9e9",
     "frontend_assets_sha256": {
-      "index.html": "3043028d382b05dbcefc8a9adb488a7044cdb01e3c6f27dae9742cf989ba21f1",
+      "index.html": "ed721776d430266b11916061925fc0662dbf27fa57646a347ac47494a16c173c",
       "assets/index-BumWxyez.css": "855886fdd773eb33d33cec7e93b452ce1cd0e5c84a84020b92fad5184b3ff5a1",
-      "assets/index-vnqViKxM.js": "cfcac28cfb7388e6505b374840b93b81aa26dbc4b8d7eb3f2a42c5bb452bbc9f"
+      "assets/index-C1CsunaV.js": "5a08f9a4d5b21c41372f6316bbdc52b7703fd1c966a85bf7447a9c93b77abf12"
     },
     "locale": "zh-CN",
     "device_pixel_ratio": 1,
