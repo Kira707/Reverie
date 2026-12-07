@@ -361,7 +361,7 @@ def main():
             p.error("Arm does not match the run")
         asyncio.run(run(args, credentials, cases, out))
     except (HarnessError, PlaywrightError) as exc:
-        print("评测环境阻塞", redact(str(exc),keys), file=sys.stderr)
+        print("评测环境阻塞", redact(str(exc), credentials.keys), file=sys.stderr)
         return 2
     finally:
         lock.unlink()

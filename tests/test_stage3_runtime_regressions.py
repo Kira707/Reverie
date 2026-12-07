@@ -335,8 +335,12 @@ async def test_goal_ignores_empty_memory_and_unbound_results_but_accepts_negativ
         "--version", "-v", "-V", "-h", "--help", "--showConfig", "--showconfig",
         "--init", "--all", "--listFilesOnly",
     )),
-    *(("app.py", ["pytest", flag], False) for flag in ("--help", "--collect-only", "--markers", "--fixtures", "--co")),
+    *(("app.py", ["pytest", flag], False) for flag in (
+        "--help", "--collect-only", "--markers", "--fixtures", "--fixtures-per-test", "--setup-plan", "--co",
+    )),
     ("app.ts", ["npx", "tsc", "-v"], False),
+    ("app.ts", ["vitest", "list"], False),
+    ("app.ts", ["npx", "vitest", "list"], False),
     ("app.ts", ["tsc", "--noEmit"], True),
     ("app.ts", ["tsc", "-p", "tsconfig.json", "--noEmit"], True),
     ("app.ts", ["npx", "tsc", "--noEmit"], True),

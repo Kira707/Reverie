@@ -8,6 +8,7 @@ import { WorkspaceInstructionCapsule } from '@/components/chat/WorkspaceInstruct
 import { EdgeAuraOverlay } from '@/components/layout/EdgeAuraOverlay';
 import { ThreePaneShell } from '@/components/layout/ThreePaneShell';
 import { RightSidebar } from '@/components/right/RightSidebar';
+import { FilePreviewRequest } from '@/components/right/filePreviewRequest';
 import { NewProjectModal } from '@/components/settings/NewProjectModal';
 import { SystemSettingsModal } from '@/components/settings/SystemSettingsModal';
 import { MemoryProposalCard, useMemory } from '@/components/settings/MemoryPanel';
@@ -23,6 +24,7 @@ import type { EdgeAuraState } from '@/types/ui';
 
 export function WorkbenchPage() {
   const navigate = useNavigate();
+  const [previewRequest] = useState(() => new FilePreviewRequest());
   const requestedSession = useRef<{ id: string } | null>(null);
   const { projectId: routeProjectId, sessionId: routeSessionId } = useParams<{
     projectId?: string;
@@ -294,9 +296,10 @@ export function WorkbenchPage() {
   const workspaceProjectId = routeProjectId ?? activeProject?.id ?? null;
   const handleOpenFilePreview = useCallback(
     (path: string, start?: number, end?: number) => {
+      previewRequest.cancelTransfer();
       openFileTab(path, start, end, workspaceProjectId);
     },
-    [openFileTab, workspaceProjectId],
+    [openFileTab, previewRequest, workspaceProjectId],
   );
   const memory = useMemory(workspaceProjectId, memoryRevision);
   const memoryEnabled = useAuthStore((s) => s.user?.preferences?.memory_enabled ?? true);
@@ -417,6 +420,7 @@ export function WorkbenchPage() {
             projectName={activeProject?.name ?? 'Reverie'}
             sessionId={activeSessionId}
             contextRevision={memoryRevision}
+            previewRequest={previewRequest}
           />
         }
       />

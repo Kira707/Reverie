@@ -30,7 +30,8 @@ _OBSERVATION_TOOLS = {
 }
 _INFO_FLAGS = {
     "--help", "--version", "--list", "--listtests", "--list-tests", "--showconfig", "--init",
-    "--all", "--listfilesonly", "--collect-only", "--markers", "--fixtures", "--co",
+    "--all", "--listfilesonly", "--collect-only", "--markers", "--fixtures", "--fixtures-per-test",
+    "--setup-plan", "--setup-only", "--setup-show", "--co",
 }
 _SHORT_VERSION_PROGRAMS = {"tsc", "vite", "vitest", "jest"}
 
@@ -66,6 +67,7 @@ def _entrypoint(argv: list[str]) -> set[str]:
     if (any(arg.partition("=")[0].lower() in _INFO_FLAGS or arg in {"-h", "-V"}
             for arg in args)
         or args[:1] in (["version"], ["help"])
+        or (program == "vitest" and args[:1] == ["list"])
         or (program in _SHORT_VERSION_PROGRAMS and "-v" in args)):
         return set()
     if program in {"npx", "uvx", "pnpx"} or (

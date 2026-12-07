@@ -23,6 +23,7 @@ interface RightSidebarProps {
   projectName: string;
   sessionId: string | null;
   contextRevision?: number;
+  previewRequest?: FilePreviewRequest;
 }
 
 const FALLBACK_SCOPE = '__default__';
@@ -38,6 +39,7 @@ export function RightSidebar({
   projectName,
   sessionId,
   contextRevision,
+  previewRequest: externalPreviewRequest,
 }: RightSidebarProps) {
   const {
     rightTabsByProject,
@@ -59,7 +61,8 @@ export function RightSidebar({
   );
   const activeRightTabId = activeRightTabIdByProject[scope] ?? null;
 
-  const [previewRequest] = useState(() => new FilePreviewRequest());
+  const [fallbackPreviewRequest] = useState(() => new FilePreviewRequest());
+  const previewRequest = externalPreviewRequest ?? fallbackPreviewRequest;
   const [pathHint, setPathHint] = useState<{ value: string; top: number; scope: string } | null>(null);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dropIndicator, setDropIndicator] = useState<{

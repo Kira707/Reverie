@@ -73,4 +73,24 @@ describe('workspace preview requests', () => {
     await expect(getSessionStatusApi('session', new AbortController().signal)).resolves.toEqual(status);
     expect(fetch).toHaveBeenCalledWith('/api/sessions/session/status', expect.any(Object));
   });
+
+  it('aborts an in-flight preview when a shared workbench citation click opens another file', async () => {
+    const aborted: string[] = [];
+    const fetch = vi.fn((url: string, options: RequestInit) => new Promise<Response>((_, reject) => {
+      options.signal!.addEventListener('abort', () => {
+        aborted.push(url);
+        reject(options.signal!.reason);
+      }, { once: true });
+    }));
+    vi.stubGlobal('fetch', fetch);
+    const shared = new FilePreviewRequest();
+    const current = shared.begin();
+    const pending = previewProjectFileApi('proj', 'old.py', false, undefined, current.signal).catch(isAbortError);
+
+    // Simulates WorkbenchPage.handleOpenFilePreview cancelling the active transfer before openFileTab()
+    shared.cancelTransfer();
+    await expect(pending).resolves.toBe(true);
+    expect(current.signal.aborted).toBe(true);
+    expect(aborted).toEqual(['/api/projects/proj/files/preview?path=old.py']);
+  });
 });

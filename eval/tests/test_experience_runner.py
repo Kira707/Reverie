@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -84,6 +85,38 @@ def test_provider_credentials_reject_untrusted_endpoint_before_environment_looku
     monkeypatch.setattr(experience_runner, "os", SimpleNamespace(environ=Environment()))
     with pytest.raises(ValueError, match="(Unsupported|require HTTPS)"):
         experience_runner.load_keys(endpoint)
+
+
+def test_main_redacts_harness_error_and_exits_2(monkeypatch, tmp_path, capsys):
+    build = tmp_path / "ui"
+    build.mkdir()
+    (build / "index.html").write_text("<!doctype html>", encoding="utf-8")
+    out = tmp_path / "out"
+    out.mkdir()
+    secret = "sk-deepseek-unit-test-secret"
+
+    monkeypatch.setattr(experience_runner, "contained_path", lambda _root, _name: out)
+    monkeypatch.setattr(experience_runner, "build_identity", lambda: "deadbeef")
+    monkeypatch.setattr(experience_runner, "tree_digest", lambda _path: "0" * 64)
+    monkeypatch.setattr(experience_runner, "load_keys", lambda *_args, **_kwargs: experience_runner.ProviderCredentials(
+        endpoint="https://api.deepseek.com", keys=(secret,),
+    ))
+
+    async def fail_run(*_args, **_kwargs):
+        raise experience_runner.HarnessError(f"upstream failed with {secret}")
+
+    monkeypatch.setattr(experience_runner, "run", fail_run)
+    monkeypatch.setattr(sys, "argv", [
+        "experience_runner", "--cases", "RV-01", "--arm", "post-upgrade",
+        "--run-name", "cli-error-test", "--local-sandbox", "--build", str(build),
+    ])
+
+    assert experience_runner.main() == 2
+    stderr = capsys.readouterr().err
+    assert "评测环境阻塞" in stderr
+    assert "[REDACTED]" in stderr
+    assert secret not in stderr
+    assert not (out / "run.lock").exists()
 
 
 @pytest.mark.parametrize("items,passed", [
