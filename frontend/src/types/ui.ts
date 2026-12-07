@@ -25,7 +25,7 @@ export type ReasoningEffort = 'low' | 'medium' | 'high';
 export type EdgeAuraState = 'none' | 'awaiting_approval' | 'error' | 'goal_completed';
 export type SettingsSection = 'general' | 'agent' | 'memory' | 'providers' | 'account';
 
-export type RightPaneTabKind = 'file' | 'extensions' | 'trace' | 'launcher';
+export type RightPaneTabKind = 'file' | 'workspace' | 'extensions' | 'trace' | 'launcher';
 
 export interface RightPaneTab {
   id: string;
@@ -165,6 +165,13 @@ export interface TurnInterruptNotice {
   message: string;
 }
 
+export interface TurnFileChange {
+  path: string;
+  status: 'created' | 'modified';
+  added: number;
+  removed: number;
+}
+
 export interface RenderTurn {
   id: string;
   turnId?: string;
@@ -175,6 +182,7 @@ export interface RenderTurn {
   isSynthetic: boolean;
   mode: string;
   steps: AssistantStepBlock[];
+  fileChanges: TurnFileChange[];
   injections: ContextInjectionNotice[];
   modeChanges: ModeChangeNotice[];
   questionItems: InteractionQuestionItem[];

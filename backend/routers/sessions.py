@@ -38,6 +38,7 @@ from backend.schemas.sessions import (
     SessionCreate,
     SessionDetailOut,
     SessionOut,
+    SessionSearchHit,
     SessionStatusOut,
     SessionUpdate,
     StructuredPromptViewOut,
@@ -68,6 +69,17 @@ async def list_sessions(
     session_service: SessionService = Depends(get_session_service),
 ) -> list[SessionOut]:
     return await session_service.list_sessions(db, user.id, project_id=project_id, q=q)
+
+
+@router.get("/search", response_model=list[SessionSearchHit])
+async def search_sessions(
+    q: str = Query(min_length=1, max_length=200),
+    limit: int = Query(default=20, ge=1, le=50),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    session_service: SessionService = Depends(get_session_service),
+) -> list[SessionSearchHit]:
+    return await session_service.search_sessions(db, user.id, q=q, limit=limit)
 
 
 @router.post("", response_model=SessionOut, status_code=201)

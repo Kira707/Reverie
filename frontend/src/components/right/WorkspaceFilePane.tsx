@@ -504,25 +504,15 @@ export function WorkspaceFilePane({
                   }
                 : undefined
             }
-            className="group flex items-center gap-1 rounded-[7px] py-1 pr-1.5 transition-colors"
+            className="group flex items-center gap-1 rounded-[7px] py-1 pr-1.5 transition-colors hover:bg-[var(--hover-wash)]"
             style={{
               paddingLeft: `${8 + depth * 14}px`,
               backgroundColor: isDragTargetDir
                 ? 'var(--accent-cobalt-soft)'
                 : isSelected
                   ? 'var(--bg-active)'
-                  : 'transparent',
+                  : undefined,
               boxShadow: isDragTargetDir ? 'inset 0 0 0 1px var(--accent-cobalt-border)' : 'none',
-            }}
-            onMouseEnter={(e) => {
-              if (!isSelected && !isDragTargetDir) {
-                e.currentTarget.style.backgroundColor = 'var(--hover-wash)';
-              }
-            }}
-            onMouseLeave={(e) => {
-              if (!isSelected && !isDragTargetDir) {
-                e.currentTarget.style.backgroundColor = 'transparent';
-              }
             }}
           >
             <button
@@ -711,7 +701,7 @@ export function WorkspaceFilePane({
               title={isEditing ? '切换至只读视图' : '原位编辑文件'}
               className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 text-[11.5px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
               style={{
-                backgroundColor: isEditing ? 'var(--accent-cobalt-soft)' : 'transparent',
+                backgroundColor: isEditing ? 'var(--accent-cobalt-soft)' : undefined,
                 color: isEditing ? 'var(--accent-cobalt-solid)' : 'var(--fg-secondary)',
               }}
             >
@@ -732,7 +722,7 @@ export function WorkspaceFilePane({
                 title={wordWrap ? '关闭自动换行' : '开启自动换行 (Word Wrap)'}
                 className="flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--hover-wash)]"
                 style={{
-                  backgroundColor: wordWrap ? 'var(--accent-cobalt-soft)' : 'transparent',
+                  backgroundColor: wordWrap ? 'var(--accent-cobalt-soft)' : undefined,
                   color: wordWrap ? 'var(--accent-cobalt-solid)' : 'var(--fg-secondary)',
                 }}
                 aria-label="切换自动换行"
@@ -835,9 +825,9 @@ export function WorkspaceFilePane({
             data-testid="toggle-right-filetree-btn"
             onClick={toggleRightFileTree}
             title={rightFileTreeOpen ? '收起文件树' : '展开文件树'}
-            className="rev-inspector-tree-toggle flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors"
+            className="rev-inspector-tree-toggle flex h-7 w-7 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--hover-wash)]"
             style={{
-              backgroundColor: rightFileTreeOpen ? 'var(--bg-active)' : 'transparent',
+              backgroundColor: rightFileTreeOpen ? 'var(--bg-active)' : undefined,
               color: rightFileTreeOpen ? 'var(--fg-primary)' : 'var(--fg-secondary)',
             }}
             aria-label="切换右侧文件树"
@@ -1161,7 +1151,7 @@ export function WorkspaceFilePane({
                     title="项目知识库索引状态 (Hybrid RAG)"
                     className="flex size-[26px] shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--hover-wash)]"
                     style={{
-                      backgroundColor: kbPanelOpen ? 'var(--accent-cobalt-soft)' : 'transparent',
+                      backgroundColor: kbPanelOpen ? 'var(--accent-cobalt-soft)' : undefined,
                       color: kbPanelOpen ? 'var(--accent-cobalt-solid)' : 'var(--fg-muted)',
                     }}
                   >
@@ -1326,7 +1316,7 @@ export function WorkspaceFilePane({
                   className="mb-1 flex w-full items-center gap-1.5 rounded-[7px] px-2 py-1 text-left text-[13px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
                   style={{
                     color: 'var(--fg-primary)',
-                    backgroundColor: selectedDirPath === '' ? 'var(--bg-subtle)' : 'transparent',
+                    backgroundColor: selectedDirPath === '' ? 'var(--bg-subtle)' : undefined,
                   }}
                   title="点击选择项目根目录作为上传位置"
                 >

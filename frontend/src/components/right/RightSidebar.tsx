@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   FolderOpen,
@@ -11,7 +11,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { useUiStore } from '@/stores/uiStore';
+import { defaultRightLauncher, rightTabsOrLauncher, useUiStore } from '@/stores/uiStore';
 import { ExtensionsTab } from './ExtensionsTab';
 import { FileTypeIcon } from './FileTypeIcon';
 import { TurnTraceTab } from './TurnTraceTab';
@@ -32,7 +32,7 @@ const FALLBACK_SCOPE = '__default__';
  * Dynamic Per-Project Tabbed Right Sidebar:
  * - Strictly isolated tabs per projectId (USR-15): switching projects never leaks tabs.
  * - Drag-and-drop horizontal tab reordering with 2px optical insertion guide (USR-07).
- * - "+" opens a blank Launcher tab with 3 clear entry cards: 文件区 / 技能与扩展 / 请求明细 (USR-16).
+ * - "+" opens a Launcher with entry cards for 工作区文件 / 技能与扩展 / 请求明细.
  */
 export function RightSidebar({
   projectId,
@@ -55,10 +55,7 @@ export function RightSidebar({
   } = useUiStore();
 
   const scope = projectId || FALLBACK_SCOPE;
-  const rightTabs = useMemo(
-    () => rightTabsByProject[scope] ?? [],
-    [rightTabsByProject, scope],
-  );
+  const rightTabs = rightTabsOrLauncher(rightTabsByProject[scope]);
   const activeRightTabId = activeRightTabIdByProject[scope] ?? null;
 
   const [fallbackPreviewRequest] = useState(() => new FilePreviewRequest());
@@ -73,7 +70,7 @@ export function RightSidebar({
   const activeTab =
     rightTabs.find((t) => t.id === activeRightTabId) ??
     rightTabs[rightTabs.length - 1] ??
-    null;
+    defaultRightLauncher;
 
   const handleDragStart = (e: React.DragEvent<HTMLDivElement>, idx: number) => {
     setDragIndex(idx);
@@ -159,87 +156,79 @@ export function RightSidebar({
           data-testid="right-tab-strip"
           className="rev-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-1"
         >
-          {rightTabs.length === 0 ? (
-            <span
-              data-testid="right-tab-empty-workspace"
-              className="rounded-[8px] px-2.5 py-1 text-[13px] font-medium"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                color: 'var(--fg-primary)',
-                boxShadow: 'var(--shadow-card)',
-              }}
-            >
-              工作区文件
-            </span>
-          ) : (
-            rightTabs.map((tab, idx) => {
-              const isActive = activeTab?.id === tab.id;
-              const isDragging = dragIndex === idx;
-              const showBefore =
-                dropIndicator?.index === idx &&
-                dropIndicator.side === 'before' &&
-                dragIndex !== idx;
-              const showAfter =
-                dropIndicator?.index === idx &&
-                dropIndicator.side === 'after' &&
-                dragIndex !== idx;
+          {rightTabs.map((tab, idx) => {
+            const isActive = activeTab?.id === tab.id;
+            const isDefault = tab.id === defaultRightLauncher.id;
+            const isDragging = dragIndex === idx;
+            const showBefore =
+              dropIndicator?.index === idx &&
+              dropIndicator.side === 'before' &&
+              dragIndex !== idx;
+            const showAfter =
+              dropIndicator?.index === idx &&
+              dropIndicator.side === 'after' &&
+              dragIndex !== idx;
 
-              return (
-                <div
-                  key={tab.id}
-                  draggable
-                  onDragStart={(e) => handleDragStart(e, idx)}
-                  onDragOver={(e) => handleDragOver(e, idx)}
-                  onDrop={(e) => handleDrop(e, idx)}
-                  onDragEnd={handleDragEnd}
-                  data-testid={`right-tab-${tab.kind}`}
-                  data-tab-id={tab.id}
-                  data-tab-index={idx}
-                  className="group relative flex h-[30px] max-w-[186px] shrink-0 cursor-grab items-center gap-1.5 rounded-[8px] pl-2.5 pr-1.5 text-[12.5px] transition-all active:cursor-grabbing"
-                  style={{
-                    backgroundColor: isActive ? 'var(--bg-surface)' : 'transparent',
-                    color: isActive ? 'var(--fg-primary)' : 'var(--fg-muted)',
-                    boxShadow: isActive ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
-                    opacity: isDragging ? 0.45 : 1,
+            return (
+              <div
+                key={tab.id}
+                draggable={!isDefault}
+                onDragStart={(e) => handleDragStart(e, idx)}
+                onDragOver={(e) => handleDragOver(e, idx)}
+                onDrop={(e) => handleDrop(e, idx)}
+                onDragEnd={handleDragEnd}
+                data-testid={`right-tab-${tab.kind}`}
+                data-tab-id={tab.id}
+                data-tab-index={idx}
+                className={`group relative flex h-[30px] max-w-[186px] shrink-0 items-center gap-1.5 rounded-[8px] pl-2.5 text-[12.5px] transition-colors hover:bg-[var(--hover-wash)] ${isDefault ? 'pr-2.5' : 'cursor-grab pr-1.5 active:cursor-grabbing'}`}
+                style={{
+                  backgroundColor: isActive ? 'var(--bg-surface)' : undefined,
+                  color: isActive ? 'var(--fg-primary)' : 'var(--fg-muted)',
+                  boxShadow: isActive ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
+                  opacity: isDragging ? 0.45 : 1,
+                }}
+              >
+                {showBefore && (
+                  <span
+                    className="pointer-events-none absolute -left-[3px] top-1 bottom-1 w-[2px] rounded-full"
+                    style={{ backgroundColor: 'var(--accent-cobalt-solid)' }}
+                  />
+                )}
+                {showAfter && (
+                  <span
+                    className="pointer-events-none absolute -right-[3px] top-1 bottom-1 w-[2px] rounded-full"
+                    style={{ backgroundColor: 'var(--accent-cobalt-solid)' }}
+                  />
+                )}
+
+                <button
+                  type="button"
+                  draggable={false}
+                  disabled={isDefault}
+                  onClick={() => {
+                    if (!isActive) previewRequest.cancelTransfer();
+                    setActiveRightTab(tab.id, scope);
                   }}
+                  title={tab.filePath}
+                  aria-label={tab.filePath}
+                  data-path-hint={tab.filePath}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                 >
-                  {showBefore && (
-                    <span
-                      className="pointer-events-none absolute -left-[3px] top-1 bottom-1 w-[2px] rounded-full"
-                      style={{ backgroundColor: 'var(--accent-cobalt-solid)' }}
-                    />
+                  {tab.kind === 'file' ? (
+                    <FileTypeIcon name={tab.title} size={14} />
+                  ) : tab.kind === 'extensions' ? (
+                    <Puzzle size={13} style={{ color: 'var(--accent-iris-solid)' }} />
+                  ) : tab.kind === 'trace' ? (
+                    <Layers size={13} style={{ color: 'var(--accent-cobalt-solid)' }} />
+                  ) : tab.kind === 'workspace' ? (
+                    <FolderOpen size={13} style={{ color: 'var(--accent-cobalt-solid)' }} />
+                  ) : (
+                    <Sparkles size={13} style={{ color: 'var(--fg-muted)' }} />
                   )}
-                  {showAfter && (
-                    <span
-                      className="pointer-events-none absolute -right-[3px] top-1 bottom-1 w-[2px] rounded-full"
-                      style={{ backgroundColor: 'var(--accent-cobalt-solid)' }}
-                    />
-                  )}
+                  <span className="truncate font-medium">{tab.title}</span>
+                </button>
 
-                  <button
-                    type="button"
-                    draggable={false}
-                    onClick={() => {
-                      if (!isActive) previewRequest.cancelTransfer();
-                      setActiveRightTab(tab.id, scope);
-                    }}
-                    title={tab.filePath}
-                    aria-label={tab.filePath}
-                    data-path-hint={tab.filePath}
-                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                  >
-                    {tab.kind === 'file' ? (
-                      <FileTypeIcon name={tab.title} size={14} />
-                    ) : tab.kind === 'extensions' ? (
-                      <Puzzle size={13} style={{ color: 'var(--accent-iris-solid)' }} />
-                    ) : tab.kind === 'trace' ? (
-                      <Layers size={13} style={{ color: 'var(--accent-cobalt-solid)' }} />
-                    ) : (
-                      <Sparkles size={13} style={{ color: 'var(--fg-muted)' }} />
-                    )}
-                    <span className="truncate font-medium">{tab.title}</span>
-                  </button>
-
+                {!isDefault && (
                   <button
                     type="button"
                     onClick={(e) => {
@@ -254,10 +243,10 @@ export function RightSidebar({
                   >
                     <X size={11} />
                   </button>
-                </div>
-              );
-            })
-          )}
+                )}
+              </div>
+            );
+          })}
 
           <button
             type="button"
@@ -304,10 +293,10 @@ export function RightSidebar({
       {activeTab?.kind === 'launcher' ? (
         <div
           data-testid="right-launcher-view"
-          className="flex min-h-0 flex-1 flex-col items-center justify-center px-6 py-10"
+          className="rev-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-6"
           style={{ backgroundColor: 'var(--bg-surface)' }}
         >
-          <div className="w-full max-w-[440px] space-y-5">
+          <div className="m-auto w-full max-w-[440px] space-y-5">
             <div className="text-center">
               <div
                 className="text-[15px] font-semibold tracking-[-0.01em]"
@@ -345,7 +334,7 @@ export function RightSidebar({
                   className="mt-3 text-[13.5px] font-medium"
                   style={{ color: 'var(--fg-primary)' }}
                 >
-                  文件区
+                  工作区文件
                 </div>
                 <div className="mt-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--fg-muted)' }}>
                   浏览、编辑、上传与检索项目文件

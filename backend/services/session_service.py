@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from collections import defaultdict
 from datetime import datetime, timezone
 from functools import partial
+from html import unescape
 from typing import TYPE_CHECKING, Any, cast, get_args
 
 from pydantic import ValidationError as SchemaValidationError
 from sqlalchemy import BigInteger, Float, case, cast as sql_cast, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from backend.core.errors import ConflictError, NotFoundError, QuotaError, ValidationError
 from backend.core.redis import CoordinationBackend
@@ -79,6 +82,7 @@ from backend.schemas.sessions import (
     SessionDetailOut,
     SessionEventOut,
     SessionOut,
+    SessionSearchHit,
     SessionStatusOut,
     SessionTaskState,
     SessionUpdate,
@@ -95,8 +99,25 @@ from backend.services.persistent_context import confirmed_context, instruction_c
 from backend.services.project_service import ProjectService
 from backend.services.quota_service import PLATFORM_PROVIDER_ID, QuotaService
 
+
 if TYPE_CHECKING:
     from backend.services.turn_manager import TurnManager
+
+
+def _search_snippet(content: str, query: str) -> str:
+    """Collapse message formatting and retain surrounding text up to 240 characters."""
+    text = unescape(content)
+    text = re.sub(r"<!--.*?-->|</?[a-z][\w:-]*(?:\s[^<>]*)?/?>", "", text, flags=re.I | re.S)
+    text = re.sub(r"!?\[([^\]\n]+)\]\([^\n)]*\)", r"\1", text)
+    text = re.sub(r"(?m)^[ \t]*(?:#{1,6}\s+|>\s*|```[^\n]*)", "", text)
+    text = re.sub(r"(\*\*|__|`)(?=\S)(.+?)\1", r"\2", text)
+    text = " ".join(text.split())
+    match = re.search(re.escape(" ".join(query.split())), text, flags=re.I)
+    start = max(0, match.start() - (240 - len(match.group())) // 2) if match else 0
+    start = min(start, max(0, len(text) - 240))
+    end = start + 240
+    return ("…" if start else "") + text[start:end].strip() + ("…" if end < len(text) else "")
+
 
 _DISALLOWED_USER_OVERRIDES = frozenset(
     {"temperature", "max_tokens", "max_completion_tokens", "max_output_tokens"}
@@ -477,6 +498,52 @@ class SessionService:
                 )
             )
         return results
+
+    async def search_sessions(
+        self, db: AsyncSession, user_id: uuid.UUID, *, q: str, limit: int = 20,
+    ) -> list[SessionSearchHit]:
+        query = q.strip()
+        if not query:
+            return []
+
+        message = aliased(SessionEventRecord)
+        rollback = aliased(SessionEventRecord)
+        hit = aliased(SessionEventRecord)
+        title_match = func.lower(Session.title).contains(query.lower(), autoescape=True)
+        body = message.data["content"].as_string()
+        # Match the same inclusive sequence ranges as the runtime projection.
+        reverted = select(rollback.id).where(
+            rollback.session_id == message.session_id,
+            rollback.type == TURN_ROLLED_BACK,
+            rollback.data["target_user_seq"].as_integer() <= message.seq,
+            message.seq <= rollback.seq,
+        ).correlate(message).exists()
+        latest_match = select(message.id).where(
+            message.session_id == Session.id,
+            message.type.in_((USER_MESSAGE, ASSISTANT_MESSAGE)),
+            func.lower(body).contains(query.lower(), autoescape=True),
+            ~reverted,
+        ).order_by(message.seq.desc()).limit(1).correlate(Session).scalar_subquery()
+
+        rows = await db.execute(
+            select(
+                Session.id, Session.project_id, Project.name, Session.title, Session.updated_at,
+                title_match, hit.type, hit.data["content"].as_string(),
+            )
+            .join(Project, Project.id == Session.project_id)
+            .outerjoin(hit, hit.id == latest_match)
+            .where(Session.user_id == user_id, Project.owner_id == user_id, title_match | hit.id.is_not(None))
+            .order_by(Session.updated_at.desc(), Session.id)
+            .limit(limit)
+        )
+        return [
+            SessionSearchHit(
+                session_id=sid, project_id=pid, project_name=name, title=title, updated_at=updated_at,
+                source="title" if title_hit else "user" if event_type == USER_MESSAGE else "assistant",
+                snippet=_search_snippet(title if title_hit else content or "", query),
+            )
+            for sid, pid, name, title, updated_at, title_hit, event_type, content in rows
+        ]
 
     async def list_project_tree(
         self,

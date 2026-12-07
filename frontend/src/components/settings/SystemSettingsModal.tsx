@@ -536,9 +536,9 @@ export function SystemSettingsModal({ memory }: { memory: ReturnType<typeof useM
                     setSettingsSection(item.id);
                     setEditingProvider(null);
                   }}
-                  className="flex min-h-6 items-center gap-1.5 rounded-[10px] px-2 py-1 text-left text-[12px] transition-colors sm:w-full sm:gap-2.5 sm:px-2.5 sm:py-2 sm:text-[13.5px]"
+                  className="flex min-h-6 items-center gap-1.5 rounded-[10px] px-2 py-1 text-left text-[12px] transition-colors hover:bg-[var(--hover-wash)] sm:w-full sm:gap-2.5 sm:px-2.5 sm:py-2 sm:text-[13.5px]"
                   style={{
-                    backgroundColor: active ? 'var(--bg-active)' : 'transparent',
+                    backgroundColor: active ? 'var(--bg-active)' : undefined,
                     color: active ? 'var(--fg-primary)' : 'var(--fg-secondary)',
                     fontWeight: active ? 500 : 400,
                   }}

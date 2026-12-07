@@ -425,7 +425,7 @@ export function WorkbenchPage() {
         }
       />
       <GlobalSearchModal
-        onSelectSession={handleSelectSessionObj}
+        onSelectSession={(sessionId, projectId) => void selectAndNavigate(sessionId, projectId)}
         onSelectProject={selectProject}
       />
       <SystemSettingsModal memory={memory} />

@@ -8,6 +8,7 @@
  */
 
 import type { ExecutionMode, PendingInteractionOut, SessionStatus } from '@/types/api';
+import { parseUnifiedDiff } from './parsers';
 import {
   EVENT_CATEGORY_MAP,
   EVENT_TYPES,
@@ -37,6 +38,7 @@ import type {
   StreamItem,
   ToolCallItem,
   ToolPermissionBadge,
+  TurnFileChange,
 } from '@/types/ui';
 
 export interface ModelProfileHint {
@@ -348,6 +350,38 @@ export function mergeSortedEvents(
 
 const CHILD_SESSION_REGEX = /child_session_id=([0-9a-fA-F-]{8,64})/;
 
+function projectFileChange(item: ToolCallItem): TurnFileChange | null {
+  const diff = item.uiDiff ? parseUnifiedDiff(item.uiDiff) : null;
+  const newHeader = diff?.lines.find((line) => line.kind === 'header' && line.text.startsWith('+++ b/'));
+  const result = item.resultContent ?? '';
+  const writeResult = /^(Created|Updated) (.+) \((\d+) lines, \d+ bytes\)\.$/.exec(result);
+  const resultPath = writeResult?.[2] ?? /^Edited (.+): replaced \d+ occurrence\(s\)\.$/.exec(result)?.[1];
+  let path = newHeader?.text.slice('+++ b/'.length) ?? resultPath;
+  if (!path) {
+    try {
+      const args = JSON.parse(item.argumentsRaw);
+      if (typeof args?.path === 'string') path = args.path;
+    } catch {
+      return null;
+    }
+  }
+  if (!path) return null;
+
+  const normalized = path.trim().replace(/\\/g, '/');
+  const parts = normalized.split('/').filter((part) => part && part !== '.');
+  if (!parts.length || normalized.startsWith('/') || /[:\0]/.test(normalized) || parts.includes('..')) return null;
+  const created = item.name === 'write' && (
+    result.startsWith('Created ') ||
+    diff?.lines.some((line) => line.kind === 'header' && line.text === '--- /dev/null')
+  );
+  return {
+    path: parts.join('/'),
+    status: created ? 'created' : 'modified',
+    added: diff?.added ?? (created ? Number(writeResult?.[3] ?? 0) : 0),
+    removed: diff?.removed ?? 0,
+  };
+}
+
 function legacyToolSource(name: string): ToolSource | undefined {
   if (name === 'web_search' || name === 'web_fetch') return { source_kind: name };
   if (name === 'kb_search') return { source_kind: 'document' };
@@ -483,6 +517,7 @@ export function projectSessionUiState(
         isSynthetic: true,
         mode: currentMode,
         steps: [],
+        fileChanges: [],
         injections: [],
         modeChanges: [],
         errors: [],
@@ -567,6 +602,7 @@ export function projectSessionUiState(
           isSynthetic: Boolean(ev.data.is_synthetic),
           mode: currentMode,
           steps: [],
+          fileChanges: [],
           injections: [],
           modeChanges: [],
           errors: [],
@@ -1035,6 +1071,20 @@ export function projectSessionUiState(
           item.source = source;
           if (!item.childSessionId && fallbackChildId) {
             item.childSessionId = fallbackChildId;
+          }
+        }
+        if (!ev.data.is_error && (ev.data.name === 'write' || ev.data.name === 'edit')) {
+          const change = projectFileChange(item);
+          if (change) {
+            const changes = ensureTurn().fileChanges;
+            const existing = changes.find((entry) => entry.path === change.path);
+            if (existing) {
+              existing.added += change.added;
+              existing.removed += change.removed;
+              if (change.status === 'created') existing.status = 'created';
+            } else {
+              changes.push(change);
+            }
           }
         }
         break;

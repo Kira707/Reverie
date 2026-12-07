@@ -15,13 +15,15 @@ export interface ParsedUnifiedDiff {
   removed: number;
 }
 
-const HUNK_REGEX = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/;
+const HUNK_REGEX = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/;
 
 export function parseUnifiedDiff(raw: string): ParsedUnifiedDiff {
   const rawLines = raw.replace(/\r\n/g, '\n').split('\n');
   const lines: DiffLine[] = [];
   let oldNum = 0;
   let newNum = 0;
+  let oldRemaining = 0;
+  let newRemaining = 0;
   let added = 0;
   let removed = 0;
 
@@ -29,7 +31,8 @@ export function parseUnifiedDiff(raw: string): ParsedUnifiedDiff {
     const line = rawLines[i] ?? '';
     if (i === rawLines.length - 1 && line === '') continue;
 
-    if (line.startsWith('--- ') || line.startsWith('+++ ')) {
+    if (oldRemaining <= 0 && newRemaining <= 0 &&
+        (line.startsWith('--- ') || line.startsWith('+++ '))) {
       lines.push({ kind: 'header', oldLine: null, newLine: null, text: line });
       continue;
     }
@@ -37,7 +40,9 @@ export function parseUnifiedDiff(raw: string): ParsedUnifiedDiff {
     const hunk = HUNK_REGEX.exec(line);
     if (hunk) {
       oldNum = Number.parseInt(hunk[1] ?? '1', 10);
-      newNum = Number.parseInt(hunk[2] ?? '1', 10);
+      newNum = Number.parseInt(hunk[3] ?? '1', 10);
+      oldRemaining = Number(hunk[2] ?? 1);
+      newRemaining = Number(hunk[4] ?? 1);
       lines.push({ kind: 'hunk', oldLine: null, newLine: null, text: line });
       continue;
     }
@@ -46,6 +51,7 @@ export function parseUnifiedDiff(raw: string): ParsedUnifiedDiff {
       added += 1;
       lines.push({ kind: 'add', oldLine: null, newLine: newNum, text: line.slice(1) });
       newNum += 1;
+      newRemaining -= 1;
       continue;
     }
 
@@ -53,6 +59,7 @@ export function parseUnifiedDiff(raw: string): ParsedUnifiedDiff {
       removed += 1;
       lines.push({ kind: 'del', oldLine: oldNum, newLine: null, text: line.slice(1) });
       oldNum += 1;
+      oldRemaining -= 1;
       continue;
     }
 
@@ -60,6 +67,8 @@ export function parseUnifiedDiff(raw: string): ParsedUnifiedDiff {
       lines.push({ kind: 'context', oldLine: oldNum, newLine: newNum, text: line.slice(1) });
       oldNum += 1;
       newNum += 1;
+      oldRemaining -= 1;
+      newRemaining -= 1;
       continue;
     }
 

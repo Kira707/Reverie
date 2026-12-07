@@ -503,19 +503,9 @@ export function LeftSidebar({
                             onClick={() => {
                               if (!isRenamingSess) onSelectSession(session);
                             }}
-                            className="group/sess relative flex cursor-pointer items-center gap-2 rounded-[9px] px-2.5 py-1.5 transition-colors"
+                            className="group/sess relative flex cursor-pointer items-center gap-2 rounded-[9px] px-2.5 py-1.5 transition-colors hover:bg-[var(--hover-wash)]"
                             style={{
-                              backgroundColor: isActive ? 'var(--bg-active)' : 'transparent',
-                            }}
-                            onMouseEnter={(e) => {
-                              if (!isActive) {
-                                e.currentTarget.style.backgroundColor = 'var(--hover-wash)';
-                              }
-                            }}
-                            onMouseLeave={(e) => {
-                              if (!isActive) {
-                                e.currentTarget.style.backgroundColor = 'transparent';
-                              }
+                              backgroundColor: isActive ? 'var(--bg-active)' : undefined,
                             }}
                           >
                             <button

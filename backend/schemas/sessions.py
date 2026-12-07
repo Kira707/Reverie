@@ -85,6 +85,16 @@ class SessionOut(BaseModel):
     updated_at: datetime
 
 
+class SessionSearchHit(BaseModel):
+    session_id: uuid.UUID
+    project_id: uuid.UUID
+    project_name: str
+    title: str
+    updated_at: datetime
+    source: Literal["title", "user", "assistant"]
+    snippet: str
+
+
 class ProjectWithSessionsOut(BaseModel):
     files_revision: int = 0
     id: uuid.UUID

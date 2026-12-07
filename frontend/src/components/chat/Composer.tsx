@@ -574,7 +574,7 @@ export function Composer({ projectId, waterline, collaborationStatus }: Composer
                   className="flex h-[30px] items-center gap-1 rounded-full px-2.5 text-[12px] font-medium transition-colors hover:bg-[var(--hover-wash)]"
                   style={{
                     color: 'var(--fg-secondary)',
-                    backgroundColor: approvalMenuOpen ? 'var(--hover-wash)' : 'transparent',
+                    backgroundColor: approvalMenuOpen ? 'var(--hover-wash)' : undefined,
                   }}
                 >
                   <ActiveApprovalIcon size={13} style={{ color: activeApprovalOpt.color }} />
@@ -607,7 +607,7 @@ export function Composer({ projectId, waterline, collaborationStatus }: Composer
                           }}
                           className="flex w-full items-start gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--hover-wash)]"
                           style={{
-                            backgroundColor: selected ? 'var(--bg-active)' : 'transparent',
+                            backgroundColor: selected ? 'var(--bg-active)' : undefined,
                           }}
                         >
                           <Icon size={14} className="mt-0.5 shrink-0" style={{ color: opt.color }} />

@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Circle,
   Copy,
+  FileDiff,
   History,
   Loader2,
   PauseCircle,
@@ -20,7 +21,7 @@ import { formatRelativeTime } from '@/core/formatTime';
 import { sharedStreamFeather } from '@/core/streamFeather';
 import type { GoalProgressOut, ProjectOut, ResolveInteractionRequest } from '@/types/api';
 import type { RagCitation, TodoItem } from '@/types/events';
-import type { CompactionDividerItem, GoalCompletionReport, RenderTurn, StreamItem } from '@/types/ui';
+import type { CompactionDividerItem, GoalCompletionReport, RenderTurn, StreamItem, TurnFileChange } from '@/types/ui';
 import { AskUserCard } from './AskUserCard';
 import { GoalBanner } from './GoalBanner';
 import { HitlApprovalCard } from './HitlApprovalCard';
@@ -308,6 +309,80 @@ function StreamingFeatherMarkdown({
   );
 }
 
+function FileChangeCounts({ added, removed }: Pick<TurnFileChange, 'added' | 'removed'>) {
+  return (
+    <span className="flex shrink-0 gap-1.5 tabular-nums" aria-label={`新增 ${added} 行，删除 ${removed} 行`}>
+      <span className="text-[var(--accent-emerald-solid)]">+{added}</span>
+      <span className="text-[var(--accent-coral-solid)]">-{removed}</span>
+    </span>
+  );
+}
+
+function TurnFileChanges({
+  changes,
+  onOpenFilePreview,
+}: {
+  changes: TurnFileChange[];
+  onOpenFilePreview?: TurnViewProps['onOpenFilePreview'];
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const panelId = useId();
+  const totals = changes.reduce((sum, change) => ({
+    added: sum.added + change.added,
+    removed: sum.removed + change.removed,
+  }), { added: 0, removed: 0 });
+
+  return (
+    <div data-testid="turn-file-changes" className="text-[12px] text-[var(--fg-secondary)]">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        onClick={() => setExpanded((value) => !value)}
+        className="inline-flex max-w-full items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1 transition-[background-color,transform] duration-150 hover:bg-[var(--hover-wash)] focus-visible:outline focus-visible:outline-[var(--accent-cobalt-solid)] motion-safe:active:scale-[0.98] motion-reduce:transition-none"
+        style={{ boxShadow: 'var(--bevel-specular)' }}
+      >
+        <FileDiff size={14} aria-hidden="true" className="shrink-0 text-[var(--fg-muted)]" />
+        <span>{changes.length} 个文件已修改</span>
+        <FileChangeCounts {...totals} />
+        <ChevronDown
+          size={13}
+          aria-hidden="true"
+          className={`shrink-0 text-[var(--fg-muted)] transition-transform duration-150 ease-[var(--ease-out-clean)] motion-reduce:transition-none ${expanded ? 'rotate-180' : ''}`}
+        />
+      </button>
+      <div
+        id={panelId}
+        inert={!expanded}
+        className={`grid transition-[grid-template-rows,opacity] duration-150 ease-[var(--ease-out-clean)] motion-reduce:transition-none ${expanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'}`}
+      >
+        <div className="min-h-0 overflow-hidden">
+          <ul className="mt-1.5">
+            {changes.map(({ path, status, added, removed }) => (
+              <li key={path} className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-2 py-1 last:border-b-0">
+                {onOpenFilePreview ? (
+                  <button
+                    type="button"
+                    title={path}
+                    onClick={() => onOpenFilePreview(path)}
+                    className="min-w-0 flex-1 truncate rounded-[var(--r-sm)] px-1.5 py-1 text-left font-mono hover:bg-[var(--hover-wash)] focus-visible:outline focus-visible:outline-[var(--accent-cobalt-solid)]"
+                  >
+                    {path}
+                  </button>
+                ) : <span title={path} className="min-w-0 flex-1 truncate px-1.5 font-mono">{path}</span>}
+                <span className="shrink-0 rounded-[var(--r-xs)] bg-[var(--bg-subtle)] px-1.5 text-[11.5px] text-[var(--fg-muted)]">
+                  {status === 'created' ? '新建' : '修改'}
+                </span>
+                <FileChangeCounts added={added} removed={removed} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export interface TurnViewProps {
   sessionId?: string | null;
   turn: RenderTurn;
@@ -575,6 +650,10 @@ export function TurnView({
             </div>
           );
         })}
+
+        {turn.fileChanges.length > 0 && (
+          <TurnFileChanges changes={turn.fileChanges} onOpenFilePreview={onOpenFilePreview} />
+        )}
 
         {/* Structured Ask-User Question Cards (interaction/question) */}
         {turn.questionItems.map((qItem) => (

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { useUiStore } from './uiStore';
+import { rightTabsOrLauncher, useUiStore } from './uiStore';
 
 describe('uiStore per-project right tabs (Wave F2)', () => {
   beforeEach(() => {
@@ -80,5 +80,34 @@ describe('uiStore per-project right tabs (Wave F2)', () => {
     useUiStore.getState().replaceLauncherTab(secondLauncherId, 'extensions');
     expect(useUiStore.getState().rightTabs.map((t) => t.kind)).toEqual(['file', 'extensions']);
     expect(useUiStore.getState().activeRightTabId).toBe('special:extensions');
+  });
+
+  it('shows the default launcher and selects workspace even while trace is open', () => {
+    const store = useUiStore.getState();
+    store.toggleRight();
+    expect(useUiStore.getState().rightOpen).toBe(true);
+    const [defaultLauncher] = rightTabsOrLauncher(useUiStore.getState().rightTabs);
+    expect(defaultLauncher).toMatchObject({ kind: 'launcher', title: '新标签页' });
+    store.replaceLauncherTab(defaultLauncher!.id, 'workspace');
+    expect(useUiStore.getState().activeRightTabId).toBe('special:workspace');
+    store.closeRightTab('special:workspace');
+    expect(rightTabsOrLauncher(useUiStore.getState().rightTabs)[0]?.kind).toBe('launcher');
+
+    store.openTraceTab();
+    store.openLauncherTab();
+    store.replaceLauncherTab(useUiStore.getState().activeRightTabId!, 'workspace');
+    expect(useUiStore.getState().rightTabs.map((tab) => tab.id)).toEqual(['special:trace', 'special:workspace']);
+    expect(useUiStore.getState().activeRightTabId).toBe('special:workspace');
+
+    store.toggleRight();
+    store.openFileTab('src/app.ts');
+    expect(useUiStore.getState().rightOpen).toBe(true);
+    expect(useUiStore.getState().activeRightTabId).toBe('file:src/app.ts');
+    store.openLauncherTab();
+    store.replaceLauncherTab(useUiStore.getState().activeRightTabId!, 'workspace');
+    expect(useUiStore.getState().rightTabs.map((tab) => tab.id)).toEqual([
+      'special:trace', 'special:workspace', 'file:src/app.ts',
+    ]);
+    expect(useUiStore.getState().activeRightTabId).toBe('special:workspace');
   });
 });

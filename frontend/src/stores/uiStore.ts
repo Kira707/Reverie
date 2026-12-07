@@ -175,6 +175,17 @@ let pulseTimer: ReturnType<typeof setTimeout> | null = null;
 let goalAuraTimer: ReturnType<typeof setTimeout> | null = null;
 let launcherSeq = 1;
 
+export const defaultRightLauncher: RightPaneTab = {
+  id: 'launcher:default',
+  kind: 'launcher',
+  title: '新标签页',
+};
+const defaultRightTabs = [defaultRightLauncher];
+
+export function rightTabsOrLauncher(tabs?: RightPaneTab[]): RightPaneTab[] {
+  return tabs?.length ? tabs : defaultRightTabs;
+}
+
 function basename(filePath: string): string {
   const parts = filePath.split('/').filter(Boolean);
   return parts[parts.length - 1] ?? filePath;
@@ -464,25 +475,11 @@ export const useUiStore = create<UiState>((set, get) => ({
   replaceLauncherTab: (launcherTabId, target, projectId) => {
     set((s) => {
       const scope = resolveScope(projectId, s.activeTabProjectId);
-      const currentTabs = s.rightTabsByProject[scope] ?? [];
-
-      if (target === 'workspace') {
-        const nextTabs = currentTabs.filter((t) => t.id !== launcherTabId);
-        const existingFile = nextTabs.find((t) => t.kind === 'file');
-        const nextActive = existingFile?.id ?? null;
-        return {
-          rightOpen: true,
-          rightFileTreeOpen: true,
-          inspectorTab: 'files',
-          ...updateProjectTabState(s, scope, nextTabs, nextActive),
-        };
-      }
-
-      const targetId = target === 'extensions' ? 'special:extensions' : 'special:trace';
-      const targetTab: RightPaneTab =
-        target === 'extensions'
-          ? { id: targetId, kind: 'extensions', title: '技能与扩展' }
-          : { id: targetId, kind: 'trace', title: '请求明细' };
+      const currentTabs = rightTabsOrLauncher(s.rightTabsByProject[scope]);
+      if (!currentTabs.some((tab) => tab.id === launcherTabId && tab.kind === 'launcher')) return s;
+      const titles = { workspace: '工作区文件', extensions: '技能与扩展', trace: '请求明细' };
+      const targetId = `special:${target}`;
+      const targetTab: RightPaneTab = { id: targetId, kind: target, title: titles[target] };
 
       const alreadyExists = currentTabs.some((t) => t.id === targetId);
       const nextTabs = alreadyExists
@@ -491,7 +488,8 @@ export const useUiStore = create<UiState>((set, get) => ({
 
       return {
         rightOpen: true,
-        inspectorTab: target === 'extensions' ? 'skills' : 'prompt',
+        rightFileTreeOpen: target === 'workspace' || s.rightFileTreeOpen,
+        inspectorTab: target === 'workspace' ? 'files' : target === 'extensions' ? 'skills' : 'prompt',
         ...updateProjectTabState(s, scope, nextTabs, targetId),
       };
     });
@@ -524,6 +522,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       const currentTabs = s.rightTabsByProject[scope] ?? [];
       return {
         rightOpen: true,
+        rightFileTreeOpen: tabId === 'special:workspace' || s.rightFileTreeOpen,
         ...updateProjectTabState(s, scope, currentTabs, tabId),
       };
     }),

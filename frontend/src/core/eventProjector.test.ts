@@ -16,6 +16,55 @@ function ev<T extends SessionEvent['type']>(
 }
 
 describe('eventProjector (pure deterministic projection)', () => {
+  it('aggregates successful writes and edits by workspace path within each turn', () => {
+    const events = [
+      ev(1, 'user/message', { content: 'Update the workspace', attachments: [], is_synthetic: false }),
+      ev(2, 'tool/call', { tool_call_id: 'w', name: 'write', arguments: '{"path":"./src//notes.md"}' }),
+      ev(3, 'tool/result', {
+        tool_call_id: 'w', name: 'write', is_error: false, content: 'Created src/notes.md (2 lines, 14 bytes).',
+        ui_diff: '--- a/src/notes.md\n+++ b/src/notes.md\n@@ -0,0 +1,2 @@\n+-- heading\n+old\n',
+      }),
+      ev(4, 'step/start', { step: 1 }),
+      ev(5, 'tool/call', { tool_call_id: 'e', name: 'edit', arguments: '{"path":"src/notes.md"}' }),
+      ev(6, 'tool/result', {
+        tool_call_id: 'e', name: 'edit', is_error: false, content: 'Edited src/notes.md: replaced 1 occurrence(s).',
+        ui_diff: '--- a/src/notes.md\n+++ b/src/notes.md\n@@ -1,2 +1,2 @@\n--- heading\n+++ heading\n-old\n+new\n',
+      }),
+      ev(7, 'tool/result', {
+        tool_call_id: 'failed', name: 'edit', is_error: true, content: 'Conflict',
+        ui_diff: '--- a/failed.md\n+++ b/failed.md\n@@ -1 +1 @@\n-a\n+b\n',
+      }),
+      ev(8, 'tool/call', { tool_call_id: 'legacy', name: 'edit', arguments: '{"path":"./guide//intro.md"}' }),
+      ev(9, 'tool/result', {
+        tool_call_id: 'legacy', name: 'edit', is_error: false, content: 'Updated.',
+        ui_diff: '@@ -1 +1,2 @@\n-old\n+new\n+next\n',
+      }),
+      ev(10, 'tool/result', {
+        tool_call_id: 'empty', name: 'write', is_error: false, content: 'Created empty.md (0 lines, 0 bytes).',
+        ui_diff: '',
+      }),
+      ev(11, 'tool/result', {
+        tool_call_id: 'legacy-write', name: 'write', is_error: false, content: 'Created legacy.md (3 lines, 50 bytes).',
+      }),
+      ev(12, 'user/message', { content: 'Follow up', attachments: [], is_synthetic: false }),
+      ev(13, 'tool/result', {
+        tool_call_id: 'later', name: 'write', is_error: false, content: 'Updated src/notes.md (1 lines, 3 bytes).',
+        ui_diff: '--- a/src/notes.md\n+++ b/src/notes.md\n@@ -1,2 +1 @@\n ++ heading\n-new\n',
+      }),
+    ];
+
+    const { turns } = projectSessionUiState(events);
+    expect(turns.map((turn) => turn.fileChanges)).toEqual([
+      [
+        { path: 'src/notes.md', status: 'created', added: 4, removed: 2 },
+        { path: 'guide/intro.md', status: 'modified', added: 2, removed: 1 },
+        { path: 'empty.md', status: 'created', added: 0, removed: 0 },
+        { path: 'legacy.md', status: 'created', added: 3, removed: 0 },
+      ],
+      [{ path: 'src/notes.md', status: 'modified', added: 0, removed: 1 }],
+    ]);
+  });
+
   it('merges streaming chunks and authoritatively finalizes on assistant/message', () => {
     const events: SessionEvent[] = [
       ev(0, 'session/start', { mode: 'standard', project_id: 'p1', parent_id: null }),

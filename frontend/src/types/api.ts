@@ -685,6 +685,16 @@ export interface SessionUsageSummary {
   child_session_count: number;
 }
 
+export interface SessionSearchHit {
+  session_id: string;
+  project_id: string;
+  project_name: string;
+  title: string;
+  updated_at: string;
+  source: 'title' | 'user' | 'assistant';
+  snippet: string;
+}
+
 export interface SessionOut {
   id: string;
   project_id: string;

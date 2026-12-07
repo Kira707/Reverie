@@ -224,20 +224,10 @@ export function ModelSelectorPopover() {
                                   setSelectedModel(provider.id, modelId);
                                   setOpen(false);
                                 }}
-                                className="flex w-full items-center justify-between gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[13px] transition-colors"
+                                className="flex w-full items-center justify-between gap-2 rounded-[9px] px-2.5 py-1.5 text-left text-[13px] transition-colors hover:bg-[var(--hover-wash)]"
                                 style={{
-                                  backgroundColor: selected ? 'var(--bg-active)' : 'transparent',
+                                  backgroundColor: selected ? 'var(--bg-active)' : undefined,
                                   color: 'var(--fg-primary)',
-                                }}
-                                onMouseEnter={(e) => {
-                                  if (!selected) {
-                                    e.currentTarget.style.backgroundColor = 'var(--hover-wash)';
-                                  }
-                                }}
-                                onMouseLeave={(e) => {
-                                  if (!selected) {
-                                    e.currentTarget.style.backgroundColor = 'transparent';
-                                  }
                                 }}
                               >
                                 <span className="truncate font-medium">

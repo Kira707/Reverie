@@ -681,9 +681,9 @@ export function ExtensionsTab({ projectId }: { projectId: string | null }) {
                   setExpandedId(null);
                   setCreating(false);
                 }}
-                className="rounded-[8px] px-2.5 py-1.5 text-[12.5px] transition-colors"
+                className="rounded-[8px] px-2.5 py-1.5 text-[12.5px] transition-colors hover:bg-[var(--hover-wash)]"
                 style={{
-                  backgroundColor: active ? 'var(--bg-active)' : 'transparent',
+                  backgroundColor: active ? 'var(--bg-active)' : undefined,
                   color: active ? 'var(--fg-primary)' : 'var(--fg-muted)',
                   fontWeight: active ? 500 : 400,
                 }}
@@ -755,10 +755,10 @@ export function ExtensionsTab({ projectId }: { projectId: string | null }) {
                   <button
                     type="button"
                     onClick={() => setPlCreateKind('preset')}
-                    className="rounded-[7px] px-2 py-0.5"
+                    className="rounded-[7px] px-2 py-0.5 transition-colors hover:bg-[var(--hover-wash)]"
                     style={{
                       backgroundColor:
-                        plCreateKind === 'preset' ? 'var(--bg-surface)' : 'transparent',
+                        plCreateKind === 'preset' ? 'var(--bg-surface)' : undefined,
                       color:
                         plCreateKind === 'preset' ? 'var(--fg-primary)' : 'var(--fg-muted)',
                     }}
@@ -768,10 +768,10 @@ export function ExtensionsTab({ projectId }: { projectId: string | null }) {
                   <button
                     type="button"
                     onClick={() => setPlCreateKind('lorebook')}
-                    className="rounded-[7px] px-2 py-0.5"
+                    className="rounded-[7px] px-2 py-0.5 transition-colors hover:bg-[var(--hover-wash)]"
                     style={{
                       backgroundColor:
-                        plCreateKind === 'lorebook' ? 'var(--bg-surface)' : 'transparent',
+                        plCreateKind === 'lorebook' ? 'var(--bg-surface)' : undefined,
                       color:
                         plCreateKind === 'lorebook' ? 'var(--fg-primary)' : 'var(--fg-muted)',
                     }}

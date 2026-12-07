@@ -64,6 +64,7 @@ import type {
   SessionCreate,
   SessionDetailOut,
   SessionOut,
+  SessionSearchHit,
   SessionStatusOut,
   SessionUpdate,
   SkillExtensionCreate,
@@ -686,6 +687,11 @@ export function listSessionsApi(params?: {
   if (params?.q) qs.set('q', params.q);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return apiFetch<SessionOut[]>(`/api/sessions${suffix}`);
+}
+
+export function searchSessionsApi(q: string, signal?: AbortSignal): Promise<SessionSearchHit[]> {
+  const params = new URLSearchParams({ q });
+  return apiFetch<SessionSearchHit[]>(`/api/sessions/search?${params}`, { signal });
 }
 
 export function createSessionApi(payload: SessionCreate): Promise<SessionOut> {

@@ -73,9 +73,9 @@ export function PdfDualViewer({ projectId, preview, onRefresh }: PdfDualViewerPr
             type="button"
             data-testid="pdf-mode-original-btn"
             onClick={() => setViewMode('pdf')}
-            className="inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 font-medium transition-all"
+            className="inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 font-medium transition-colors hover:bg-[var(--hover-wash)]"
             style={{
-              backgroundColor: viewMode === 'pdf' ? 'var(--bg-surface)' : 'transparent',
+              backgroundColor: viewMode === 'pdf' ? 'var(--bg-surface)' : undefined,
               color: viewMode === 'pdf' ? 'var(--fg-primary)' : 'var(--fg-muted)',
               boxShadow: viewMode === 'pdf' ? 'var(--shadow-card)' : 'none',
             }}
@@ -87,9 +87,9 @@ export function PdfDualViewer({ projectId, preview, onRefresh }: PdfDualViewerPr
             type="button"
             data-testid="pdf-mode-markdown-btn"
             onClick={() => setViewMode('markdown')}
-            className="inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 font-medium transition-all"
+            className="inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 font-medium transition-colors hover:bg-[var(--hover-wash)]"
             style={{
-              backgroundColor: viewMode === 'markdown' ? 'var(--bg-surface)' : 'transparent',
+              backgroundColor: viewMode === 'markdown' ? 'var(--bg-surface)' : undefined,
               color: viewMode === 'markdown' ? 'var(--fg-primary)' : 'var(--fg-muted)',
               boxShadow: viewMode === 'markdown' ? 'var(--shadow-card)' : 'none',
             }}
