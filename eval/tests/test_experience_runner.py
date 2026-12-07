@@ -37,6 +37,12 @@ async def test_deepseek_preflight_and_run_reject_ark_only_research_config_before
             lookups.append(name)
             return super().get(name, default)
 
+    ark_env = tmp_path / ".env.research"
+    ark_env.write_text(
+        "ARK_API_KEY_1=mock-ark-one\nARK_API_KEY_2=mock-ark-two\nARK_API_KEY_3=mock-ark-three\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(experience_runner, "ENV_RESEARCH", ark_env)
     monkeypatch.setattr(experience_runner, "os", SimpleNamespace(environ=Environment(ark_only)))
     requests = []
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: requests.append(req))) as client:
@@ -56,10 +62,11 @@ async def test_deepseek_preflight_and_run_reject_ark_only_research_config_before
     ("https://api.deepseek.com/", ["mock-deepseek", "mock-deepseek-backup"]),
     ("https://ark.cn-beijing.volces.com/api/coding/v3", ["mock-ark"]),
 ])
-async def test_provider_preflight_sends_only_keys_bound_to_its_endpoint(monkeypatch, endpoint, expected):
+async def test_provider_preflight_sends_only_keys_bound_to_its_endpoint(monkeypatch, tmp_path, endpoint, expected):
     env = {"ARK_API_KEY_1": "mock-ark", "DEEPSEEK_API_KEY": "mock-deepseek"}
     if len(expected) == 2:
         env["DEEPSEEK_API_KEY_3"] = "mock-deepseek-backup"
+    monkeypatch.setattr(experience_runner, "ENV_RESEARCH", tmp_path / "missing.env")
     monkeypatch.setattr(experience_runner, "os", SimpleNamespace(environ=env))
     requests = []
 
@@ -77,14 +84,36 @@ async def test_provider_preflight_sends_only_keys_bound_to_its_endpoint(monkeypa
     "https://api.deepseek.com.example.test", "https://api.deepseek.com@example.test",
     "http://api.deepseek.com", "https://api.deepseek.com:9443",
 ])
-def test_provider_credentials_reject_untrusted_endpoint_before_environment_lookup(monkeypatch, endpoint):
+def test_provider_credentials_reject_untrusted_endpoint_before_environment_lookup(monkeypatch, tmp_path, endpoint):
     class Environment(dict):
         def get(self, *_):
             pytest.fail("An untrusted endpoint must not trigger any credential lookup")
 
+    research_env = tmp_path / ".env.research"
+    research_env.write_text("DEEPSEEK_API_KEY=mock-should-not-read\n", encoding="utf-8")
+    monkeypatch.setattr(experience_runner, "ENV_RESEARCH", research_env)
     monkeypatch.setattr(experience_runner, "os", SimpleNamespace(environ=Environment()))
     with pytest.raises(ValueError, match="(Unsupported|require HTTPS)"):
         experience_runner.load_keys(endpoint)
+
+
+def test_load_keys_falls_back_to_env_research_with_provider_isolation(monkeypatch, tmp_path):
+    research_env = tmp_path / ".env.research"
+    research_env.write_text(
+        "ARK_API_KEY_1=mock-ark\nDEEPSEEK_API_KEY=mock-deepseek-file\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(experience_runner, "ENV_RESEARCH", research_env)
+    monkeypatch.setattr(experience_runner, "os", SimpleNamespace(environ={}))
+
+    ds = experience_runner.load_keys("https://api.deepseek.com")
+    assert ds.keys == ("mock-deepseek-file",)
+    ark = experience_runner.load_keys("https://ark.cn-beijing.volces.com/api/coding/v3")
+    assert ark.keys == ("mock-ark",)
+
+    # Process environment takes precedence over .env.research
+    monkeypatch.setattr(experience_runner, "os", SimpleNamespace(environ={"DEEPSEEK_API_KEY": "mock-deepseek-env"}))
+    assert experience_runner.load_keys("https://api.deepseek.com").keys == ("mock-deepseek-env",)
 
 
 def test_main_redacts_harness_error_and_exits_2(monkeypatch, tmp_path, capsys):

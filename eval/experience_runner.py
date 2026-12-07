@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
+from dotenv import dotenv_values
 from playwright.async_api import Error as PlaywrightError, async_playwright
 
 from backend.reverie_runtime.sandbox.workspace import contained_path
@@ -28,6 +29,7 @@ from eval.experience_observe import (
 from eval.runner import _write_json_atomic
 
 ROOT = Path(__file__).resolve().parent.parent
+ENV_RESEARCH = ROOT / ".env.research"
 FIXTURES = ROOT / "eval/fixtures/experience_v1"
 CASES = tuple(f"RV-{number:02}" for number in range(1, 20))
 BASELINE = "pre-upgrade-baseline"
@@ -50,11 +52,24 @@ class ProviderCredentials:
             raise ValueError(f"Missing credentials for {self.endpoint}. Set one of these environment variables: {names}.")
 
 
-def load_keys(endpoint: str | None = None, *, required: bool = True) -> ProviderCredentials:
+def load_keys(
+    endpoint: str | None = None,
+    *,
+    required: bool = True,
+    env_file: Path | None = None,
+) -> ProviderCredentials:
     endpoint = (ENDPOINT if endpoint is None else endpoint).rstrip("/")
+    names = credential_names(endpoint)
     keys = tuple(dict.fromkeys(
-        key for name in credential_names(endpoint) if (key := os.environ.get(name, "").strip())
+        key for name in names if (key := (os.environ.get(name) or "").strip())
     ))
+    if not keys:
+        target_env = ENV_RESEARCH if env_file is None else env_file
+        if target_env.is_file():
+            entries = dotenv_values(target_env, interpolate=False)
+            keys = tuple(dict.fromkeys(
+                key for name in names if (key := (entries.get(name) or "").strip())
+            ))
     credentials = ProviderCredentials(endpoint, keys)
     if required:
         credentials.require_keys()
