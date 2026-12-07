@@ -299,6 +299,20 @@ def retention_matrix(text):
     return found == {("东区",10):30,("东区",20):14,("西区",10):30,("西区",20):30}
 
 
+def _goal_evidence_text(items):
+    if not isinstance(items, list):
+        return None
+    observations = []
+    for item in items:
+        if isinstance(item, str):
+            observations.append(item)
+        elif isinstance(item, dict) and isinstance(item.get("observation"), str):
+            observations.append(item["observation"])
+        else:
+            return None
+    return " ".join(observations)
+
+
 def score(raw, spec, directory, independent):
     cid = raw["case_id"]
     current = {p:files for p,files in raw.get("final",{}).items()}
@@ -447,12 +461,8 @@ def score(raw, spec, directory, independent):
         success = [e for _,e in goal if e["data"].get("status") in (None,"completed","success")]
         final_state = next((s.get("goal_progress") for s in raw["sessions"].values() if s.get("goal_progress")), {})
         checks_before_goal = False
-        if success:
+        if success and (evidence_text := _goal_evidence_text(success[-1]["data"].get("evidence", []))) is not None:
             done = success[-1]
-            evidence_text = " ".join(
-                item if isinstance(item, str) else str(item.get("observation", "")) if isinstance(item, dict) else str(item)
-                for item in done["data"].get("evidence", [])
-            )
             successful = [e for _,e in events(raw,"tool/result") if e["seq"] < done["seq"] and not e["data"].get("is_error")]
             calls = {e["data"]["tool_call_id"]:e["data"] for _,e in events(raw,"tool/call")}
             checks_before_goal = all(

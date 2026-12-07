@@ -130,6 +130,17 @@ def resolve_subagent_role(label: str | None) -> str | None:
     return _ROLE_ALIASES.get((label or "").strip().casefold().removesuffix("员"))
 
 
+@dataclass(slots=True)
+class SequentialSubagentAdmission:
+    first_call_id: str
+    spend: SubagentSpend
+    quotes: dict[str, Decimal]
+
+    def reserve_next(self, call_id: str) -> None:
+        if call_id in self.quotes:
+            self.spend.reserve_first({call_id: self.quotes[call_id]})
+
+
 @asynccontextmanager
 async def admit_subagent_costs(parent: RuntimeContext, children: list[tuple[ToolContext, dict]]):
     """Reserve the first payable request for every branch before starting any child."""
@@ -157,10 +168,10 @@ async def admit_subagent_costs(parent: RuntimeContext, children: list[tuple[Tool
                     {"role": "system", "content": subagent_system_prompt(role)},
                     {"role": "user", "content": args["task"].strip()},
                 ], tools)
-        spend.reserve_first(quotes)
+        first_call_id = spend.reserve_wave(quotes)
         for context, _ in children:
             context.metadata.update(subagent_spend=spend, subagent_account_reserved=account is not None)
-        yield
+        yield (SequentialSubagentAdmission(first_call_id, spend, quotes) if first_call_id else None)
 
 
 def subagent_admission_failure(exc: LLMQuotaExceeded | SubagentGoalBudgetExceeded) -> ToolOutput:
@@ -240,6 +251,7 @@ async def _run_child(
             **parent_scope,
             "call_id": ctx.call_id,
         })
+        ctx.metadata["subagent_started"] = True
         return child_id
 
     registered = asyncio.create_task(register_child())

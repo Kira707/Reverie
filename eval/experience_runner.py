@@ -13,16 +13,18 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
-from dotenv import dotenv_values
 from playwright.async_api import Error as PlaywrightError, async_playwright
 
 from backend.reverie_runtime.sandbox.workspace import contained_path
 from eval.experience_browser import HarnessError, Workbench, gateway
-from eval.experience_observe import ENDPOINT, MODEL, Observation, ObservedModel, digest, millis, observe_boundaries, snapshot
+from eval.experience_observe import (
+    ENDPOINT, MODEL, Observation, ObservedModel, credential_names, digest, millis, observe_boundaries, snapshot,
+)
 from eval.runner import _write_json_atomic
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,9 +39,26 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def load_keys():
-    entries = dotenv_values(ROOT / ".env.research", interpolate=False)
-    return tuple(entries.get(f"ARK_API_KEY_{n}") for n in (1, 2, 3) if entries.get(f"ARK_API_KEY_{n}"))
+@dataclass(frozen=True, slots=True)
+class ProviderCredentials:
+    endpoint: str
+    keys: tuple[str, ...] = field(repr=False)
+
+    def require_keys(self) -> None:
+        names = ", ".join(credential_names(self.endpoint))
+        if not self.keys:
+            raise ValueError(f"Missing credentials for {self.endpoint}. Set one of these environment variables: {names}.")
+
+
+def load_keys(endpoint: str | None = None, *, required: bool = True) -> ProviderCredentials:
+    endpoint = (ENDPOINT if endpoint is None else endpoint).rstrip("/")
+    keys = tuple(dict.fromkeys(
+        key for name in credential_names(endpoint) if (key := os.environ.get(name, "").strip())
+    ))
+    credentials = ProviderCredentials(endpoint, keys)
+    if required:
+        credentials.require_keys()
+    return credentials
 
 
 def redact(value, keys):
@@ -91,11 +110,13 @@ def build_identity():
     return subprocess.check_output(["git","rev-parse","HEAD"], cwd=ROOT, text=True).strip()
 
 
-async def check_provider(client, keys):
+async def check_provider(client, credentials: ProviderCredentials):
+    credentials.require_keys()
     statuses = []
-    for key in keys:
+    for key in credentials.keys:
         try:
-            reply = await client.post(f"{ENDPOINT}/chat/completions", headers={"Authorization": "Bearer " + key},
+            reply = await client.post(f"{credentials.endpoint}/chat/completions", follow_redirects=False,
+                headers={"Authorization": "Bearer " + key},
                 json={"model": MODEL, "messages": [{"role": "user", "content": "Reply OK."}], "max_tokens": 16})
             statuses.append(reply.status_code)
         except httpx.HTTPError:
@@ -166,7 +187,7 @@ async def capture(case, directory, key, browser, args, active, client):
     }
 
     def factory(creds, _http):
-        return ObservedModel(obs, base_url=creds.base_url, api_key=key, model_id=creds.model_id,
+        return ObservedModel(obs, base_url=ENDPOINT, api_key=key, model_id=creds.model_id,
                              client=client, provider_id=creds.provider_id)
 
     async with gateway(directory, args.build, key, factory, skills=hidden/"skills" if (hidden/"skills").is_dir() else None,
@@ -205,13 +226,18 @@ async def capture(case, directory, key, browser, args, active, client):
             "workspaces": {pid: path.relative_to(workspace_base).as_posix() for pid,path in obs.roots.items()}}
 
 
-async def run(args, keys, cases, out):
+async def run(args, credentials: ProviderCredentials, cases, out):
+    if credentials.endpoint != ENDPOINT.rstrip("/"):
+        raise ValueError("Provider credentials do not match the benchmark endpoint.")
+    if not (args.score_only and args.no_judge):
+        credentials.require_keys()
+    keys = credentials.keys
     dirs = [(case, contained_path(out, case["case_id"])) for case in cases]
     active = {}
     guard = contained_path(out, "_python")
     guard.mkdir(exist_ok=True)
     shutil.copyfile(Path(__file__).with_name("experience_sitecustomize.py"), guard/"sitecustomize.py")
-    async with httpx.AsyncClient(timeout=90, trust_env=False) as http:
+    async with httpx.AsyncClient(timeout=90, trust_env=False, follow_redirects=False) as http:
         if not args.score_only:
             if args.worker_socket:
                 if not hasattr(asyncio, "open_unix_connection"):
@@ -230,12 +256,12 @@ async def run(args, keys, cases, out):
                 _write_json_atomic(out / "compaction-preflight.json", proof)
                 if not proof["passed"]:
                     raise HarnessError("compaction_preflight_failed")
-            statuses = await check_provider(http, keys)
+            statuses = await check_provider(http, credentials)
             if any(status != 200 for status in statuses):
-                print("方舟预检状态", statuses, flush=True)
+                print("服务商预检状态", statuses, flush=True)
             valid_keys = tuple(key for key, status in zip(keys, statuses, strict=True) if status == 200)
             if not valid_keys:
-                raise HarnessError("ark_preflight_failed")
+                raise HarnessError("provider_preflight_failed")
             async with async_playwright() as playwright:
                 browser = await playwright.chromium.launch(channel=args.browser, executable_path=args.chrome_executable,
                     args=["--disable-background-networking"])
@@ -303,13 +329,14 @@ def main():
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", name):
         p.error("Invalid run name")
     args.run_name = name
+    try:
+        credentials = load_keys(required=not (args.score_only and args.no_judge))
+    except ValueError as exc:
+        p.error(str(exc))
     out = contained_path(ROOT/"var/eval", name)
     args.worker_workspaces = contained_path(out,"_worker_workspaces") if args.worker_socket else None
     out.mkdir(parents=True,exist_ok=True)
-    keys = load_keys()
-    if not keys and (not args.score_only or not args.no_judge):
-        p.error("The Ark credentials are unavailable")
-    safe_logging(keys)
+    safe_logging(credentials.keys)
     manifest = read_json(FIXTURES/"manifest.json")
     cases = [c for c in manifest["cases"] if c["case_id"] in requested]
     lock = out/"run.lock"
@@ -332,7 +359,7 @@ def main():
             args.metadata = params
         if args.metadata["arm"] != args.arm:
             p.error("Arm does not match the run")
-        asyncio.run(run(args,keys,cases,out))
+        asyncio.run(run(args, credentials, cases, out))
     except (HarnessError, PlaywrightError) as exc:
         print("评测环境阻塞", redact(str(exc),keys), file=sys.stderr)
         return 2

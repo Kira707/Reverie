@@ -226,15 +226,12 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
   return (await res.json()) as T;
 }
 
-function readSnapshot<T>(path: string, signal?: AbortSignal): Promise<T> {
-  if (!signal) return apiFetch<T>(path);
-  if (signal.aborted) return Promise.reject(signal.reason);
-  // A superseded view stops waiting immediately. Let an issued read complete so
-  // changing views does not reset the HTTP transfer, including in WebKit.
+export function waitForRequest<T>(request: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const cancel = () => reject(signal.reason);
-    signal.addEventListener('abort', cancel, { once: true });
-    void apiFetch<T>(path).then(
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+    void request.then(
       (value) => {
         signal.removeEventListener('abort', cancel);
         resolve(value);
@@ -245,6 +242,13 @@ function readSnapshot<T>(path: string, signal?: AbortSignal): Promise<T> {
       },
     );
   });
+}
+
+function readSnapshot<T>(path: string, signal?: AbortSignal): Promise<T> {
+  if (!signal) return apiFetch<T>(path);
+  if (signal.aborted) return Promise.reject(signal.reason);
+  // A superseded view stops waiting while the issued read finishes.
+  return waitForRequest(apiFetch<T>(path), signal);
 }
 
 /* --- Auth API --- */
@@ -441,9 +445,9 @@ export function previewProjectFileApi(
     qs.set('start_line', String(lines.start));
     qs.set('end_line', String(lines.end));
   }
-  return readSnapshot<FilePreviewResponse>(
+  return apiFetch<FilePreviewResponse>(
     `/api/projects/${encodeURIComponent(projectId)}/files/preview?${qs.toString()}`,
-    signal,
+    { signal },
   );
 }
 

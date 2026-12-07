@@ -1,6 +1,6 @@
 export class FilePreviewRequest {
   private nextId = 0;
-  private controller: AbortController | null = null;
+  private active: { view: AbortController; transfer: AbortController } | null = null;
 
   isCurrent(id: number) {
     return this.nextId === id;
@@ -9,22 +9,31 @@ export class FilePreviewRequest {
   begin() {
     this.cancel();
     const id = this.nextId;
-    const controller = new AbortController();
-    this.controller = controller;
+    const active = {
+      view: new AbortController(),
+      transfer: new AbortController(),
+    };
+    this.active = active;
 
     return {
       id,
-      signal: controller.signal,
-      isCurrent: () => this.isCurrent(id) && !controller.signal.aborted,
+      signal: active.transfer.signal,
+      viewSignal: active.view.signal,
+      isCurrent: () => this.isCurrent(id) && !active.view.signal.aborted,
       finish: () => {
-        if (this.controller === controller) this.controller = null;
+        if (this.active === active) this.active = null;
       },
     };
   }
 
   cancel() {
     this.nextId += 1;
-    this.controller?.abort();
-    this.controller = null;
+    this.active?.view.abort();
+    this.active = null;
+  }
+
+  cancelTransfer() {
+    this.active?.transfer.abort();
+    this.cancel();
   }
 }

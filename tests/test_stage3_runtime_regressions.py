@@ -125,27 +125,60 @@ async def test_indirect_tool_evidence_is_spotlighted_without_losing_facts(tmp_pa
 
 
 @pytest.mark.parametrize("ceiling", ["account", "goal"])
-async def test_subagent_pair_reserves_before_spawning_and_releases_unused_quota(tmp_path, ceiling):
+@pytest.mark.parametrize("child_cost", [.001, .005])
+async def test_subagent_pair_reserves_before_spawning_and_releases_unused_quota(tmp_path, ceiling, child_cost):
     first = call("subagent", "a", agent_role="review", task="Check the first source.")
     second = call("subagent", "b", agent_role="explore", task="Check the second source.")
-    model = ScriptedModel(batch(first, second), batch(first), LLMResult("Source checked.", usage=LLMUsage(cost_usd=.001)),
-                          LLMResult("Used the evidence."))
-    async with gateway(tmp_path, model, balance="0.010" if ceiling == "account" else "1.0") as (
-        db, manager, store, owner, [session_id],
+    results = [batch(first, second), LLMResult("First source checked.", usage=LLMUsage(cost_usd=child_cost))]
+    if child_cost == .001:
+        results.append(LLMResult("Second source checked.", usage=LLMUsage(cost_usd=child_cost)))
+    if ceiling == "goal":
+        results.append(batch(call("complete_goal", "done", summary="Verified sources", evidence=[
+            {"tool_call_id": "a", "observation": "First source checked"},
+        ])))
+    results.append(LLMResult("Used the evidence."))
+    model = ScriptedModel(*results)
+    balance = Decimal(".010" if ceiling == "account" else "1.0")
+    async with gateway(tmp_path, model, balance=str(balance)) as (
+        _, manager, store, owner, [session_id],
     ):
         opts = ({"mode": "goal", "goal_contract": GoalContract("Review sources", max_cost_usd=.010).to_dict()}
                 if ceiling == "goal" else {})
         cursor = await manager.start_turn(user_id=owner, session_id=session_id, content="Check both sources.", **opts)
         await finish_turn(manager, session_id, cursor)
         log = await store.read(str(session_id))
-        assert not any(event.type == SUBAGENT_START for event in log)
-        assert log[-1].data["stop_reason"] == ("quota_exceeded" if ceiling == "account" else "goal_breaker")
-        cursor = await manager.start_turn(user_id=owner, session_id=session_id, content="Check one source.", mode="standard")
+        started = [event for event in log if event.type == SUBAGENT_START]
+        assert [event.data["call_id"] for event in started] == (["a", "b"] if child_cost == .001 else ["a"])
+        assert all(event.data["turn_id"] == log[-1].data["turn_id"] for event in started)
+        assert all("subagent_wave_size" not in event.data for event in log
+                   if event.type == TOOL_CALL and event.data.get("name") == "subagent")
+        if child_cost == .001:
+            first_end = next(event for event in log if event.type == "subagent/end" and event.data["call_id"] == "a")
+            assert first_end.seq < started[1].seq
+        else:
+            result = next(event for event in log if event.type == TOOL_RESULT and event.data["tool_call_id"] == "b")
+            assert result.data["error_kind"] == "subagent_budget_deferred"
+        assert log[-1].data["stop_reason"] == ("goal_completed" if ceiling == "goal" else "stop")
+        async with manager.admit_subagent_group(owner) as remaining:
+            assert remaining == balance - len(started) * Decimal(str(child_cost))
+
+
+@pytest.mark.parametrize(("ceiling", "stop"), [("account", "quota_exceeded"), ("goal", "goal_breaker")])
+async def test_subagent_wave_still_stops_when_neither_branch_is_affordable(tmp_path, ceiling, stop):
+    model = ScriptedModel(batch(
+        call("subagent", "a", agent_role="review", task="Check the first source."),
+        call("subagent", "b", agent_role="explore", task="Check the second source."),
+    ))
+    async with gateway(tmp_path, model, balance=".001" if ceiling == "account" else "1.0") as (
+        _, manager, store, owner, [session_id],
+    ):
+        opts = ({"mode": "goal", "goal_contract": GoalContract("Review sources", max_cost_usd=.001).to_dict()}
+                if ceiling == "goal" else {})
+        cursor = await manager.start_turn(user_id=owner, session_id=session_id, content="Check both sources.", **opts)
         await finish_turn(manager, session_id, cursor)
         log = await store.read(str(session_id))
-        assert sum(event.type == SUBAGENT_START for event in log) == 1
-        async with manager.admit_subagent_group(owner) as remaining:
-            assert remaining == Decimal(".009" if ceiling == "account" else ".999")
+        assert not any(event.type == SUBAGENT_START for event in log)
+        assert log[-1].data["stop_reason"] == stop
 
 
 async def test_parallel_quota_error_cancels_an_earlier_running_branch_and_skips_remaining_tools(tmp_path):
@@ -179,8 +212,11 @@ async def test_parallel_quota_error_cancels_an_earlier_running_branch_and_skips_
     assert model.closed.is_set() and not (tmp_path / "never.txt").exists()
     assert events[-1].data["stop_reason"] == "quota_exceeded"
     assert any(event.type == AGENT_ERROR and event.data["status_code"] == 402 for event in events)
-    assert {event.data["tool_call_id"] for event in events if event.type == TOOL_RESULT
-            and event.data.get("error_kind") == "not_executed"} == {"slow", "never"}
+    outcomes = {event.data["tool_call_id"]: event.data.get("error_kind")
+                for event in events if event.type == TOOL_RESULT}
+    assert outcomes == {"slow": "cancelled", "denied": "quota_exceeded", "never": "not_executed"}
+    assert any(event.type == "subagent/end" and event.data["call_id"] == "slow"
+               and event.data["status"] == "interrupted" for event in await ctx.store.read(ctx.session_id))
 
 
 async def test_subagent_settlement_returns_unused_reservation_to_the_parallel_wave():
@@ -294,8 +330,20 @@ async def test_goal_ignores_empty_memory_and_unbound_results_but_accepts_negativ
     assert tool_ctx.metadata["goal_completion"]["evidence"][0]["tool_name"] == "grep"
 
 
-@pytest.mark.parametrize(("name", "argv"), [("app.ts", ["tsc", "--version"]), ("app.py", ["pytest", "--help"])])
-async def test_standard_info_commands_do_not_satisfy_verification(tmp_path, name, argv):
+@pytest.mark.parametrize(("name", "argv", "allow_stop"), [
+    *(("app.ts", ["tsc", flag], False) for flag in (
+        "--version", "-v", "-V", "-h", "--help", "--showConfig", "--showconfig",
+        "--init", "--all", "--listFilesOnly",
+    )),
+    *(("app.py", ["pytest", flag], False) for flag in ("--help", "--collect-only", "--markers", "--fixtures", "--co")),
+    ("app.ts", ["npx", "tsc", "-v"], False),
+    ("app.ts", ["tsc", "--noEmit"], True),
+    ("app.ts", ["tsc", "-p", "tsconfig.json", "--noEmit"], True),
+    ("app.ts", ["npx", "tsc", "--noEmit"], True),
+    ("app.ts", ["vitest", "run"], True),
+    ("app.py", ["pytest", "-v", "tests"], True),
+])
+async def test_standard_info_commands_do_not_satisfy_verification(tmp_path, name, argv, allow_stop):
     from backend.reverie_runtime.loop.verification import standard_verification_guard
 
     ctx = runtime(tmp_path, ScriptedModel(), sandbox=LocalRestrictedSandbox(tmp_path), metadata={"turn_id": "current"})
@@ -306,7 +354,7 @@ async def test_standard_info_commands_do_not_satisfy_verification(tmp_path, name
             (TOOL_CALL, {**binding, "arguments": json.dumps(args)}),
             (TOOL_RESULT, {**binding, "is_error": False, "ui_diff": "+update"}),
         ])
-    assert not (await standard_verification_guard(ctx, 1)).allow_stop
+    assert (await standard_verification_guard(ctx, 1)).allow_stop is allow_stop
 
 
 @pytest.mark.parametrize(("markdown", "line", "page"), [

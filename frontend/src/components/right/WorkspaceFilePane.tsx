@@ -26,6 +26,7 @@ import {
   getProjectFileRawUrl,
   isAbortError,
   previewProjectFileApi,
+  waitForRequest,
 } from '@/api/client';
 import { SafeMarkdown } from '@/components/chat/SafeMarkdown';
 import { useProjectStore } from '@/stores/projectStore';
@@ -33,12 +34,13 @@ import { useUiStore } from '@/stores/uiStore';
 import type { FilePreviewResponse, FileTreeNode } from '@/types/api';
 import { FileTypeIcon } from './FileTypeIcon';
 import { InlineFileEditor } from './InlineFileEditor';
-import { FilePreviewRequest } from './filePreviewRequest';
+import type { FilePreviewRequest } from './filePreviewRequest';
 import { PdfDualViewer } from './PdfDualViewer';
 import { ProjectSkillReview } from './ProjectSkills';
 import { splitSourceLines, VirtualizedCodeViewer } from './VirtualizedCodeViewer';
 
 interface WorkspaceFilePaneProps {
+  previewRequest: FilePreviewRequest;
   projectId: string | null;
   projectName: string;
   activeFilePath: string | null;
@@ -88,6 +90,7 @@ function hasUserFiles(nodes: FileTreeNode[]): boolean {
  * - Right pane: real nested workspace FileTreeNode[] with semantic color icons, drag-upload, create/rename/delete
  */
 export function WorkspaceFilePane({
+  previewRequest,
   projectId,
   projectName,
   activeFilePath,
@@ -134,7 +137,6 @@ export function WorkspaceFilePane({
     data?: FilePreviewResponse;
     error?: string;
   } | null>(null);
-  const [previewRequest] = useState(() => new FilePreviewRequest());
   const activePreview = useRef<{ projectId: string | null; path: string | null }>({
     projectId, path: activeFilePath,
   });
@@ -218,7 +220,10 @@ export function WorkspaceFilePane({
         parse_status: 'none',
         parse_error: null,
         parsed_content: null,
-      } : await previewProjectFileApi(pid, path, full || PROJECT_SKILL_DOCUMENT.test(path), lines, request.signal);
+      } : await waitForRequest(
+        previewProjectFileApi(pid, path, full || PROJECT_SKILL_DOCUMENT.test(path), lines, request.signal),
+        request.viewSignal,
+      );
       if (isCurrent()) {
         setPreviewState({ ...identity, data });
         setExternalUpdateDetected(false);
@@ -531,6 +536,7 @@ export function WorkspaceFilePane({
                     ? node.path.slice(0, node.path.lastIndexOf('/'))
                     : '';
                   setSelectedDirPath(parentDir);
+                  if (node.path !== activeFilePath) previewRequest.cancelTransfer();
                   openFileTab(node.path, undefined, undefined, projectId);
                 }
               }}

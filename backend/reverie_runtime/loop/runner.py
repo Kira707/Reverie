@@ -334,10 +334,23 @@ async def _timed_tool(
 
 
 async def _read_wave(
-    ctx: RuntimeContext, calls: list[LLMToolCall], wave: list[int], admitted: dict[int, _Admission],
-) -> AsyncIterator[tuple[int, ToolOutput | None, int, ToolContext]]:
-    contexts = {index: admitted.pop(index).context for index in wave}
-    if calls[wave[0]].name == "subagent":
+    ctx: RuntimeContext, calls: list[LLMToolCall], contexts: dict[int, ToolContext], batch_seq: int,
+) -> AsyncIterator[SessionEvent | tuple[int, ToolOutput | None, int, ToolContext]]:
+    wave = list(contexts)
+    delegated = calls[wave[0]].name == "subagent"
+
+    async def record_calls(*, parallel: bool) -> list[SessionEvent]:
+        size_field = "subagent_wave_size" if delegated else "read_wave_size"
+        wave_fields = {size_field: len(wave), "read_wave_start": wave[0]} if parallel else {}
+        return await ctx.store.append_many(ctx.session_id, [
+            (TOOL_CALL, {
+                **_epoch_fields(ctx), "tool_call_id": calls[slot].id, "name": calls[slot].name,
+                "arguments": calls[slot].arguments, "batch_seq": batch_seq, **wave_fields,
+            })
+            for slot in wave
+        ])
+
+    if delegated:
         from ..tools.builtin.subagent import (
             SubagentBudget, admit_subagent_costs, requested_steps, reserve_subagents, subagent_admission_failure,
         )
@@ -348,20 +361,48 @@ async def _read_wave(
         steps = [requested_steps(args, budget) for _, args in children]
         async with reserve_subagents(ctx, steps, budget) as (ids, error):
             if error:
+                for event in await record_calls(parallel=False):
+                    yield event
                 for index in wave:
                     yield index, ToolOutput(content=error, is_error=True, error_kind="subagent_budget"), 0, contexts[index]
                 return
             for index, reservation in zip(wave, ids, strict=True):
                 contexts[index].metadata["subagent_reservation"] = reservation
+            recorded = False
             try:
-                async with admit_subagent_costs(ctx, children):
-                    async with aclosing(_run_wave_tasks(ctx, calls, contexts, completion_order=True)) as results:
-                        async for result in results:
-                            yield result
+                async with admit_subagent_costs(ctx, children) as sequential:
+                    events = await record_calls(parallel=sequential is None)
+                    recorded = True
+                    for event in events:
+                        yield event
+                    if sequential is None:
+                        async with aclosing(_run_wave_tasks(ctx, calls, contexts, completion_order=True)) as results:
+                            async for result in results:
+                                yield result
+                    else:
+                        first = next(slot for slot in wave if calls[slot].id == sequential.first_call_id)
+                        for index in [first, *(slot for slot in wave if slot != first)]:
+                            context = contexts[index]
+                            if index != first:
+                                try:
+                                    sequential.reserve_next(calls[index].id)
+                                except (LLMQuotaExceeded, SubagentGoalBudgetExceeded) as exc:
+                                    yield index, ToolOutput(
+                                        content=f"Subagent was not started after sequential delegation. {exc}",
+                                        is_error=True, error_kind="subagent_budget_deferred",
+                                    ), 0, context
+                                    continue
+                            output, duration = await _timed_tool(ctx, calls[index], context)
+                            yield index, output, duration, context
             except (LLMQuotaExceeded, SubagentGoalBudgetExceeded) as exc:
+                if not recorded:
+                    for event in await record_calls(parallel=False):
+                        yield event
                 index = wave[0]
                 yield index, subagent_admission_failure(exc), 0, contexts[index]
         return
+    for event in await record_calls(parallel=True):
+        yield event
     async with aclosing(_run_wave_tasks(ctx, calls, contexts)) as results:
         async for result in results:
             yield result
@@ -395,7 +436,10 @@ async def _run_wave_tasks(
         for task in tasks.values():
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        outcomes = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        for index, outcome in zip(tasks, outcomes, strict=True):
+            if isinstance(outcome, tuple) and outcome[0] is not None:
+                contexts[index].metadata["wave_result"] = outcome
 
 
 async def _post_tool(
@@ -518,25 +562,19 @@ async def _execute_tool_calls(
                 digests[slot] = digest
                 last = digest
             if len(wave) > 1:
-                entries = [
-                    (TOOL_CALL, {
-                        **_epoch_fields(ctx), "tool_call_id": calls[slot].id,
-                        "name": calls[slot].name, "arguments": calls[slot].arguments,
-                        **({"subagent_wave_size": len(wave)} if delegation else {"read_wave_size": len(wave)}),
-                        "read_wave_start": index, "batch_seq": batch_seq,
-                    })
-                    for slot in wave
-                ]
-                for event in await ctx.store.append_many(ctx.session_id, entries):
-                    yield ("event", event)
-                if await _is_interrupted(ctx):
-                    yield ("status", "interrupted")
-                    return
                 status = None
                 budget_stop = None
                 settled = set()
-                async with aclosing(_read_wave(ctx, calls, wave, admitted)) as readings:
-                    async for slot, raw_output, execution_ms, tool_ctx in readings:
+                contexts = {slot: admitted.pop(slot).context for slot in wave}
+                async with aclosing(_read_wave(ctx, calls, contexts, batch_seq)) as readings:
+                    async for reading in readings:
+                        if isinstance(reading, SessionEvent):
+                            yield ("event", reading)
+                            if await _is_interrupted(ctx):
+                                status = "interrupted"
+                                break
+                            continue
+                        slot, raw_output, execution_ms, tool_ctx = reading
                         if raw_output is None or await _is_interrupted(ctx):
                             status = "interrupted"
                             break
@@ -560,10 +598,23 @@ async def _execute_tool_calls(
                             break
                 if budget_stop:
                     status, reason, entries = budget_stop
-                    entries.extend(
-                        _not_executed(calls[slot], ctx, f"Tool stopped. {reason}")
-                        for slot in range(index, len(calls)) if slot not in settled
-                    )
+                    for slot in range(index, len(calls)):
+                        if slot in settled:
+                            continue
+                        sibling = calls[slot]
+                        sibling_ctx = contexts.get(slot)
+                        metadata = sibling_ctx.metadata if sibling_ctx is not None else {}
+                        if finished := metadata.get("wave_result"):
+                            output, elapsed = finished
+                            binding = _CallBinding(batch_seq, step, slot, sibling.id, digests[slot])
+                            output = await _post_tool(ctx, hooks, sibling, output, binding)
+                            entries.append((TOOL_RESULT, _tool_result(ctx, sibling, output, digests[slot], elapsed)))
+                        elif metadata.get("subagent_started"):
+                            output = ToolOutput(content=f"Subagent interrupted. {reason}",
+                                                is_error=True, error_kind="cancelled")
+                            entries.append((TOOL_RESULT, _tool_result(ctx, sibling, output, digests[slot], None)))
+                        else:
+                            entries.append(_not_executed(sibling, ctx, f"Tool stopped. {reason}"))
                     for event in await ctx.store.append_many(ctx.session_id, entries):
                         yield ("event", event)
                     yield ("status", status)

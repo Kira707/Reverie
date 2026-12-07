@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from backend.reverie_runtime.llm.openai_compatible import OpenAICompatibleAdapter
 from backend.reverie_runtime.protocols import ExecResult, ToolOutput
@@ -28,6 +29,18 @@ CONTEXT_WINDOW = 23000
 SOFT_TOKENS = 8300
 TARGET_TOKENS = 6300
 SCRIPT_DELAY = 2.0
+
+
+def credential_names(endpoint: str) -> tuple[str, ...]:
+    url = urlsplit(endpoint)
+    if (url.scheme != "https" or url.username is not None or url.password is not None
+        or url.port not in (None, 443) or url.query or url.fragment):
+        raise ValueError("Experience provider endpoints require HTTPS without user info, query or fragment.")
+    if url.hostname == "api.deepseek.com":
+        return ("DEEPSEEK_API_KEY", *(f"DEEPSEEK_API_KEY_{n}" for n in (1, 2, 3)))
+    if re.fullmatch(r"ark\.[a-z0-9-]+\.volces\.com", url.hostname or ""):
+        return tuple(f"ARK_API_KEY_{n}" for n in (1, 2, 3))
+    raise ValueError("Unsupported experience provider host. Use api.deepseek.com or an Ark regional API host.")
 
 
 def millis() -> int:

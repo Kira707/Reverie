@@ -28,7 +28,11 @@ _OBSERVATION_TOOLS = {
     "read", "glob", "grep", "kb_search", "web_search", "web_fetch",
     "run_command", "run_python", "subagent",
 }
-_INFO_FLAGS = {"--help", "-h", "--version", "-V", "--list", "--listTests", "--list-tests", "--collect-only"}
+_INFO_FLAGS = {
+    "--help", "--version", "--list", "--listtests", "--list-tests", "--showconfig", "--init",
+    "--all", "--listfilesonly", "--collect-only", "--markers", "--fixtures", "--co",
+}
+_SHORT_VERSION_PROGRAMS = {"tsc", "vite", "vitest", "jest"}
 
 
 def is_verification_result(data: dict) -> bool:
@@ -59,12 +63,17 @@ def _entrypoint(argv: list[str]) -> set[str]:
         return set()
     program = PurePosixPath(argv[0].replace("\\", "/")).name.lower().removesuffix(".exe").removesuffix(".cmd")
     args = argv[1:]
-    if _INFO_FLAGS.intersection(args) or args[:1] in (["version"], ["help"]):
+    if (any(arg.partition("=")[0].lower() in _INFO_FLAGS or arg in {"-h", "-V"}
+            for arg in args)
+        or args[:1] in (["version"], ["help"])
+        or (program in _SHORT_VERSION_PROGRAMS and "-v" in args)):
         return set()
     if program in {"npx", "uvx", "pnpx"} or (
         program in {"uv", "poetry", "pipenv", "pnpm"} and args[:1] in (["run"], ["exec"])
     ):
-        return _entrypoint([arg for arg in args if not arg.startswith("-")][int(program in {"uv", "poetry", "pipenv", "pnpm"}):])
+        nested = args[1:] if program in {"uv", "poetry", "pipenv", "pnpm"} else args
+        entry = next((index for index, arg in enumerate(nested) if not arg.startswith("-")), len(nested))
+        return _entrypoint(nested[entry:])
     if program in {"python", "python3", "py"} and args[:1] == ["-m"]:
         if args[1:2] in (["json.tool"], ["tomllib"]):
             return {"config"}

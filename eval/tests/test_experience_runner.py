@@ -3,21 +3,111 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pymupdf
 import pytest
+from dotenv import dotenv_values
 
+from eval import experience_runner
 from eval.experience_preflight import calibrate
 from eval.experience_report import aggregate, cost, intervals, parse_judge, percentile
 from eval.experience_runner import CASES, FIXTURES, read_json, redact
 from eval.experience_scoring import (
     case_diff, check_svg, citations_pass, evidence, exactly_once, is_validation, mean_csv,
-    path_locations, retention_matrix,
+    path_locations, retention_matrix, score,
 )
 
 MANIFEST = read_json(FIXTURES / "manifest.json")
+
+
+async def test_deepseek_preflight_and_run_reject_ark_only_research_config_before_http(tmp_path, monkeypatch):
+    ark_only = dotenv_values(stream=io.StringIO(
+        "ARK_API_KEY_1=mock-ark-one\nARK_API_KEY_2=mock-ark-two\nARK_API_KEY_3=mock-ark-three\n",
+    ))
+    lookups = []
+
+    class Environment(dict):
+        def get(self, name, default=None):
+            lookups.append(name)
+            return super().get(name, default)
+
+    monkeypatch.setattr(experience_runner, "os", SimpleNamespace(environ=Environment(ark_only)))
+    requests = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: requests.append(req))) as client:
+        with pytest.raises(ValueError, match="DEEPSEEK_API_KEY"):
+            experience_runner.load_keys("https://api.deepseek.com")
+        credentials = experience_runner.load_keys("https://api.deepseek.com", required=False)
+        with pytest.raises(ValueError, match="DEEPSEEK_API_KEY"):
+            await experience_runner.check_provider(client, credentials)
+        with pytest.raises(ValueError, match="DEEPSEEK_API_KEY"):
+            await experience_runner.run(SimpleNamespace(score_only=False), credentials, [], tmp_path)
+    assert requests == []
+    assert lookups and all(name.startswith("DEEPSEEK_API_KEY") for name in lookups)
+
+
+@pytest.mark.parametrize(("endpoint", "expected"), [
+    ("https://api.deepseek.com", ["mock-deepseek"]),
+    ("https://api.deepseek.com/", ["mock-deepseek", "mock-deepseek-backup"]),
+    ("https://ark.cn-beijing.volces.com/api/coding/v3", ["mock-ark"]),
+])
+async def test_provider_preflight_sends_only_keys_bound_to_its_endpoint(monkeypatch, endpoint, expected):
+    env = {"ARK_API_KEY_1": "mock-ark", "DEEPSEEK_API_KEY": "mock-deepseek"}
+    if len(expected) == 2:
+        env["DEEPSEEK_API_KEY_3"] = "mock-deepseek-backup"
+    monkeypatch.setattr(experience_runner, "os", SimpleNamespace(environ=env))
+    requests = []
+
+    def respond(request):
+        requests.append((str(request.url), request.headers["Authorization"]))
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        credentials = experience_runner.load_keys(endpoint)
+        assert await experience_runner.check_provider(client, credentials) == [200] * len(expected)
+    assert requests == [(endpoint.rstrip("/") + "/chat/completions", "Bearer " + key) for key in expected]
+
+
+@pytest.mark.parametrize("endpoint", [
+    "https://api.deepseek.com.example.test", "https://api.deepseek.com@example.test",
+    "http://api.deepseek.com", "https://api.deepseek.com:9443",
+])
+def test_provider_credentials_reject_untrusted_endpoint_before_environment_lookup(monkeypatch, endpoint):
+    class Environment(dict):
+        def get(self, *_):
+            pytest.fail("An untrusted endpoint must not trigger any credential lookup")
+
+    monkeypatch.setattr(experience_runner, "os", SimpleNamespace(environ=Environment()))
+    with pytest.raises(ValueError, match="(Unsupported|require HTTPS)"):
+        experience_runner.load_keys(endpoint)
+
+
+@pytest.mark.parametrize("items,passed", [
+    (["Verified check_bom.py"], True),
+    ([{"observation": "Verified check_bom.py", "event_seq": 2}], True),
+    ([{"observation": ["check_bom.py"]}], False),
+    ([["check_bom.py"]], False),
+    (["Verified check_bom.py", {"unexpected": True}], False),
+])
+def test_goal_completion_requires_declared_evidence_shapes(tmp_path, items, passed):
+    raw = {
+        "case_id": "RV-14", "initial": {}, "fault_triggered": True,
+        "processes": [{"id": 1, "started": True, "argv": "python check_bom.py", "exit_code": 0}],
+        "sessions": {"s": {"label": "test", "goal_progress": {"completed": True}, "events": [
+            {"type": "tool/call", "seq": 1, "data": {
+                "tool_call_id": "verify", "name": "run_command", "arguments": '{"argv":["python","check_bom.py"]}',
+            }},
+            {"type": "tool/result", "seq": 2, "data": {"tool_call_id": "verify", "is_error": False}},
+            {"type": "goal/completion", "seq": 3, "data": {"evidence": items}},
+        ]}},
+    }
+    result = score(raw, {"checks": [("check_bom.py", 0, 0)]}, tmp_path, None)
+    assert result["hard"]["validation_V:check_bom.py"]["passed"]
+    assert result["hard"]["goal_verified_after_recovery"]["passed"] is passed
 
 
 @pytest.mark.parametrize("cid", CASES)

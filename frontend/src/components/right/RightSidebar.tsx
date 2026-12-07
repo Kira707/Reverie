@@ -16,6 +16,7 @@ import { ExtensionsTab } from './ExtensionsTab';
 import { FileTypeIcon } from './FileTypeIcon';
 import { TurnTraceTab } from './TurnTraceTab';
 import { WorkspaceFilePane } from './WorkspaceFilePane';
+import { FilePreviewRequest } from './filePreviewRequest';
 
 interface RightSidebarProps {
   projectId: string | null;
@@ -58,6 +59,7 @@ export function RightSidebar({
   );
   const activeRightTabId = activeRightTabIdByProject[scope] ?? null;
 
+  const [previewRequest] = useState(() => new FilePreviewRequest());
   const [pathHint, setPathHint] = useState<{ value: string; top: number; scope: string } | null>(null);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dropIndicator, setDropIndicator] = useState<{
@@ -214,7 +216,10 @@ export function RightSidebar({
                   <button
                     type="button"
                     draggable={false}
-                    onClick={() => setActiveRightTab(tab.id, scope)}
+                    onClick={() => {
+                      if (!isActive) previewRequest.cancelTransfer();
+                      setActiveRightTab(tab.id, scope);
+                    }}
                     title={tab.filePath}
                     aria-label={tab.filePath}
                     data-path-hint={tab.filePath}
@@ -236,6 +241,7 @@ export function RightSidebar({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (isActive) previewRequest.cancelTransfer();
                       closeRightTab(tab.id, scope);
                     }}
                     title="关闭标签页"
@@ -413,6 +419,7 @@ export function RightSidebar({
         <TurnTraceTab sessionId={sessionId} initialTurnIndex={activeTab.turnIndex} contextRevision={contextRevision} />
       ) : (
         <WorkspaceFilePane
+          previewRequest={previewRequest}
           projectId={projectId}
           projectName={projectName}
           activeFilePath={activeTab?.kind === 'file' ? (activeTab.filePath ?? null) : null}

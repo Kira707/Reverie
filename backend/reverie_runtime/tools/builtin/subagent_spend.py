@@ -54,6 +54,21 @@ class SubagentSpend:
         self._check(sum(quotes.values(), Decimal(0)))
         self.pending.update(quotes)
 
+    def reserve_wave(self, quotes: dict[str, Decimal]) -> str | None:
+        """Reserve the whole wave, or return the first affordable branch for serial execution."""
+        try:
+            self.reserve_first(quotes)
+        except (LLMQuotaExceeded, SubagentGoalBudgetExceeded):
+            if len(quotes) > 1:
+                for call_id, quote in quotes.items():
+                    try:
+                        self.reserve_first({call_id: quote})
+                    except (LLMQuotaExceeded, SubagentGoalBudgetExceeded):
+                        continue
+                    return call_id
+            raise
+        return None
+
     @asynccontextmanager
     async def request(self, call_id: str, messages: list[dict], tools: list[dict]):
         # Reservation and settlement have no await points and run on the owning event loop.
