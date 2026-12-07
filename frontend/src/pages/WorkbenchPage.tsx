@@ -296,7 +296,7 @@ export function WorkbenchPage() {
   const workspaceProjectId = routeProjectId ?? activeProject?.id ?? null;
   const handleOpenFilePreview = useCallback(
     (path: string, start?: number, end?: number) => {
-      previewRequest.cancelTransfer();
+      previewRequest.cancelTransferUnless(`${workspaceProjectId ?? ''}\0${path}`);
       openFileTab(path, start, end, workspaceProjectId);
     },
     [openFileTab, previewRequest, workspaceProjectId],

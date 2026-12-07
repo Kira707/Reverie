@@ -346,6 +346,7 @@ async def test_goal_ignores_empty_memory_and_unbound_results_but_accepts_negativ
     ("app.ts", ["npx", "tsc", "--noEmit"], True),
     ("app.ts", ["vitest", "run"], True),
     ("app.py", ["pytest", "-v", "tests"], True),
+    ("app.py", ["pytest", "--setup-show", "tests"], True),
 ])
 async def test_standard_info_commands_do_not_satisfy_verification(tmp_path, name, argv, allow_stop):
     from backend.reverie_runtime.loop.verification import standard_verification_guard

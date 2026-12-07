@@ -74,9 +74,11 @@ describe('workspace preview requests', () => {
     expect(fetch).toHaveBeenCalledWith('/api/sessions/session/status', expect.any(Object));
   });
 
-  it('aborts an in-flight preview when a shared workbench citation click opens another file', async () => {
+  it('keeps an in-flight preview alive when clicking another citation in the same file, and aborts on cross-file citation clicks', async () => {
     const aborted: string[] = [];
-    const fetch = vi.fn((url: string, options: RequestInit) => new Promise<Response>((_, reject) => {
+    let resolveFirst!: (response: Response) => void;
+    const fetch = vi.fn((url: string, options: RequestInit) => new Promise<Response>((resolve, reject) => {
+      if (url.includes('same.py')) resolveFirst = resolve;
       options.signal!.addEventListener('abort', () => {
         aborted.push(url);
         reject(options.signal!.reason);
@@ -84,13 +86,24 @@ describe('workspace preview requests', () => {
     }));
     vi.stubGlobal('fetch', fetch);
     const shared = new FilePreviewRequest();
-    const current = shared.begin();
-    const pending = previewProjectFileApi('proj', 'old.py', false, undefined, current.signal).catch(isAbortError);
+    const current = shared.begin('proj\0same.py');
+    const pending = previewProjectFileApi('proj', 'same.py', false, undefined, current.signal);
 
-    // Simulates WorkbenchPage.handleOpenFilePreview cancelling the active transfer before openFileTab()
-    shared.cancelTransfer();
-    await expect(pending).resolves.toBe(true);
-    expect(current.signal.aborted).toBe(true);
+    // Clicking a second citation in the same file keeps the in-flight request intact
+    expect(shared.cancelTransferUnless('proj\0same.py')).toBe(false);
+    expect(current.signal.aborted).toBe(false);
+    expect(current.isCurrent()).toBe(true);
+
+    resolveFirst(Response.json({ path: 'same.py', content: 'line 1\nline 2\n', size_bytes: 14, truncated: false, preview_kind: 'text', editable: true, etag: 'v1' }));
+    await expect(pending).resolves.toMatchObject({ path: 'same.py', content: 'line 1\nline 2\n' });
+    current.finish();
+
+    // Cross-file citation click aborts the previous file's in-flight transfer
+    const next = shared.begin('proj\0old.py');
+    const oldPending = previewProjectFileApi('proj', 'old.py', false, undefined, next.signal).catch(isAbortError);
+    expect(shared.cancelTransferUnless('proj\0other.py')).toBe(true);
+    await expect(oldPending).resolves.toBe(true);
+    expect(next.signal.aborted).toBe(true);
     expect(aborted).toEqual(['/api/projects/proj/files/preview?path=old.py']);
   });
 });

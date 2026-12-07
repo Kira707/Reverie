@@ -65,139 +65,164 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  * until the returned cleanup function is called or HTTP 401 is encountered.
  */
 export function subscribeUserEvents(handlers: UserEventsHandlers): () => void {
-  const controller = new AbortController();
-  let stopped = false;
+  let controller = new AbortController();
+  let disposed = false;
+  let paused = false;
+  let hasConnectedOnce = false;
+  let loopGeneration = 0;
 
-  const stopOnPageHide = () => {
-    stopped = true;
-    controller.abort();
-  };
-  if (typeof window !== 'undefined') {
-    window.addEventListener('pagehide', stopOnPageHide);
-  }
+  const startLoop = () => {
+    const gen = ++loopGeneration;
+    const localController = new AbortController();
+    controller = localController;
 
-  const runLoop = async () => {
-    let attempt = 0;
-    let hasConnectedOnce = false;
+    const runLoop = async () => {
+      let attempt = 0;
 
-    while (!stopped && !controller.signal.aborted) {
-      let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
-      let resyncTriggered = false;
-
-      try {
-        const res = await fetch('/api/events', {
-          method: 'GET',
-          headers: { Accept: 'text/event-stream' },
-          credentials: 'include',
-          signal: controller.signal,
-        });
-
-        if (res.status === 401 || res.status === 403) {
-          handlers.onUnauthorized?.();
-          return;
-        }
-
-        if (!res.ok || !res.body) {
-          throw new Error(`User events HTTP ${res.status}`);
-        }
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
-
-        const resetWatchdog = () => {
-          if (watchdogTimer !== null) clearTimeout(watchdogTimer);
-          watchdogTimer = setTimeout(() => {
-            void reader.cancel('user-events watchdog timeout');
-          }, HEARTBEAT_WATCHDOG_MS);
-        };
-
-        resetWatchdog();
+      while (!disposed && !paused && gen === loopGeneration && !localController.signal.aborted) {
+        let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+        let resyncTriggered = false;
 
         try {
-          while (!stopped && !controller.signal.aborted) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            resetWatchdog();
-            buffer += decoder.decode(value, { stream: true });
+          const res = await fetch('/api/events', {
+            method: 'GET',
+            headers: { Accept: 'text/event-stream' },
+            credentials: 'include',
+            signal: localController.signal,
+          });
 
-            const frames = buffer.split(/\r?\n\r?\n/);
-            buffer = frames.pop() ?? '';
+          if (res.status === 401 || res.status === 403) {
+            handlers.onUnauthorized?.();
+            return;
+          }
 
-            for (const frame of frames) {
-              const lines = frame.split(/\r?\n/);
-              let eventName = 'message';
-              const dataLines: string[] = [];
+          if (!res.ok || !res.body) {
+            throw new Error(`User events HTTP ${res.status}`);
+          }
 
-              for (const rawLine of lines) {
-                if (rawLine.startsWith(':')) continue;
-                if (rawLine.startsWith('event:')) {
-                  eventName = rawLine.slice(6).trim();
-                } else if (rawLine.startsWith('data:')) {
-                  dataLines.push(rawLine.slice(5).trimStart());
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder('utf-8');
+          let buffer = '';
+
+          const resetWatchdog = () => {
+            if (watchdogTimer !== null) clearTimeout(watchdogTimer);
+            watchdogTimer = setTimeout(() => {
+              void reader.cancel('user-events watchdog timeout');
+            }, HEARTBEAT_WATCHDOG_MS);
+          };
+
+          resetWatchdog();
+
+          try {
+            while (!disposed && !paused && gen === loopGeneration && !localController.signal.aborted) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              resetWatchdog();
+              buffer += decoder.decode(value, { stream: true });
+
+              const frames = buffer.split(/\r?\n\r?\n/);
+              buffer = frames.pop() ?? '';
+
+              for (const frame of frames) {
+                const lines = frame.split(/\r?\n/);
+                let eventName = 'message';
+                const dataLines: string[] = [];
+
+                for (const rawLine of lines) {
+                  if (rawLine.startsWith(':')) continue;
+                  if (rawLine.startsWith('event:')) {
+                    eventName = rawLine.slice(6).trim();
+                  } else if (rawLine.startsWith('data:')) {
+                    dataLines.push(rawLine.slice(5).trimStart());
+                  }
+                }
+
+                if (dataLines.length === 0) continue;
+                const rawData = dataLines.join('\n').trim();
+                if (!rawData) continue;
+
+                let parsed: unknown;
+                try {
+                  parsed = JSON.parse(rawData);
+                } catch {
+                  continue;
+                }
+
+                if (eventName === 'stream/ready') {
+                  const isReconnect = hasConnectedOnce;
+                  hasConnectedOnce = true;
+                  attempt = 0;
+                  handlers.onReady?.(isReconnect);
+                } else if (eventName === 'session.status_changed') {
+                  handlers.onSessionStatusChanged?.(parsed as SessionStatusChangedPayload);
+                } else if (eventName === 'project.files_changed') {
+                  handlers.onProjectFilesChanged?.(parsed as ProjectFilesChangedPayload);
+                } else if (eventName === 'memory.changed') {
+                  handlers.onMemoryChanged?.();
+                } else if (eventName === 'stream/resync_required') {
+                  resyncTriggered = true;
+                  handlers.onResyncRequired?.();
                 }
               }
-
-              if (dataLines.length === 0) continue;
-              const rawData = dataLines.join('\n').trim();
-              if (!rawData) continue;
-
-              let parsed: unknown;
-              try {
-                parsed = JSON.parse(rawData);
-              } catch {
-                continue;
-              }
-
-              if (eventName === 'stream/ready') {
-                const isReconnect = hasConnectedOnce;
-                hasConnectedOnce = true;
-                attempt = 0;
-                handlers.onReady?.(isReconnect);
-              } else if (eventName === 'session.status_changed') {
-                handlers.onSessionStatusChanged?.(parsed as SessionStatusChangedPayload);
-              } else if (eventName === 'project.files_changed') {
-                handlers.onProjectFilesChanged?.(parsed as ProjectFilesChangedPayload);
-              } else if (eventName === 'memory.changed') {
-                handlers.onMemoryChanged?.();
-              } else if (eventName === 'stream/resync_required') {
-                resyncTriggered = true;
-                handlers.onResyncRequired?.();
-              }
+            }
+          } finally {
+            if (watchdogTimer !== null) clearTimeout(watchdogTimer);
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignore
             }
           }
-        } finally {
-          if (watchdogTimer !== null) clearTimeout(watchdogTimer);
-          try {
-            reader.releaseLock();
-          } catch {
-            // Ignore
-          }
+        } catch (err) {
+          if (disposed || paused || gen !== loopGeneration || localController.signal.aborted) return;
+          if (err instanceof DOMException && err.name === 'AbortError') return;
         }
-      } catch (err) {
-        if (stopped || controller.signal.aborted) return;
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-      }
 
-      if (stopped || controller.signal.aborted) return;
-      attempt += 1;
-      const waitMs = resyncTriggered
-        ? 800
-        : Math.min(BASE_RETRY_MS * 2 ** (attempt - 1), MAX_RETRY_MS);
-      try {
-        await delay(waitMs, controller.signal);
-      } catch {
-        return;
+        if (disposed || paused || gen !== loopGeneration || localController.signal.aborted) return;
+        attempt += 1;
+        const waitMs = resyncTriggered
+          ? 800
+          : Math.min(BASE_RETRY_MS * 2 ** (attempt - 1), MAX_RETRY_MS);
+        try {
+          await delay(waitMs, localController.signal);
+        } catch {
+          return;
+        }
       }
+    };
+
+    void runLoop();
+  };
+
+  const stopOnPageHide = () => {
+    if (disposed) return;
+    paused = true;
+    controller.abort();
+  };
+
+  const resumeOnPageShow = (event: PageTransitionEvent) => {
+    if (disposed) return;
+    if (event.persisted || paused) {
+      paused = false;
+      hasConnectedOnce = true;
+      handlers.onResyncRequired?.();
+      startLoop();
     }
   };
 
-  void runLoop();
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', stopOnPageHide);
+    window.addEventListener('pageshow', resumeOnPageShow);
+  }
+
+  startLoop();
 
   return () => {
-    stopped = true;
+    disposed = true;
+    paused = true;
     if (typeof window !== 'undefined') {
       window.removeEventListener('pagehide', stopOnPageHide);
+      window.removeEventListener('pageshow', resumeOnPageShow);
     }
     controller.abort();
   };

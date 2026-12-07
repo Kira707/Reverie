@@ -195,7 +195,7 @@ export function WorkspaceFilePane({
     pid: string, path: string, full = false, lines?: { start: number; end: number },
   ) => {
     if (activePreview.current.projectId !== pid || activePreview.current.path !== path) return;
-    const request = previewRequest.begin();
+    const request = previewRequest.begin(`${pid}\0${path}`);
     const identity = { projectId: pid, path, requestId: request.id };
     const isCurrent = () => (
       request.isCurrent() &&

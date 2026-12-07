@@ -31,7 +31,7 @@ _OBSERVATION_TOOLS = {
 _INFO_FLAGS = {
     "--help", "--version", "--list", "--listtests", "--list-tests", "--showconfig", "--init",
     "--all", "--listfilesonly", "--collect-only", "--markers", "--fixtures", "--fixtures-per-test",
-    "--setup-plan", "--setup-only", "--setup-show", "--co",
+    "--setup-plan", "--setup-only", "--co",
 }
 _SHORT_VERSION_PROGRAMS = {"tsc", "vite", "vitest", "jest"}
 
