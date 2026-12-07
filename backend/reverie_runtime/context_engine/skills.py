@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from itertools import islice
 from pathlib import Path
@@ -14,9 +14,8 @@ import yaml
 from ..sandbox.workspace import PathContainmentError, contained_path, open_contained_file
 
 DEFAULT_SKILLS_DIR = Path(__file__).resolve().parent.parent / "data" / "skills"
-PROJECT_SKILLS_PATH = ".reverie/skills"
+PROJECT_SKILL_PATHS = (".agents/skills", ".reverie/skills")
 PROJECT_SKILL_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)
-PROJECT_SKILL_STATUSES = ("experimental", "active", "disabled")
 _MAX_PROJECT_SKILL_BYTES = 2 * 1024 * 1024
 
 
@@ -66,7 +65,7 @@ class SkillScanResult:
 
 def _parse_frontmatter(text: str, rel_path: str) -> tuple[dict[str, Any] | None, str, SkillDiagnostic | None]:
     lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
+    if not lines or lines[0].removeprefix("\ufeff").strip() != "---":
         return (
             None,
             "",
@@ -128,14 +127,17 @@ def _parse_frontmatter(text: str, rel_path: str) -> tuple[dict[str, Any] | None,
 
 def _list_subdir_files(base: Path, subdir_name: str) -> tuple[str, ...]:
     sub = base / subdir_name
-    if sub.is_symlink() or not sub.is_dir():
+    if sub.is_symlink() or sub.is_junction() or not sub.is_dir():
         return ()
-    files = [
-        p.relative_to(base).as_posix()
-        for p in sorted(sub.rglob("*"))
-        if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(base.resolve())
-    ]
-    return tuple(files)
+    root = base.resolve()
+    files = []
+    for directory, dirs, names in sub.walk():
+        dirs[:] = [name for name in dirs if not (directory / name).is_junction()]
+        for name in names:
+            path = directory / name
+            if not path.is_symlink() and not path.is_junction() and path.is_file() and path.resolve().is_relative_to(root):
+                files.append(path.relative_to(base).as_posix())
+    return tuple(sorted(files))
 
 
 def _bounded_bytes(root: Path, path: str) -> bytes:
@@ -149,20 +151,28 @@ def _bounded_bytes(root: Path, path: str) -> bytes:
 
 
 def scan_project_skills(workspace_root: Path) -> SkillScanResult:
-    try:
-        root = contained_path(workspace_root, PROJECT_SKILLS_PATH)
-    except PathContainmentError:
-        return SkillScanResult()
-    if root != workspace_root.resolve() / PROJECT_SKILLS_PATH:
-        return SkillScanResult()
-    return scan_skills(root, project=True)
+    workspace_root = workspace_root.resolve()
+    skills: dict[str, SkillRecord] = {}
+    diagnostics: list[SkillDiagnostic] = []
+    for prefix in PROJECT_SKILL_PATHS:
+        try:
+            root = contained_path(workspace_root, prefix)
+        except (PathContainmentError, OSError, RuntimeError):
+            continue
+        if root != workspace_root / prefix:
+            continue
+        scan = scan_skills(root, project=True)
+        for skill in scan.skills:
+            skills.setdefault(skill.name, replace(skill, source_path=f"{prefix}/{skill.source_path}"))
+        diagnostics.extend(replace(item, path=f"{prefix}/{item.path}") for item in scan.diagnostics)
+    return SkillScanResult(tuple(sorted(skills.values(), key=lambda skill: skill.name)), tuple(diagnostics))
 
 
 def project_skill_with_status(workspace_root: Path, skill: SkillRecord, status: str) -> bytes:
-    path = f"{PROJECT_SKILLS_PATH}/{skill.source_path}"
+    path = skill.source_path
     data = _bounded_bytes(workspace_root.resolve(), path)
     if hashlib.sha256(data).hexdigest() != skill.document_sha256:
-        raise ValueError("Skill document changed during review")
+        raise ValueError("Skill document changed while updating its status")
     raw = data.decode("utf-8")
     meta, _, diagnostic = _parse_frontmatter(raw, path)
     if diagnostic is not None or meta is None:
@@ -181,6 +191,21 @@ def project_skill_revision(data: bytes, resources: tuple[tuple[str, str], ...]) 
     return digest.hexdigest()
 
 
+def project_skill_document_path(path: str) -> bool:
+    directory, _, filename = path.rpartition("/")
+    prefix, _, slug = directory.rpartition("/")
+    return filename == "SKILL.md" and prefix in PROJECT_SKILL_PATHS and bool(PROJECT_SKILL_SLUG.fullmatch(slug))
+
+
+def project_skill_versions(skills: list[SkillRecord]) -> dict[str, str]:
+    """Index loaded revisions by name and downloaded skill documents by workspace path."""
+    return {
+        key: version
+        for skill in skills
+        for key, version in ((skill.name, skill.revision), (skill.source_path, skill.document_sha256))
+    }
+
+
 def scan_skills(skills_dir: Path | str = DEFAULT_SKILLS_DIR, *, project: bool = False) -> SkillScanResult:
     """Hot-scan single-file `.md` skills and directory packages (`SKILL.md + scripts/ + references/`)."""
     root = Path(skills_dir)
@@ -189,7 +214,7 @@ def scan_skills(skills_dir: Path | str = DEFAULT_SKILLS_DIR, *, project: bool = 
 
     candidates: list[tuple[Path, Path | None]] = []
     for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        if entry.is_symlink():
+        if entry.is_symlink() or (project and entry.is_junction()):
             continue
         if not project and entry.is_file() and entry.suffix.lower() == ".md":
             candidates.append((entry, None))
@@ -197,7 +222,7 @@ def scan_skills(skills_dir: Path | str = DEFAULT_SKILLS_DIR, *, project: bool = 
             if project and (not PROJECT_SKILL_SLUG.fullmatch(entry.name) or len(entry.name) > 64):
                 continue
             skill_md = entry / "SKILL.md"
-            if not skill_md.is_symlink() and skill_md.is_file():
+            if not skill_md.is_symlink() and not (project and skill_md.is_junction()) and skill_md.is_file():
                 candidates.append((skill_md, entry))
 
     skills: list[SkillRecord] = []
@@ -244,9 +269,9 @@ def scan_skills(skills_dir: Path | str = DEFAULT_SKILLS_DIR, *, project: bool = 
         seen_names.add(name)
 
         mode = str(meta.get("mode") or "pull").strip().lower()
-        status = str(meta.get("status") or "experimental") if project else "active"
-        if project and (pkg_dir is None or name != pkg_dir.name or status not in PROJECT_SKILL_STATUSES):
-            diagnostics.append(SkillDiagnostic(rel_path, 2, "Name must match the folder and status must be valid"))
+        status = "disabled" if project and meta.get("status") == "disabled" else "active"
+        if project and (pkg_dir is None or name != pkg_dir.name):
+            diagnostics.append(SkillDiagnostic(rel_path, 2, "Name must match the folder"))
             continue
         if project and not body:
             diagnostics.append(SkillDiagnostic(rel_path, 2, "Skill instructions are empty"))
@@ -330,7 +355,7 @@ def read_skill_resource(
         data = _bounded_bytes(skill.skill_dir, resource_path)
         expected = dict(skill.resource_hashes).get(resource_path)
         if hashlib.sha256(data).hexdigest() != expected:
-            raise ValueError("Skill resource changed after approval")
+            raise ValueError("Skill resource changed after scanning")
         text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         lines = list(islice(text.splitlines(keepends=True), start_line - 1, start_line + max_lines))
         return "".join(lines[:max_lines]), start_line + max_lines if len(lines) > max_lines else None

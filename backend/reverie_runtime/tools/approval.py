@@ -203,6 +203,11 @@ def _readonly_git_workspace(root: Path, cwd: str) -> bool:
 
 
 def effective_tool_permission(ctx: RuntimeContext, call: LLMToolCall, permission: str) -> str:
+    if call.name == "web_fetch" and permission == "read":
+        try:
+            return "write" if "save_to" in parse_arguments(call.arguments) else permission
+        except ToolArgumentError:
+            return permission
     if call.name != "run_command" or permission != "exec":
         return permission
     try:
@@ -389,13 +394,15 @@ class ApprovalPolicy:
             return denial
         if call.name == "submit_plan":
             return ExecutionDecision(action="ask", reason="The submitted plan requires approval")
+        permission = effective_tool_permission(ctx, call, permission) if call.name == "web_fetch" else permission
         metadata = ctx.metadata if ctx is not None else {}
-        if metadata.get("record_authored_rule") is not None and call.name in {"write", "edit"}:
+        if metadata.get("record_authored_rule") is not None and call.name in {"write", "edit", "web_fetch"}:
             from ..context_engine.workspace_rules import workspace_rule_name
             from ..sandbox.workspace import workspace_relative_path
 
             try:
-                path = workspace_relative_path(parse_arguments(call.arguments)["path"]).as_posix()
+                key = "save_to" if call.name == "web_fetch" else "path"
+                path = workspace_relative_path(parse_arguments(call.arguments)[key]).as_posix()
             except (KeyError, ValueError):
                 path = ""
             if workspace_rule_name(path) is not None:

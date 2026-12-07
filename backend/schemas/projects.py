@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 ParseStatus = Literal["none", "queued", "ready", "failed"]
 PreviewKind = Literal["text", "markdown", "pdf", "image", "csv", "html", "binary"]
-ProjectSkillStatus = Literal["experimental", "active", "disabled"]
+ProjectSkillStatus = Literal["active", "disabled"]
 
 
 class WorkspaceInstructionOut(BaseModel):

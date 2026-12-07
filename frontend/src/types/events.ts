@@ -57,6 +57,8 @@ export interface ToolSource extends ToolSourceLocation {
   runtime_status?: string;
   project_skill_revision?: string;
   final_url?: string;
+  saved_path?: string;
+  saved_sha256?: string;
   provider?: string;
   urls?: string[];
   server?: string;
@@ -77,7 +79,7 @@ export type EventFilterCategory =
   | 'tool_subagent'
   | 'context_control';
 
-export type UsagePurpose = 'step' | 'compaction' | 'subagent' | 'goal_report' | 'memory_discovery' | 'title';
+export type UsagePurpose = 'step' | 'compaction' | 'subagent' | 'goal_report' | 'error_report' | 'memory_discovery' | 'title';
 
 export interface InteractionQuestion {
   id: string;

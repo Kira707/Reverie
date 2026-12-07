@@ -302,7 +302,7 @@ export interface ProjectUpdate {
   settings_json?: Record<string, unknown>;
 }
 
-export type ProjectSkillStatus = 'experimental' | 'active' | 'disabled';
+export type ProjectSkillStatus = 'active' | 'disabled';
 
 export interface ProjectSkillOut {
   name: string;

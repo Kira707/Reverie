@@ -1,6 +1,6 @@
 {
   "name": "web_fetch",
-  "description": "Retrieve readable Markdown from a public HTTP or HTTPS page. Use a focused max_chars limit when only a small excerpt is needed.",
+  "description": "Retrieve readable Markdown from a public HTTP or HTTPS page, or save the full decoded source text to the workspace.",
   "permission": "read",
   "stops_turn": false,
   "parameters": {
@@ -16,7 +16,13 @@
         "type": "integer",
         "minimum": 500,
         "maximum": 40000,
-        "description": "Maximum characters of extracted text to return (default: 12000)."
+        "description": "Maximum characters of extracted text to return (default: 12000). Ignored when saving."
+      },
+      "save_to": {
+        "type": "string",
+        "description": "Workspace-relative file path, such as .agents/skills/grilling/SKILL.md. Saves complete text as UTF-8 without Markdown conversion. Requires workspace write permission.",
+        "minLength": 1,
+        "pattern": "\\S"
       }
     },
     "required": [

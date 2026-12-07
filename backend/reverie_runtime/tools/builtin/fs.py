@@ -420,13 +420,23 @@ async def tool_edit(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
 
 
 async def preview_mutation(name: str, args: dict[str, Any], ctx: ToolContext) -> tuple[ToolOutput | None, dict]:
-    rel = workspace_relative_path(args["path"]).as_posix()
-
     def preview() -> tuple[ToolOutput | None, dict]:
+        path_key = "save_to" if name == "web_fetch" else "path"
+        rel = args.get(path_key)
         try:
+            if name == "web_fetch":
+                from .web import web_fetch_save_path
+
+                if rel is None:
+                    return None, {}
+                rel = web_fetch_save_path(ctx, rel)
+            else:
+                rel = workspace_relative_path(rel).as_posix()
             raw = _mutation_preimage(ctx.workspace_root, rel)
             exists, digest = _preimage_fingerprint(raw)
             preview: dict[str, Any] = {"preimage_exists": exists, "preimage_sha256": digest}
+            if name == "web_fetch":
+                return None, preview
             if raw is None:
                 if name == "write":
                     return None, {**preview, "previous_content": None}
@@ -453,7 +463,7 @@ async def preview_mutation(name: str, args: dict[str, Any], ctx: ToolContext) ->
             ), {}
         except (OSError, ValueError) as exc:
             return ToolOutput(
-                content=f"[INVALID_ARGUMENTS] {name}.path: {exc}. File was not written.",
+                content=f"[INVALID_ARGUMENTS] {name}.{path_key}: {exc}. File was not written.",
                 is_error=True, error_kind="invalid_arguments",
             ), {}
 

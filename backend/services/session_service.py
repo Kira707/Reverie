@@ -22,6 +22,7 @@ from backend.core.redis import CoordinationBackend
 from backend.models import MessageFeedback, Project, Session, SessionEventRecord, User
 from backend.reverie_runtime.context import RuntimeContext, RuntimeMode
 from backend.reverie_runtime.context_engine.managed import ManagedContext, hydrate
+from backend.reverie_runtime.context_engine.skills import project_skill_versions
 from backend.reverie_runtime.events import (
     AGENT_ERROR,
     AGENT_INTERRUPT,
@@ -1302,8 +1303,8 @@ class SessionService:
         if project is not None and project_service is not None:
             instruction = await project_service.inspect_instruction(project)
             desired.extend(instruction_context(instruction, project.id))
-            skills = await project_service.resolve_project_skills(project, sess.user_id, instruction=instruction)
-            return desired, {skill.name: skill.revision for skill in skills}
+            skills = await project_service.resolve_project_skills(project, sess.user_id)
+            return desired, project_skill_versions(skills)
         return desired, None
 
     async def get_prompt_view(

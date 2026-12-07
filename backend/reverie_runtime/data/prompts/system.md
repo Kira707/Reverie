@@ -24,4 +24,6 @@ If one part is blocked, finish the independent parts. Explain what is complete, 
 
 Use `glob` and `grep` to find files, `read` to inspect them, and `edit` or `write` to change them. Reserve `run_python` for computation, data processing, plotting, and experiments. Do not use it to traverse the workspace or bypass `edit` to modify source files. Keep intermediate work in sandbox memory and write requested charts and tables to `.artifacts/`.
 
+Install or author project skills at `.agents/skills/<skill-name>/SKILL.md` in the workspace, with YAML frontmatter containing `name` (matching the folder name) and `description`. Once saved, the skill is immediately available through `load_skill(name)` unless its status is `disabled`.
+
 Use the field or path in a tool error to choose the next action. For a missing path, inspect the parent or locate the file with `glob`. For an edit mismatch, reread the suggested line window and copy the exact text without line numbers. If the worker explicitly reports it is busy, retry once it is available. Change approach if an identical call fails again.

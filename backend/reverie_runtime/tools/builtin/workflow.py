@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-from ...context_engine.skills import DEFAULT_SKILLS_DIR, read_skill_resource, scan_skills
+from ...context_engine.skills import DEFAULT_SKILLS_DIR, read_skill_resource, scan_project_skills, scan_skills
 from ...events import TOOL_CALL, TOOL_RESULT, TURN_ROLLED_BACK
 from ...loop.modes import model_mode_switch_denial
 from ...loop.verification import format_goal_evidence, is_verification_result
@@ -125,13 +125,19 @@ async def tool_complete_goal(args: dict[str, Any], ctx: ToolContext) -> ToolOutp
 async def tool_load_skill(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     name = str(args["name"]).strip()
     resolved_skills = ctx.metadata.get("resolved_skills")
-    if resolved_skills is not None:
-        skills_list = list(resolved_skills)
-    else:
+    if resolved_skills is None:
         skills_dir = Path(ctx.metadata.get("skills_dir") or DEFAULT_SKILLS_DIR)
-        skills_list = list((await asyncio.to_thread(scan_skills, skills_dir)).skills)
+        resolved_skills = (await asyncio.to_thread(scan_skills, skills_dir)).skills
+    resolve_project_skills = ctx.metadata.get("resolve_project_skills")
+    if resolve_project_skills is not None:
+        project_skills = await resolve_project_skills()
+    else:
+        scan = await asyncio.to_thread(scan_project_skills, ctx.workspace_root)
+        project_skills = [skill for skill in scan.skills if skill.status == "active"]
+    skills_list = {skill.name: skill for skill in resolved_skills if not skill.revision}
+    skills_list.update({skill.name: skill for skill in project_skills})
 
-    skill = next((s for s in skills_list if s.name == name), None)
+    skill = skills_list.get(name)
     if skill is None:
         avail = ", ".join(s.name for s in skills_list) or "(none)"
         return ToolOutput(
@@ -139,9 +145,6 @@ async def tool_load_skill(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
             is_error=True,
         )
 
-    check = ctx.metadata.get("project_skill_allowed")
-    if skill.revision and check is not None and not await check(skill.name, skill.revision):
-        return ToolOutput(content="This project skill's authorization changed. Review its current version.", is_error=True)
     provenance = {"source_kind": "runtime", "name": name}
     if skill.revision:
         provenance["project_skill_revision"] = skill.revision

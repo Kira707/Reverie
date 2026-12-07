@@ -55,7 +55,7 @@ function isMarkdownPath(p: string): boolean {
   return /\.(md|markdown|mdx)$/i.test(p);
 }
 
-const PROJECT_SKILL_DOCUMENT = /^\.reverie\/skills\/[a-z0-9-]+\/SKILL\.md$/;
+const PROJECT_SKILL_DOCUMENT = /^\.(?:agents|reverie)\/skills\/[a-z0-9-]+\/SKILL\.md$/;
 
 function isHtmlPath(p: string): boolean {
   return /\.(html|htm)$/i.test(p);

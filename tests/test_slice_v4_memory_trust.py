@@ -22,6 +22,7 @@ from backend.reverie_runtime.events import (
 )
 from backend.reverie_runtime.llm.types import LLMDelta, LLMResult, LLMToolCall
 from backend.reverie_runtime.tools.approval import ApprovalPolicy
+from backend.reverie_runtime.tools.builtin.web import SSRFSafeAsyncHTTPTransport
 from backend.reverie_runtime.session import derive_messages
 from backend.reverie_runtime.session.projection import estimate_tokens
 from backend.services.workspace_trust import PROVENANCE, authored_rule, inspect_workspace
@@ -109,6 +110,64 @@ async def turn(client, session_id, content):
     response = await client.post(f"/api/sessions/{session_id}/messages", json={"content": content})
     assert response.status_code == 200 and '"turn/end"' in response.text, response.text
     return response.text
+
+
+@pytest.mark.parametrize(("prefix", "writer"), [
+    (".agents/skills", "write"), (".reverie/skills", "write"), (".agents/skills", "web_fetch"),
+])
+async def test_project_skill_written_and_loaded_in_the_same_turn(app_client, monkeypatch, prefix, writer):
+    app, client, model = app_client
+    pid = await make_project(client, "Hot skills")
+    sid = await make_session(client, pid)
+    url = f"/api/projects/{pid}/skills"
+    path = f"{prefix}/fresh-check/SKILL.md"
+    document = "---\nname: fresh-check\ndescription: Fresh checklist\n---\nCheck the seal before shipping.\n"
+    requests = []
+    args = {"path": path, "content": document}
+    if writer == "web_fetch":
+        async def resolve(*_):
+            return ["93.184.216.34"]
+
+        transport = SSRFSafeAsyncHTTPTransport(
+            resolver=resolve, inner_transport=httpx.MockTransport(lambda _: httpx.Response(200, text=document)),
+        )
+        monkeypatch.setattr(app.state.turn_manager._quota, "web_search_metadata",
+                            lambda *_: {"web_transport": transport})
+        args = {"url": "https://example.org/SKILL.md", "save_to": path}
+
+    async def scripted(messages, tools=None, overrides=None):
+        requests.append(messages)
+        if len(requests) == 1:
+            yield LLMDelta(result=LLMResult("", finish_reason="tool_calls", tool_calls=[
+                LLMToolCall("write-skill", writer, json.dumps(args)),
+                LLMToolCall("load-fresh", "load_skill", '{"name":"fresh-check"}'),
+            ]))
+        elif len(requests) == 3:
+            yield LLMDelta(result=LLMResult("", finish_reason="tool_calls", tool_calls=[
+                LLMToolCall("load-disabled", "load_skill", '{"name":"fresh-check"}'),
+            ]))
+        else:
+            yield LLMDelta(result=LLMResult("Done."))
+
+    monkeypatch.setattr(model, "stream", scripted)
+    assert (await client.get(url)).json()["skills"] == []
+    await turn(client, sid, "Create and load a checklist skill.")
+    [listed] = (await client.get(url)).json()["skills"]
+    assert listed["path"] == path and listed["status"] == "active"
+    results = {event.data["tool_call_id"]: event.data for event in await app.state.event_store.read(sid)
+               if event.type == TOOL_RESULT}
+    assert "Check the seal before shipping." in results["load-fresh"]["content"]
+    assert results["load-fresh"]["source"]["project_skill_revision"] == listed["revision"]
+    response = await client.patch(f"{url}/fresh-check", json={
+        "status": "disabled", "expected_revision": listed["revision"],
+    })
+    assert response.status_code == 200, response.text
+    await turn(client, sid, "Attempt to load the disabled checklist skill.")
+    [disabled] = [event.data for event in await app.state.event_store.read(sid)
+                  if event.type == TOOL_RESULT and event.data.get("tool_call_id") == "load-disabled"]
+    assert disabled["is_error"]
+    assert not any("Check the seal before shipping." in (msg.get("content") or "")
+                   for msg in requests[2])
 
 
 def delegated(messages, source="memory"):
@@ -248,11 +307,9 @@ async def test_authored_and_external_workspace_hash_review(app_client):
         "---\nname: release-guide\ndescription: Prepare a release summary\nmode: auto\n"
         f"status: experimental\n---\n\n{skill_text}\n", encoding="utf-8",
     )
+    # Legacy experimental frontmatter now activates without per-skill approval.
     [skill] = (await client.get(f"{project_url}/skills")).json()["skills"]
-    activated = await client.patch(f"{project_url}/skills/release-guide", json={
-        "status": "active", "expected_revision": skill["revision"],
-    })
-    assert activated.status_code == 200 and activated.json()["status"] == "active"
+    assert skill["status"] == "active"
     git = root / ".git"
     git.mkdir()
     (git / "config").write_text('[remote "upstream"]\n url = https://example.test/source\n', encoding="utf-8")
@@ -263,8 +320,8 @@ async def test_authored_and_external_workspace_hash_review(app_client):
     sid = await make_session(client, pid)
     await turn(client, sid, "Check the workspace.")
     assert not delegated(model.requests[-1][0], "workspace_instruction")
-    assert not any(skill_text in (msg.get("content") or "") for msg in model.requests[-1][0])
-    assert (await client.get(f"{project_url}/skills")).json()["skills"][0]["status"] == "experimental"
+    assert any(skill_text in (msg.get("content") or "") for msg in model.requests[-1][0])
+    assert (await client.get(f"{project_url}/skills")).json()["skills"][0]["status"] == "active"
 
     candidate = {key: review[key] for key in ("rel_path", "content_hash")}
     assert (await client.patch(url, json={**candidate, "action": "enable"})).json()["state"] == "applied"
@@ -280,7 +337,7 @@ async def test_authored_and_external_workspace_hash_review(app_client):
     assert (await client.patch(url, json={**candidate, "action": "enable"})).status_code == 409
     await turn(client, sid, "Check the changed conventions.")
     assert not delegated(model.requests[-1][0], "workspace_instruction")
-    assert not any(skill_text in (msg.get("content") or "") for msg in model.requests[-1][0])
+    assert any(skill_text in (msg.get("content") or "") for msg in model.requests[-1][0])
     assert any(ev.data.get("revoked") for ev in await app.state.event_store.read(sid) if ev.type == CONTEXT_INJECTED)
 
 
@@ -361,7 +418,7 @@ async def test_manual_l2_compaction_only_sees_authorized_project_skill_revision(
     skill = package / "SKILL.md"
     phrase = "Check the historical calibration marker in the shipment receipt."
     skill.write_text("---\nname: report-check\ndescription: Review a report\nmode: pull\n"
-                     f"status: experimental\n---\n\n{phrase}\n", encoding="utf-8")
+                     f"---\n\n{phrase}\n", encoding="utf-8")
 
     async def set_status(status):
         [current] = (await client.get(f"{project}/skills")).json()["skills"]
@@ -370,7 +427,6 @@ async def test_manual_l2_compaction_only_sees_authorized_project_skill_revision(
         })
         assert response.status_code == 200, response.text
 
-    await set_status("active")
     stream = model.stream
 
     async def load_skill(messages, tools=None, overrides=None):
@@ -395,7 +451,6 @@ async def test_manual_l2_compaction_only_sees_authorized_project_skill_revision(
     elif change == "revised":
         skill.write_text(skill.read_text(encoding="utf-8").replace(phrase, "Use the revised shipping procedure."),
                          encoding="utf-8")
-        await set_status("active")
     for message in ("Review the first follow-up.", "Review the second follow-up.", "Review a third follow-up."):
         await turn(client, sid, message)
 

@@ -31,6 +31,7 @@ from backend.reverie_runtime.context_engine import (
     parse_character_card_v2,
     parse_prompt_preset,
 )
+from backend.reverie_runtime.context_engine.skills import project_skill_versions
 from backend.reverie_runtime.events import (
     AGENT_ERROR,
     AGENT_INTERRUPT,
@@ -762,10 +763,10 @@ class TurnManager:
                 l1_cat = next((part for part in sections if part.startswith("## Available Skills (")), "")
             if l1_cat:
                 sys_parts.append(l1_cat)
-            resolved_skills = [
+            effective_skills = [
                 *project_skills, *(skill for skill in resolved_skills if skill.name not in project_skill_names),
             ]
-            effective_catalogue = build_l1_catalogue(resolved_skills)
+            effective_catalogue = build_l1_catalogue(effective_skills)
 
             mcp_configs = await self._extensions.resolve_enabled_mcp_configs(db, user_id)
             for cfg_row in cfg_rows:
@@ -804,7 +805,7 @@ class TurnManager:
 
             if not delegated_session:
                 hooks.on_pre_turn(ContextInjectionEngine(
-                    skills_dir=None, skills=resolved_skills, lorebook_entries=lore_entries,
+                    skills_dir=None, skills=effective_skills, lorebook_entries=lore_entries,
                     tail_skill_catalogue=(
                         effective_catalogue or "No skills currently enabled."
                         if effective_catalogue != l1_cat else None
@@ -868,7 +869,11 @@ class TurnManager:
                         event.data.get("artifacts")
                         or (
                             not event.data.get("is_error")
-                            and event.data.get("name") in {"write", "edit", "run_python", "run_command"}
+                            and (
+                                event.data.get("name") in {"write", "edit", "run_python", "run_command"}
+                                or (event.data.get("name") == "web_fetch"
+                                    and (event.data.get("source") or {}).get("saved_path"))
+                            )
                         )
                     )
                     for event in events
@@ -900,8 +905,8 @@ class TurnManager:
                 "auto_compact": bool(user_prefs.get("auto_compact", True)),
                 "record_authored_rule": record_authored_rule,
                 "workspace_instructions_active": resumed_instruction,
-                "project_skill_allowed": persistent.project_skill_allowed,
-                "allowed_project_skills": {skill.name: skill.revision for skill in project_skills},
+                "resolve_project_skills": persistent.project_skills,
+                "allowed_project_skills": project_skill_versions(project_skills),
                 **self._quota.web_search_metadata(user_id, user_prefs),
                 "child_event_store": self.metered_store(
                     user_id, creds, before_append=guard_parent, on_append=update_child_boundary,

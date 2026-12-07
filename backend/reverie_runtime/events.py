@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from .llm.types import LLMError, LLMResult
 
-UsagePurpose = Literal["step", "compaction", "subagent", "goal_report", "memory_discovery", "title"]
+UsagePurpose = Literal["step", "compaction", "subagent", "goal_report", "error_report", "memory_discovery", "title"]
 
 # --- 1. Session lifecycle ---
 SESSION_START = "session/start"

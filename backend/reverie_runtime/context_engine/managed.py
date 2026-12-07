@@ -5,6 +5,7 @@ from typing import Any
 
 from ..events import CONTEXT_INJECTED, MANAGED_CONTEXT_SOURCES, TOOL_RESULT, SessionEvent, context_content_hash
 from ..session.projection import _filter_rolled_back, covered_sequence, latest_compaction
+from .skills import project_skill_document_path
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,12 +53,21 @@ def hydrate(
                 revision = event.data.get("project_skill_revision")
                 if revision and project_skills.get(key) != revision:
                     continue
-            if event.type == TOOL_RESULT and event.data.get("name") == "load_skill" and isinstance(source, dict):
+            if event.type == TOOL_RESULT and isinstance(source, dict):
+                name = event.data.get("name")
                 revision = source.get("project_skill_revision")
-                if revision and project_skills.get(source.get("name")) != revision:
+                if name == "load_skill" and revision and project_skills.get(source.get("name")) != revision:
                     hydrated.append(replace(event, data={
-                        **event.data, "content": "[Workspace skill revision is no longer authorized.]",
+                        **event.data, "content": "[Workspace skill revision is no longer active.]",
                         "source": {"source_kind": "runtime"},
+                    }))
+                    continue
+                saved_path = source.get("saved_path")
+                saved_digest = source.get("saved_sha256")
+                if (name == "web_fetch" and isinstance(saved_path, str) and saved_digest
+                        and project_skill_document_path(saved_path) and project_skills.get(saved_path) != saved_digest):
+                    hydrated.append(replace(event, data={
+                        **event.data, "content": f"[Saved {saved_path}. The skill preview is no longer current.]",
                     }))
                     continue
         if event.type != CONTEXT_INJECTED or source not in MANAGED_CONTEXT_SOURCES or event.data.get("revoked"):

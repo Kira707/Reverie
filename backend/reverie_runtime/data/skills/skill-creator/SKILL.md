@@ -17,7 +17,7 @@ mode: pull
 ## Draft the entry point
 - Choose a short lowercase kebab-case slug up to 64 characters.
 - Use the same slug for the folder and the frontmatter name.
-- Begin with YAML frontmatter with name, description, mode: pull, and status: experimental.
+- Begin with YAML frontmatter containing name and description. Use mode: pull for on-demand workflows.
 - Use one direct description that states when to load the workflow.
 - Explain the non-obvious decision points, ordering constraints, and verification in the body.
 - Give failure and recovery branches where the agent would otherwise repeat an error.
@@ -32,19 +32,16 @@ mode: pull
 - Keep paths relative to the package. Use the workspace's normal file tools and approval flow.
 - Do not overwrite an existing package without checking whether it is the intended target.
 
-## Write and verify the draft
-- Write the entry point to `.reverie/skills/<slug>/SKILL.md`.
+## Write and verify the package
+- Write the entry point to `.agents/skills/<slug>/SKILL.md`.
 - Save any references or scripts beside the entry point.
 - Read the generated file back and check frontmatter, slug, references, and explicit stop conditions.
 - Check the workflow against a plausible representative input.
 - Check that an unrelated request would not trigger the description.
-- Confirm the draft still says status: experimental.
-- For a requested revision to a live package, explain that changed content requires review before it becomes active.
+- Preserve an existing disabled status unless the user asks to enable the package.
 
-## Hand off for approval
+## Hand off
 - Give the direct workspace path and a compact description of the workflow.
-- Tell the user to open the project skill in Skills, review the file and resources, and select the project activation action.
-- Leave the activation decision to the project owner.
-- Mention the available options to disable or return the package to draft when the user asks about reversal.
+- Confirm whether the skill is available and mention the Enable/Disable control in the project skills list.
 
 Load `references/draft-format.md` if the package needs a frontmatter example or review checklist.

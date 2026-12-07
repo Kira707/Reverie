@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import gzip
+import hashlib
 import json
+import sys
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,6 +44,110 @@ def _context(tmp_path: Path, handler, **metadata) -> ToolContext:
         "session", "project", tmp_path, "call",
         metadata={"web_search_transport": _transport(handler), **metadata},
     )
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadTimeout])
+async def test_fetch_retries_only_connect_failures_on_validated_ips(tmp_path, failure):
+    ips = [PUBLIC_IP, "8.8.8.8", "1.1.1.1", "9.9.9.9"]
+    resolver = AsyncMock(return_value=ips)
+    seen = []
+
+    def respond(request):
+        seen.append(request.url.host)
+        assert request.headers["host"] == "example.org"
+        assert request.extensions["sni_hostname"] == "example.org"
+        assert request.extensions["timeout"] == {"connect": 5.0, "read": 15.0, "write": 10.0, "pool": 5.0}
+        if request.url.host != ips[1]:
+            raise failure("")
+        return httpx.Response(200, text="Found the page.")
+
+    transport = web.SSRFSafeAsyncHTTPTransport(resolver=resolver, inner_transport=httpx.MockTransport(respond))
+    ctx = _context(tmp_path, respond, web_transport=transport)
+    result = await web.tool_web_fetch({"url": "https://example.org/"}, ctx)
+    resolver.assert_awaited_once_with("example.org", 443)
+    if failure is httpx.ReadTimeout:
+        assert seen == ips[:1]
+        assert result.is_error
+        assert result.content == "web_fetch transport error (ReadTimeout): request timed out or connection failed"
+    else:
+        assert seen == ips[:2] and not result.is_error and "Found the page." in result.content
+
+    seen.clear()
+    resolver.return_value = [ips[0], ips[2], ips[3], ips[1]]
+    result = await web.tool_web_fetch({"url": "https://example.org/"}, ctx)
+    assert seen == resolver.return_value[:(1 if failure is httpx.ReadTimeout else 3)]
+    assert result.is_error and failure.__name__ in result.content
+
+    seen.clear()
+    resolver.return_value.append(PRIVATE_IP)
+    result = await web.tool_web_fetch({"url": "https://example.org/"}, ctx)
+    assert result.is_error and "SSRF blocked" in result.content and not seen
+
+
+async def test_fetch_saves_complete_decoded_source_without_markdown_conversion(tmp_path):
+    lines = ["  <!DOCTYPE html>", "<p>Header &amp; body</p>", *[f"line {i}" for i in range(3, 22)], "é" * 900]
+    body = "\r\n".join(lines) + "\r\n"
+    respond = lambda _: httpx.Response(201, headers={"content-type": "text/html; charset=iso-8859-1"},
+                                       content=body.encode("latin-1"))
+    ctx = _context(tmp_path, respond, web_transport=_transport(respond))
+    path = ".agents/skills/grilling/SKILL.md"
+    result = await web.tool_web_fetch({"url": "https://example.org/", "save_to": path, "max_chars": 500}, ctx)
+    data = body.encode()
+    assert not result.is_error
+    assert (tmp_path / path).read_bytes() == data
+    assert f"{len(data)} bytes, 22 lines" in result.content
+    assert hashlib.sha256(data).hexdigest() in result.content
+    assert "line 20" in result.content and "line 21" not in result.content
+    assert result.source == {
+        "source_kind": "web_fetch", "final_url": "https://example.org/",
+        "saved_path": path, "saved_sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
+@pytest.mark.parametrize(("path", "status", "mime", "body", "diagnostic"), [
+    ("../outside.md", 200, "text/plain", b"text", "Parent traversal"),
+    ("C:/outside.md", 200, "text/plain", b"text", "absolute paths"),
+    (".parsed/catalog.json", 200, "text/plain", b"text", "reserved"),
+    (".reverie/state.json", 200, "text/plain", b"text", "reserved"),
+    (".git/config", 200, "text/plain", b"text", "reserved"),
+    ("output.md", 304, "text/plain", b"", "HTTP 304"),
+    ("output.md", 404, "text/plain", b"missing", "HTTP 404"),
+    ("output.md", 200, "application/octet-stream", b"\x00", "binary"),
+    ("output.md", 200, "text/plain", b"hello\x00world", "binary"),
+    ("output.md", 200, "text/plain", b"\x01\x02\x03\x04", "binary"),
+    ("output.md", 200, "text/plain", b"\xff", "losslessly"),
+    pytest.param("output.md", 200, "text/plain", b"x" * (web._MAX_FETCH_BYTES + 1), "2 MiB",
+                 id="oversize-response"),
+])
+async def test_fetch_save_failures_leave_workspace_untouched(tmp_path, path, status, mime, body, diagnostic):
+    respond = lambda _: httpx.Response(status, headers={"content-type": mime}, content=body)
+    ctx = _context(tmp_path, respond, web_transport=_transport(respond))
+    result = await web.tool_web_fetch({"url": "https://example.org/", "save_to": path}, ctx)
+    assert result.is_error and diagnostic in result.content
+    assert not list(tmp_path.iterdir())
+
+
+async def test_fetch_save_rejects_redirected_paths_and_quota_overflow(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    respond = lambda _: httpx.Response(200, text="longer than the quota")
+    ctx = _context(root, respond, web_transport=_transport(respond))
+    ctx.max_workspace_bytes = 10
+    result = await web.tool_web_fetch({"url": "https://example.org/", "save_to": "quota.md"}, ctx)
+    assert result.is_error and "quota exceeded" in result.content
+    assert not list(root.iterdir())
+    link = root / "linked"
+    if sys.platform == "win32":
+        from _winapi import CreateJunction
+
+        CreateJunction(str(outside), str(link))
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    result = await web.tool_web_fetch({"url": "https://example.org/", "save_to": "linked/page.md"}, ctx)
+    assert result.is_error and "escapes workspace" in result.content
+    assert not list(outside.iterdir())
 
 
 class _Chunks(httpx.AsyncByteStream):

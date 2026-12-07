@@ -345,7 +345,7 @@ class ToolRegistry:
         self, name: str, raw_arguments: str, tool_ctx: ToolContext,
     ) -> tuple[ToolOutput | None, dict[str, Any]]:
         spec = self._specs.get(name)
-        if not spec or spec.module not in {"builtin", "builtin.fs"} or name not in {"edit", "write"}:
+        if not spec or spec.module not in {"builtin", "builtin.fs", "builtin.web"} or name not in {"edit", "write", "web_fetch"}:
             return None, {}
         from .builtin.fs import preview_mutation
 

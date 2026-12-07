@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import codecs
+import hashlib
 import ipaddress
 import json
 import re
@@ -21,6 +22,10 @@ import httpx
 
 from ...http_errors import SSRFBlockedError
 from ...protocols import ToolContext, ToolOutput
+from ...sandbox.workspace import (
+    PathContainmentError, WorkspaceQuotaManager, WorkspaceVersionConflict,
+    contained_path, run_workspace_operation, workspace_relative_path,
+)
 
 _MAX_REDIRECT_HOPS = 3
 _MAX_FETCH_BYTES = 2 * 1024 * 1024  # 2 MiB response guard
@@ -136,17 +141,14 @@ class SSRFSafeAsyncHTTPTransport(httpx.AsyncBaseTransport):
             is_ip_literal = False
 
         if is_ip_literal:
-            pinned_ip = _validate_ip(stripped_host, allow_private=allow_private)
+            validated = [_validate_ip(stripped_host, allow_private=allow_private)]
         else:
             ips = await self._resolver(host, port)
             if not ips:
                 raise SSRFBlockedError(f"DNS resolution returned no addresses for {host!r}")
             validated = [_validate_ip(ip, allow_private=allow_private) for ip in ips]
-            pinned_ip = validated[0]
 
         # Pin connection directly to validated IP so the underlying socket never performs a second DNS lookup.
-        pinned_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
-        pinned_url = request.url.copy_with(host=pinned_host)
         headers = request.headers.copy()
         headers["Host"] = request.url.netloc.decode("ascii")
 
@@ -155,14 +157,21 @@ class SSRFSafeAsyncHTTPTransport(httpx.AsyncBaseTransport):
             # Preserve original hostname for TLS SNI certificate validation.
             extensions["sni_hostname"] = request.url.raw_host.decode("ascii")
 
-        pinned_request = httpx.Request(
-            method=request.method,
-            url=pinned_url,
-            headers=headers,
-            stream=request.stream,
-            extensions=extensions,
-        )
-        return await self._inner.handle_async_request(pinned_request)
+        candidates = validated[:3]
+        for attempt, ip in enumerate(candidates, 1):
+            pinned_host = f"[{ip}]" if ":" in ip else ip
+            pinned_request = httpx.Request(
+                method=request.method,
+                url=request.url.copy_with(host=pinned_host),
+                headers=headers,
+                stream=request.stream,
+                extensions=extensions,
+            )
+            try:
+                return await self._inner.handle_async_request(pinned_request)
+            except (httpx.ConnectTimeout, httpx.ConnectError):
+                if attempt == len(candidates):
+                    raise
 
     async def aclose(self) -> None:
         if self._owns_inner:
@@ -174,6 +183,7 @@ _CONTENT_TAGS = frozenset({"article", "main"})
 _BLOCK_TAGS = frozenset({"p", "div", "section", "article", "main", "blockquote", "ul", "ol", "table"})
 _CHARSET = re.compile(r"""(?i)\bcharset\s*=\s*["']?\s*([-\w.]+)""")
 _META_TAG = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
+_BINARY_TEXT_CONTROL = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
 _HTML_START = re.compile(
     r"^\s*(?:<!--.*?-->\s*)*<(?:!doctype\s+html|html|head|meta|title|body|main|article|section|div|h[1-6]|p)\b",
     re.I | re.S,
@@ -255,7 +265,11 @@ def html_to_markdown(html_text: str) -> str:
     return parser.get_markdown()
 
 
-def _decode_text(raw: bytes | bytearray, content_type: str, *, truncated: bool = False) -> str:
+def _decode_text(
+    raw: bytes | bytearray, content_type: str, *, truncated: bool = False, lossless: bool = False,
+) -> str:
+    if lossless and raw.startswith(codecs.BOM_UTF8):
+        return raw.decode("utf-8")
     header = _CHARSET.search(content_type)
     prefix = raw[:4096].decode("ascii", errors="ignore")
     meta = next(
@@ -279,7 +293,9 @@ def _decode_text(raw: bytes | bytearray, content_type: str, *, truncated: bool =
         except (LookupError, TypeError, ValueError):
             continue
         if isinstance(decoded, str):
-            return decoded.removeprefix("\ufeff")
+            return decoded if lossless else decoded.removeprefix("\ufeff")
+    if lossless:
+        raise ValueError("Response has no supported lossless text decoding")
     return raw.decode("utf-8", errors="replace")
 
 
@@ -310,6 +326,12 @@ def _binary_kind(content_type: str, prefix: bytes | bytearray = b"") -> str | No
 
 class _ProviderFailure(ValueError):
     """A stable, redacted provider diagnostic."""
+
+
+class _FetchSaveError(ValueError):
+    def __init__(self, final_url: str, message: str) -> None:
+        super().__init__(message)
+        self.final_url = final_url
 
 
 async def _read_response(
@@ -364,7 +386,7 @@ async def fetch_url_safely(
     *,
     max_chars: int = 12000,
     transport: httpx.AsyncBaseTransport | None = None,
-    timeout_s: float = 20.0,
+    preserve_text: bool = False,
 ) -> tuple[str, int, str]:
     """Fetch a public URL with manual hop-by-hop redirect re-validation (max 3 hops)."""
     ssrf_transport = (
@@ -377,7 +399,7 @@ async def fetch_url_safely(
         transport=ssrf_transport,
         follow_redirects=False,
         trust_env=False,
-        timeout=timeout_s,
+        timeout=httpx.Timeout(connect=5.0, read=15.0, write=10.0, pool=5.0),
         headers=_WEB_HEADERS,
     ) as client:
         for hop in range(_MAX_REDIRECT_HOPS + 1):
@@ -391,14 +413,30 @@ async def fetch_url_safely(
                     current_url = urljoin(current_url, location)
                     continue
 
+                if preserve_text and not resp.is_success:
+                    raise _FetchSaveError(current_url, f"received HTTP {resp.status_code}")
                 try:
                     raw, truncated, binary = await _read_response(resp)
-                except _ProviderFailure:
+                except _ProviderFailure as exc:
+                    if preserve_text:
+                        raise _FetchSaveError(current_url, "unsupported response content encoding") from exc
                     return current_url, resp.status_code, "[Unsupported response content encoding]"
                 if binary:
+                    if preserve_text:
+                        raise _FetchSaveError(current_url, f"cannot save a {binary} response as text")
                     return current_url, resp.status_code, f"[Unsupported {binary} response]"
 
                 content_type = resp.headers.get("content-type", "")
+                if preserve_text:
+                    if truncated:
+                        raise _FetchSaveError(current_url, "response exceeds the 2 MiB limit")
+                    try:
+                        text = _decode_text(raw, content_type, lossless=True)
+                    except ValueError as exc:
+                        raise _FetchSaveError(current_url, "response could not be decoded losslessly as text") from exc
+                    if _BINARY_TEXT_CONTROL.search(text):
+                        raise _FetchSaveError(current_url, "cannot save a binary response as text")
+                    return current_url, resp.status_code, text
                 text = _decode_text(raw, content_type, truncated=truncated)
                 is_html = "html" in content_type.lower() or _HTML_START.match(text[:4096])
                 body = html_to_markdown(text) if is_html else text.strip()
@@ -411,23 +449,87 @@ async def fetch_url_safely(
     raise SSRFBlockedError("Unexpected redirect loop termination")
 
 
+def web_fetch_save_path(ctx: ToolContext, path: str) -> str:
+    relative = workspace_relative_path(path)
+    parts = tuple(part.rstrip(" .").casefold() for part in relative.parts)
+    root = ctx.workspace_root.resolve()
+    target = contained_path(root, relative.as_posix())
+    if (not parts or target.is_dir() or any(not part for part in parts)
+            or target != root / relative):
+        raise PathContainmentError("save_to must name a workspace file without redirects")
+    if (parts[0] in {".parsed", ".git"}
+            or (parts[0] == ".reverie" and (len(parts) < 3 or parts[1] != "skills"))):
+        raise PathContainmentError("save_to cannot write into reserved workspace metadata")
+    return relative.as_posix()
+
+
 async def tool_web_fetch(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
     url = str(args["url"]).strip()
-    max_chars = max(500, min(40000, int(args.get("max_chars") or 12000)))
+    save_to = args.get("save_to")
+    max_chars = 12000 if save_to is not None else max(500, min(40000, int(args.get("max_chars") or 12000)))
     transport = ctx.metadata.get("web_transport")
+    approval = ctx.metadata.get("approved_preimage")
 
+    if save_to is not None:
+        if "approved_preimage" in ctx.metadata and approval is None:
+            return ToolOutput(
+                content="web_fetch save_to requires a current file approval.",
+                is_error=True, error_kind="approval_version_conflict",
+            )
+        try:
+            save_to = await run_workspace_operation(web_fetch_save_path, ctx, save_to)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return ToolOutput(content=f"web_fetch invalid save_to: {exc}", is_error=True)
     try:
         final_url, status_code, body = await fetch_url_safely(
-            url, max_chars=max_chars, transport=transport
+            url, max_chars=max_chars, transport=transport, preserve_text=save_to is not None,
+        )
+    except _FetchSaveError as exc:
+        return ToolOutput(
+            content=f"web_fetch save_to failed for {exc.final_url}: {exc}", is_error=True,
+            source={"source_kind": "web_fetch", "final_url": exc.final_url},
         )
     except SSRFBlockedError as exc:
         return ToolOutput(content=f"SSRF blocked: {exc}", is_error=True)
     except httpx.HTTPError as exc:
-        return ToolOutput(content=f"web_fetch transport error: {exc}", is_error=True)
+        detail = str(exc).strip() or "request timed out or connection failed"
+        return ToolOutput(
+            content=f"web_fetch transport error ({type(exc).__name__}): {detail}",
+            is_error=True,
+        )
     except OSError:
         return ToolOutput(content="web_fetch could not resolve or connect to the host.", is_error=True)
 
     source = {"source_kind": "web_fetch", "final_url": final_url}
+    if save_to is not None:
+        data = body.encode("utf-8")
+        ws = WorkspaceQuotaManager(ctx.workspace_root, ctx.max_workspace_bytes)
+        def write() -> None:
+            with ws.transaction():
+                web_fetch_save_path(ctx, save_to)
+                ws.write_bytes(save_to, data, create_only=approval == (False, None),
+                               expected_sha256=approval[1] if approval else None)
+
+        try:
+            async with ws.async_transaction():
+                await run_workspace_operation(write)
+        except (WorkspaceVersionConflict, FileExistsError):
+            return ToolOutput(
+                content=f"web_fetch save_to conflict: {save_to} changed after approval.",
+                is_error=True, error_kind="approval_version_conflict", source=source,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            return ToolOutput(content=f"web_fetch could not save {save_to}: {exc}", is_error=True, source=source)
+        lines = body.splitlines()
+        preview = "\n".join(lines[:20])
+        if len(preview) > 4096:
+            preview = preview[:4096] + "\n... [preview truncated]"
+        digest = hashlib.sha256(data).hexdigest()
+        return ToolOutput(
+            content=(f"Saved {save_to} ({len(data)} bytes, {len(lines)} lines)\n"
+                     f"SHA-256: {digest}\n\nFirst 20 lines:\n{preview}"),
+            source={**source, "saved_path": save_to, "saved_sha256": digest},
+        )
     if status_code >= 400:
         return ToolOutput(
             content=f"web_fetch received HTTP {status_code} from {final_url}\n\n{body[:1000]}",

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.models import Project, User
 from backend.reverie_runtime.context_engine.managed import ManagedContext
+from backend.reverie_runtime.context_engine.skills import SkillRecord, project_skill_versions
 from backend.reverie_runtime.context_engine.memory_signals import (
     discovery_evidence, grounded_candidate, has_external_evidence, normalized, safe_memory,
 )
@@ -77,8 +78,8 @@ class SessionPersistentContext:
                 return []
             rules = await self.projects.workspace_instruction(db, self.owner_id, self.project_id)
             records = await confirmed_context(db, self.owner_id, self.project_id)
-            skills = await self.projects.resolve_project_skills(project, self.owner_id, instruction=rules)
-            allowed_skills.update({item.name: item.revision for item in skills})
+            skills = await self.projects.resolve_project_skills(project, self.owner_id)
+            allowed_skills.update(project_skill_versions(skills))
         lookup = {item.key: item for item in records}
         # Reserve space for both scopes when either has many entries.
         user_keys = [item.key for item in records if item.scope == "user"][:_MEMORY_WINDOW]
@@ -86,11 +87,10 @@ class SessionPersistentContext:
         selected = dict.fromkeys([*user_keys, *project_keys, *self.recalled])
         return [*instruction_context(rules, self.project_id), *(lookup[key] for key in selected if key in lookup)]
 
-    async def project_skill_allowed(self, name: str, revision: str) -> bool:
+    async def project_skills(self) -> list[SkillRecord]:
         async with self.db() as db:
             project = await db.get(Project, self.project_id)
-            skills = await self.projects.resolve_project_skills(project, self.owner_id) if project else []
-        return any(item.name == name and item.revision == revision for item in skills)
+            return await self.projects.resolve_project_skills(project, self.owner_id) if project else []
 
     async def search(self, query: str, scope: str) -> str:
         async with self.db() as db:

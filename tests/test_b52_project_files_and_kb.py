@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import sys
 import threading
 import uuid
 from pathlib import Path
@@ -19,7 +20,7 @@ from backend.core.redis import InMemoryCoordinator
 from backend.core.security import hash_invite_code
 from backend.main import create_app
 from backend.models import Base, InviteCode, KnowledgeChunk, Project
-from backend.reverie_runtime.context_engine.skills import read_skill_resource
+from backend.reverie_runtime.context_engine.skills import read_skill_resource, scan_project_skills
 from backend.services.rag_service import OpenAIEmbeddingClient
 
 
@@ -112,16 +113,17 @@ async def test_upload_limits_and_text_edit_cas(workspace):
     assert body["content"] == "Evidence\nConclusion" and not body["editable"]
 
 
-async def test_project_skill_review_is_versioned_and_isolated(workspace):
+@pytest.mark.parametrize("prefix", [".agents/skills", ".reverie/skills"])
+async def test_project_skill_status_is_versioned_and_isolated(workspace, prefix):
     client, project, root, db, app, _ = workspace
     project_id = uuid.UUID(project.rsplit("/", 1)[1])
     service = app.state.project_service
-    package = root / ".reverie" / "skills" / "release-check"
+    package = root / prefix / "release-check"
     (package / "references").mkdir(parents=True)
     skill_file = package / "SKILL.md"
     skill_file.write_text(
         "---\nname: release-check\ndescription: Verify a release\nmode: pull\n"
-        "status: experimental\n---\nRead the release notes.\n", encoding="utf-8",
+        "---\nRead the release notes.\n", encoding="utf-8",
     )
     resource = package / "references" / "checks.md"
     resource.write_text("Check the published note.\n", encoding="utf-8")
@@ -138,20 +140,10 @@ async def test_project_skill_review_is_versioned_and_isolated(workspace):
         assert response.status_code == 200
         return response.json()["skills"][0]
 
-    draft = await listed()
-    assert draft["status"] == "experimental" and await active() == []
-    assert draft["path"] == ".reverie/skills/release-check/SKILL.md"
-    skill_file.write_text(skill_file.read_text(encoding="utf-8").replace("experimental", "active"), encoding="utf-8")
-    assert (await listed())["status"] == "experimental" and await active() == []
-    assert (await client.patch(action, json={"status": "active", "expected_revision": draft["revision"]})).status_code == 409
     current = await listed()
-    assert (await client.patch(project, json={
-        "settings_json": {"project_skill_approvals": {"release-check": current["revision"]}},
-    })).status_code == 200
-    assert await active() == []
-
-    enabled = await client.patch(action, json={"status": "active", "expected_revision": current["revision"]})
-    assert enabled.status_code == 200 and enabled.json()["status"] == "active"
+    assert current["status"] == "active"
+    assert current["path"] == f"{prefix}/release-check/SKILL.md"
+    assert current["resources"] == [f"{prefix}/release-check/references/checks.md"]
     (record,) = await active()
     assert record.name == "release-check" and await active(uuid.uuid4()) == []
     assert read_skill_resource(record, "references/checks.md", 1)[0] == "Check the published note.\n"
@@ -159,15 +151,61 @@ async def test_project_skill_review_is_versioned_and_isolated(workspace):
     other_project = f"/api/projects/{second.json()['id']}"
     assert (await client.get(f"{other_project}/skills")).json()["skills"] == []
 
-    resource.write_text("Edited after review.\n", encoding="utf-8")
-    assert await active() == [] and (await listed())["status"] == "experimental"
-    with pytest.raises(ValueError, match="changed after approval"):
+    resource.write_text("Edited after scanning.\n", encoding="utf-8")
+    assert (await listed())["status"] == "active" and (await active())[0].revision != record.revision
+    assert (await client.patch(action, json={
+        "status": "disabled", "expected_revision": current["revision"],
+    })).status_code == 409
+    with pytest.raises(ValueError, match="changed after scanning"):
         read_skill_resource(record, "references/checks.md", 1)
-    for status in ("active", "disabled", "experimental"):
+    for status in ("disabled", "active"):
         updated = await client.patch(action, json={"status": status, "expected_revision": (await listed())["revision"]})
         assert updated.status_code == 200 and updated.json()["status"] == status
         assert f"status: {status}" in skill_file.read_text(encoding="utf-8")
         assert bool(await active()) == (status == "active")
+
+
+def test_project_skill_scan_prefers_primary_paths_and_bounds_package_files(tmp_path):
+    def write(prefix, slug, document):
+        path = tmp_path / prefix / slug / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(document)
+        return path
+
+    shared = b"---\nname: shared\ndescription: Both paths\n---\nSame name."
+    legacy = write(".reverie/skills", "shared", shared)
+    primary = write(".agents/skills", "shared", shared.replace(b"Both paths", b"Primary path"))
+    write(".agents/skills", "oversize", b"x" * (2 * 1024 * 1024 + 1))
+    scan = scan_project_skills(tmp_path)
+    [skill] = scan.skills
+    [error] = scan.diagnostics
+    assert skill.source_path == primary.relative_to(tmp_path).as_posix() and skill.description == "Primary path"
+    assert error.path == ".agents/skills/oversize/SKILL.md" and "2 MiB" in error.message
+
+    primary.write_bytes(shared.replace(b"---\nSame name.", b"status: disabled\n---\nSame name."))
+    [skill] = scan_project_skills(tmp_path).skills
+    assert skill.source_path == primary.relative_to(tmp_path).as_posix() and skill.status == "disabled"
+    primary.unlink()
+    [skill] = scan_project_skills(tmp_path).skills
+    assert skill.source_path == legacy.relative_to(tmp_path).as_posix() and skill.status == "active"
+
+
+def test_project_skill_scan_rejects_linked_skill_roots(tmp_path):
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    (workspace / ".agents").mkdir(parents=True)
+    (outside / "linked-skill").mkdir(parents=True)
+    (outside / "linked-skill" / "SKILL.md").write_text(
+        "---\nname: linked-skill\ndescription: Escaped package\n---\nExternal instructions.", encoding="utf-8",
+    )
+    link = workspace / ".agents" / "skills"
+    if sys.platform == "win32":
+        from _winapi import CreateJunction
+
+        CreateJunction(str(outside), str(link))
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    assert scan_project_skills(workspace).skills == ()
 
 
 async def test_companions_inline_media_and_index_cleanup(workspace, monkeypatch):

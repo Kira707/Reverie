@@ -5,6 +5,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
@@ -22,6 +23,7 @@ from backend.reverie_runtime.protocols import ToolContext, ToolOutput
 from backend.reverie_runtime.session.compaction import latest_main_usage
 from backend.reverie_runtime.session.memory_store import MemoryEventStore
 from backend.reverie_runtime.tools.approval import ApprovalPolicy
+from backend.reverie_runtime.tools.builtin.web import SSRFSafeAsyncHTTPTransport
 from backend.reverie_runtime.tools.builtin.subagent import SubagentBudget, tool_subagent
 from backend.reverie_runtime.tools.builtin.workflow import tool_complete_goal
 from backend.reverie_runtime.tools.registry import build_runtime_registry
@@ -110,9 +112,19 @@ async def test_doom_loop_canonicalizes_arguments_and_warns_before_stopping(tmp_p
 async def test_failure_streak_counts_whole_batches_and_recovers(tmp_path):
     bad = [batch(call("absent", str(i), index=i)) for i in range(5)]
     mixed = batch(call("absent", "other"), call("glob", "ok", pattern="*"))
-    ctx = runtime(tmp_path, ScriptedModel(*bad[:2], mixed, *bad[2:]))
+    model = ScriptedModel(*bad[:2], mixed, *bad[2:], LLMResult(content="The listing worked. Use a supported tool for the remaining checks."))
+    ctx = runtime(tmp_path, model)
     events = [event async for event in run_turn(ctx, "work")]
-    assert len(ctx.model.requests) == 6
+    assert len(model.requests) == 7
+    report_messages, report_tools = model.requests[-1]
+    assert report_tools == []
+    assert report_messages[0] == model.requests[0][0][0]
+    assert "consecutive-error limit" in report_messages[-1]["content"]
+    assert sum(event.type == TOOL_RESULT for event in events) == 7
+    assert any(event.type == LLM_USAGE and event.data["purpose"] == "error_report" for event in events)
+    assert next(event for event in reversed(events) if event.type == ASSISTANT_MESSAGE).data["content"].startswith(
+        "The listing worked."
+    )
     assert events[-1].data["outcome"] == "failed"
     assert events[-1].data["stop_reason"] == "consecutive_errors"
 
@@ -122,9 +134,65 @@ async def test_protocol_errors_before_output_share_the_failure_streak(tmp_path):
         batch(call("absent", "failure")),
         LLMError("bad frame", kind="incomplete_stream"),
         LLMError("bad frame", kind="incomplete_stream"),
+        batch(call("write", "unexpected", path="never-created", content="x")),
     ))
     events = [event async for event in run_turn(ctx, "work")]
     assert events[-1].data["stop_reason"] == "consecutive_errors"
+    assert len(ctx.model.requests) == 4 and ctx.model.requests[-1][1] == []
+    assert not (tmp_path / "never-created").exists()
+    assert next(event for event in reversed(events) if event.type == ASSISTANT_MESSAGE).data["tool_calls"] == []
+
+
+async def test_three_distinct_missing_paths_trigger_one_error_report(tmp_path):
+    model = ScriptedModel(*[
+        batch(call("read", f"read-{i}", path=f"missing-{i}.md")) for i in range(3)
+    ], LLMResult(content="The three requested files were missing. Confirm their paths."))
+    events = [event async for event in run_turn(runtime(tmp_path, model), "Read the three files.")]
+    assert [event.data["error_kind"] for event in events if event.type == TOOL_RESULT] == ["path_not_found"] * 3
+    assert len(model.requests) == 4 and model.requests[-1][1] == []
+    assert events[-1].data["stop_reason"] == "consecutive_errors"
+
+
+@pytest.mark.parametrize("mode", ["standard", "plan"])
+@pytest.mark.parametrize("changed", [False, True])
+async def test_web_fetch_save_obeys_plan_lock_and_file_approval(tmp_path, mode, changed):
+    path = tmp_path / "source.md"
+    path.write_text("original", encoding="utf-8")
+    fetches = []
+
+    async def resolve(*_):
+        return ["93.184.216.34"]
+
+    def respond(request):
+        fetches.append(request)
+        return httpx.Response(200, text="downloaded")
+
+    transport = SSRFSafeAsyncHTTPTransport(resolver=resolve, inner_transport=httpx.MockTransport(respond))
+    model = ScriptedModel(
+        batch(call("web_fetch", "save", url="https://example.org/source", save_to="source.md")),
+        LLMResult(content="Done."),
+    )
+    hooks = HookBus()
+    hooks.on_pre_execute(ApprovalPolicy(approval_mode="confirm_mutations"))
+    ctx = replace(runtime(tmp_path, model), tools=build_runtime_registry(include_web=True), hooks=hooks,
+                  execution_mode=mode, metadata={"web_transport": transport})
+    events = [ev async for ev in run_turn(ctx, "Download a copy.")]
+    assert not fetches and path.read_text(encoding="utf-8") == "original"
+    if mode == "plan":
+        [result] = [ev.data for ev in events if ev.type == TOOL_RESULT]
+        assert result["is_error"] and "Plan mode read-only lock" in result["content"]
+        assert not any(ev.type == TOOL_APPROVAL for ev in events)
+        return
+    [approval] = [ev.data for ev in events if ev.type == TOOL_APPROVAL]
+    assert approval["permission"] == "write" and approval["preimage_exists"]
+    if changed:
+        path.write_text("changed while waiting", encoding="utf-8")
+    resumed = [ev async for ev in resume_turn(ctx, "save", True)]
+    [result] = [ev.data for ev in resumed if ev.type == TOOL_RESULT]
+    assert len(fetches) == 1 and result["is_error"] is changed
+    if changed:
+        assert result["error_kind"] == "approval_version_conflict"
+    assert path.read_text(encoding="utf-8") == ("changed while waiting" if changed else "downloaded")
 
 
 async def test_goal_tries_three_continuations_after_last_progress(tmp_path):

@@ -35,7 +35,7 @@ from backend.core.redis import CoordinationBackend
 from backend.models import KnowledgeChunk, Project, Session
 from backend.services.event_bus import EventBus
 from backend.reverie_runtime.context_engine.skills import (
-    PROJECT_SKILLS_PATH, SkillRecord, project_skill_revision, project_skill_with_status, scan_project_skills,
+    SkillRecord, project_skill_revision, project_skill_with_status, scan_project_skills,
 )
 from backend.reverie_runtime.sandbox.workspace import (
     ARTIFACT_RUNS, finish_workspace_operation, run_workspace_operation, workspace_relative_path,
@@ -505,50 +505,30 @@ class ProjectService:
         return updated
 
     @staticmethod
-    def _skill_approvals(project: Project) -> dict[str, str]:
-        values = (project.settings_json or {}).get(_SKILL_APPROVALS)
-        return values if isinstance(values, dict) else {}
-
-    @classmethod
-    def _skill_out(cls, project: Project, skill: SkillRecord) -> ProjectSkillOut:
-        status = skill.status
-        if status == "active" and cls._skill_approvals(project).get(skill.name) != skill.revision:
-            status = "experimental"
+    def _skill_out(skill: SkillRecord) -> ProjectSkillOut:
+        package = skill.source_path.rsplit("/", 1)[0]
         return ProjectSkillOut(
             name=skill.name, description=skill.description,
-            path=f"{PROJECT_SKILLS_PATH}/{skill.source_path}", status=status,
+            path=skill.source_path, status=skill.status,
             revision=skill.revision, document_sha256=skill.document_sha256,
-            resources=[f"{PROJECT_SKILLS_PATH}/{skill.name}/{path}" for path in (*skill.references, *skill.scripts)],
+            resources=[f"{package}/{path}" for path in (*skill.references, *skill.scripts)],
         )
 
     async def list_project_skills(self, project: Project) -> ProjectSkillsOut:
         self.require_active(project)
         scan = await run_workspace_operation(scan_project_skills, self.workspace_dir(project.id))
-        instruction = await self.inspect_instruction(project)
-        suspended = instruction.status.provenance == "external" and instruction.status.state not in {"absent", "applied"}
-        skills = [self._skill_out(project, skill) for skill in scan.skills]
-        if suspended:
-            for skill in skills:
-                if skill.status == "active":
-                    skill.status = "experimental"
         return ProjectSkillsOut(
-            skills=skills,
+            skills=[self._skill_out(skill) for skill in scan.skills],
             diagnostics=[f"{item.path}:{item.line_no} {item.message}" for item in scan.diagnostics],
         )
 
     async def resolve_project_skills(
-        self, project: Project, owner_id: uuid.UUID, *, instruction: WorkspaceInstruction | None = None,
+        self, project: Project, owner_id: uuid.UUID,
     ) -> list[SkillRecord]:
         if project.owner_id != owner_id or project.lifecycle != "active":
             return []
-        approvals = self._skill_approvals(project)
-        if not approvals:
-            return []
-        instruction = instruction or await self.inspect_instruction(project)
-        if instruction.status.provenance == "external" and instruction.status.state not in {"absent", "applied"}:
-            return []
         scan = await run_workspace_operation(scan_project_skills, self.workspace_dir(project.id))
-        return [skill for skill in scan.skills if skill.status == "active" and approvals.get(skill.name) == skill.revision]
+        return [skill for skill in scan.skills if skill.status == "active"]
 
     async def update_project_skill(
         self, owner_id: uuid.UUID, project_id: uuid.UUID, name: str, payload: ProjectSkillUpdate,
@@ -556,10 +536,6 @@ class ProjectService:
         async with self._mutating_project(project_id) as (db, project, changes):
             if db is None or project is None or project.owner_id != owner_id:
                 raise NotFoundError("Project not found")
-            instruction = await self.inspect_instruction(project)
-            if (payload.status == "active" and instruction.status.provenance == "external"
-                    and instruction.status.state not in {"absent", "applied"}):
-                raise ConflictError("Trust and enable the workspace instructions before activating project skills")
             workspace = self._workspace_manager(project_id)
 
             def update_skill() -> SkillRecord:
@@ -567,30 +543,24 @@ class ProjectService:
                     scan = scan_project_skills(workspace.root)
                     skill = next((item for item in scan.skills if item.name == name), None)
                     if skill is None or skill.revision != payload.expected_revision:
-                        raise ConflictError("Skill changed since review. Reopen it before updating.")
+                        raise ConflictError("Skill changed. Reload it before updating.")
                     raw = project_skill_with_status(workspace.root, skill, payload.status)
-                    rel = f"{PROJECT_SKILLS_PATH}/{skill.source_path}"
+                    rel = skill.source_path
                     target = metadata_path(workspace.root, rel)
                     changes.preserve_file(target)
                     workspace.write_bytes(rel, raw)
                     expected = project_skill_revision(raw, skill.resource_hashes)
                     updated = next((item for item in scan_project_skills(workspace.root).skills if item.name == name), None)
                     if updated is None or updated.revision != expected:
-                        raise ConflictError("Skill resources changed during review. Reopen the package.")
+                        raise ConflictError("Skill resources changed during the update. Reload the package.")
                     return updated
 
             try:
                 skill = await changes.run(update_skill)
             except (WorkspaceQuotaError, ValueError) as exc:
                 raise ValidationError(str(exc)) from exc
-            approvals = dict(self._skill_approvals(project))
-            if payload.status == "active":
-                approvals[name] = skill.revision
-            else:
-                approvals.pop(name, None)
-            project.settings_json = {**(project.settings_json or {}), _SKILL_APPROVALS: approvals}
             await self._commit_files(db, project, changes)
-            return self._skill_out(project, skill)
+            return self._skill_out(skill)
 
     async def runtime_files_changed(self, project_id: uuid.UUID) -> None:
         if self._session_factory is None:

@@ -3,20 +3,21 @@ import { ArrowUpRight } from 'lucide-react';
 import { listProjectSkillsApi, updateProjectSkillApi } from '@/api/client';
 import { useProjectStore } from '@/stores/projectStore';
 import { useUiStore } from '@/stores/uiStore';
-import type { FilePreviewResponse, ProjectSkillsOut, ProjectSkillStatus } from '@/types/api';
+import type { FilePreviewResponse, ProjectSkillOut, ProjectSkillsOut, ProjectSkillStatus } from '@/types/api';
 
 const STATUS_LABEL: Record<ProjectSkillStatus, string> = {
-  experimental: '待审阅',
   active: '已激活',
   disabled: '已停用',
 };
-const actionClass = 'min-h-7 rounded-[var(--r-sm)] px-2 py-1 text-[var(--fg-primary)] hover:bg-[var(--hover-wash)] disabled:opacity-50';
+const actionClass = 'min-h-7 touch-manipulation rounded-[var(--r-sm)] px-2 py-1 text-[var(--fg-primary)] hover:bg-[var(--hover-wash)] active:bg-[var(--hover-wash)] disabled:opacity-50';
 
 function useProjectSkills(projectId: string) {
   const fileRevision = useProjectStore((state) => state.fileRefreshNonceByProject[projectId] ?? 0);
   const [request, setRequest] = useState(0);
   const [data, setData] = useState<ProjectSkillsOut | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
 
   useEffect(() => {
     let current = true;
@@ -37,11 +38,33 @@ function useProjectSkills(projectId: string) {
     return () => { current = false; };
   }, [projectId, fileRevision, request]);
 
-  return { data, error, refresh: () => setRequest((n) => n + 1) };
+  const refresh = () => {
+    setFailure(null);
+    setRequest((n) => n + 1);
+  };
+  const toggle = async (skill: ProjectSkillOut) => {
+    setSaving(skill.name);
+    setFailure(null);
+    try {
+      const updated = await updateProjectSkillApi(projectId, skill, skill.status === 'active' ? 'disabled' : 'active');
+      setData((current) => current && {
+        ...current,
+        skills: current.skills.map((item) => item.name === updated.name ? updated : item),
+      });
+      refresh();
+      return true;
+    } catch (err) {
+      setFailure(err instanceof Error ? err.message : '技能状态更新失败');
+      return false;
+    } finally {
+      setSaving(null);
+    }
+  };
+  return { data, error, saving, failure, refresh, toggle };
 }
 
 export function ProjectSkillsList({ projectId }: { projectId: string }) {
-  const { data, error, refresh } = useProjectSkills(projectId);
+  const { data, error, saving, failure, refresh, toggle } = useProjectSkills(projectId);
   const openFileTab = useUiStore((state) => state.openFileTab);
   return (
     <section aria-label="项目技能" data-testid="project-skills" className="border-b border-[var(--border-subtle)] py-3 text-[12.5px]">
@@ -55,25 +78,34 @@ export function ProjectSkillsList({ projectId }: { projectId: string }) {
       ) : (
         <>
           {data.skills.length === 0 && (
-            <p className="text-[var(--fg-secondary)]">可以让助手把常用流程保存为项目技能草稿。</p>
+            <p className="text-[var(--fg-secondary)]">可以让助手把常用流程保存为项目技能，保存后即可使用。</p>
           )}
           {data.skills.map((skill) => (
-            <button
-              type="button"
-              key={skill.name}
-              className="flex w-full items-start gap-2 rounded-[var(--r-sm)] py-2 text-left hover:bg-[var(--hover-wash)]"
-              onClick={() => openFileTab(skill.path, undefined, undefined, projectId)}
-            >
-              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-                <span className="block font-medium text-[var(--fg-primary)]">{skill.name}</span>
-                <span className="block text-[var(--fg-secondary)]">{skill.description}</span>
-              </span>
-              <span className="shrink-0 text-[var(--fg-secondary)]">
-                {skill.status === 'experimental' ? '审阅草稿' : STATUS_LABEL[skill.status]}
-              </span>
-              <ArrowUpRight aria-hidden="true" size={14} className="mt-0.5 shrink-0 text-[var(--fg-secondary)]" />
-            </button>
+            <div key={skill.name} className="flex items-start gap-1">
+              <button
+                type="button"
+                className="flex min-w-0 flex-1 items-start gap-2 rounded-[var(--r-sm)] py-2 text-left hover:bg-[var(--hover-wash)]"
+                onClick={() => openFileTab(skill.path, undefined, undefined, projectId)}
+              >
+                <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                  <span className="block font-medium text-[var(--fg-primary)]">{skill.name}</span>
+                  <span className="block text-[var(--fg-secondary)]">{skill.description}</span>
+                </span>
+                <span className="shrink-0 text-[var(--fg-secondary)]">{STATUS_LABEL[skill.status]}</span>
+                <ArrowUpRight aria-hidden="true" size={14} className="mt-0.5 shrink-0 text-[var(--fg-secondary)]" />
+              </button>
+              <button
+                type="button"
+                className={`${actionClass} mt-1 shrink-0`}
+                aria-label={`${skill.status === 'active' ? '停用' : '启用'} ${skill.name}`}
+                disabled={saving !== null}
+                onClick={() => void toggle(skill)}
+              >
+                {saving === skill.name ? '更新中…' : skill.status === 'active' ? '停用' : '启用'}
+              </button>
+            </div>
           ))}
+          {failure && <p role="alert">{failure} <button type="button" className={actionClass} onClick={refresh}>重新读取</button></p>}
           {data.diagnostics.map((line) => <p key={line} className="break-words text-[var(--fg-secondary)]">{line}</p>)}
         </>
       )}
@@ -88,28 +120,16 @@ export function ProjectSkillReview({
   preview: FilePreviewResponse;
   onUpdated: () => void;
 }) {
-  const { data, error, refresh } = useProjectSkills(projectId);
+  const { data, error, saving, failure, refresh, toggle } = useProjectSkills(projectId);
   const openFileTab = useUiStore((state) => state.openFileTab);
-  const [saving, setSaving] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
   const skill = data?.skills.find((item) => item.path === preview.path);
   const matchesPreview = skill && !preview.truncated && preview.etag.endsWith(`-${skill.document_sha256}"`);
-  const update = async (status: ProjectSkillStatus) => {
-    if (!skill || !matchesPreview) return;
-    setSaving(true);
-    setFailure(null);
-    try {
-      await updateProjectSkillApi(projectId, skill, status);
-      refresh();
+  const update = async () => {
+    if (skill && matchesPreview && await toggle(skill)) {
       onUpdated();
-    } catch (err) {
-      setFailure(err instanceof Error ? err.message : '技能状态更新失败');
-    } finally {
-      setSaving(false);
     }
   };
   const reload = () => {
-    setFailure(null);
     refresh();
     onUpdated();
   };
@@ -120,19 +140,9 @@ export function ProjectSkillReview({
         <>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="font-medium text-[var(--fg-primary)]">{STATUS_LABEL[skill.status]}</span>
-            {skill.status === 'active' ? (
-              <button type="button" className={actionClass} disabled={saving || !matchesPreview}
-                onClick={() => void update('disabled')}>停用技能</button>
-            ) : (
-              <button type="button" className={actionClass} disabled={saving || !matchesPreview}
-                onClick={() => void update('active')}>在当前项目激活</button>
-            )}
-            {skill.status !== 'experimental' && (
-              <button type="button" className={actionClass} disabled={saving || !matchesPreview}
-                onClick={() => void update('experimental')}>退回草稿</button>
-            )}
+            <button type="button" className={actionClass} disabled={saving !== null || !matchesPreview}
+              onClick={() => void update()}>{skill.status === 'active' ? '停用技能' : '启用技能'}</button>
           </div>
-          {skill.status === 'experimental' && <p className="mt-1">审阅本文件及其资源后，可将此版本加入当前项目的技能目录。</p>}
           {skill.resources.length > 0 && (
             <details className="mt-1">
               <summary className="cursor-pointer">技能资源 ({skill.resources.length})</summary>
@@ -153,7 +163,7 @@ export function ProjectSkillReview({
           )}
         </>
       ) : !error && (
-        <p>{data ? '此技能草稿需要修正后才能激活。' : '正在检查技能版本…'}</p>
+        <p>{data ? '此文件未出现在当前技能目录中。' : '正在检查技能版本…'}</p>
       )}
       {(failure || error) && (
         <p role="alert">{failure || error} <button type="button" className={actionClass} onClick={reload}>重新读取</button></p>

@@ -672,7 +672,7 @@ async def _execute_tool_calls(
 
         admission = admitted.pop(index, None) or await _admit_tool(ctx, hooks, call)
         tool_ctx, permission, decision = admission.context, admission.permission, admission.decision
-        if authorized and call.name in {"edit", "write"}:
+        if authorized and (call.name in {"edit", "write"} or (call.name == "web_fetch" and permission == "write")):
             tool_ctx.metadata["approved_preimage"] = approved_preimage
         if delegation:
             tool_ctx.metadata["subagent_batch_seq"] = batch_seq
@@ -1242,19 +1242,15 @@ async def _finish_batch(
         # Give the model a chance to act on the doom-loop warning.
         yield await _append_step_end(ctx, step, stopped=False, failed_batch=None)
         return
-    recovery_kinds = {"invalid_arguments", "path_not_found", "edit_not_found", "edit_ambiguous", "worker_busy"}
-    recoverable = failed and all(ev.data.get("error_kind") in recovery_kinds for ev in results)
-    async for event in _record_step_outcome(ctx, turn_id, step, log, failed=failed, recoverable=recoverable):
+    async for event in _record_step_outcome(ctx, turn_id, step, log, failed=failed):
         yield event
 
 
 async def _record_step_outcome(
-    ctx: RuntimeContext, turn_id: str, step: int, log: list[SessionEvent], *, failed: bool, recoverable: bool = False,
+    ctx: RuntimeContext, turn_id: str, step: int, log: list[SessionEvent], *, failed: bool,
 ) -> AsyncIterator[SessionEvent]:
     contract = ctx.metadata.get("goal_contract")
     limit = contract.max_consecutive_errors if isinstance(contract, GoalContract) else 3
-    if recoverable and not isinstance(contract, GoalContract):
-        limit += 2
     streak = 1 if failed else 0
     if failed:
         for ev in reversed(log):
@@ -1265,7 +1261,93 @@ async def _record_step_outcome(
     tripped = streak >= limit
     yield await _append_step_end(ctx, step, stopped=tripped, failed_batch=failed)
     if tripped:
-        yield await _append_turn_end(ctx, turn_id, stop_reason="consecutive_errors", outcome="failed")
+        if isinstance(contract, GoalContract):
+            yield await _append_turn_end(ctx, turn_id, stop_reason="consecutive_errors", outcome="failed")
+        else:
+            async for event in _report_consecutive_errors(ctx, turn_id, step + 1):
+                yield event
+
+
+async def _report_consecutive_errors(
+    ctx: RuntimeContext, turn_id: str, step: int,
+) -> AsyncIterator[SessionEvent]:
+    start = await _append_yield(ctx, STEP_START, {
+        "step": step, "purpose": "error_report", **_epoch_fields(ctx),
+    })
+    yield start
+    log = await read_context(ctx.store, ctx.session_id, retain_types=BUDGET_EVENT_TYPES)
+    desired, injected = await _reconcile_managed(ctx, log)
+    log.extend(injected)
+    for event in injected:
+        yield event
+    log.append(SessionEvent(
+        seq=log[-1].seq + 1, type=CONTEXT_INJECTED, time_ms=0,
+        data=make_context_injected_data(
+            "runtime", "consecutive_errors",
+            "The turn reached its consecutive-error limit. Tools are unavailable for the rest of this turn. "
+            "Reply in plain text in the user's language. Describe what was completed, the specific blockers, "
+            "and practical alternatives. Base the report on observed results.",
+        ),
+    ))
+    messages = derive_messages(
+        hydrate(log, desired, ctx.metadata.get("allowed_project_skills")),
+        reasoning_replay_source=getattr(ctx.model, "reasoning_replay_source", None),
+    )
+    usage_params = dict(
+        model_id=ctx.model.model_id, turn_id=turn_id, request_seq=start.seq,
+        mode_epoch_id=ctx.metadata.get("mode_epoch_id"), purpose="error_report",
+    )
+    fallback = "I stopped after repeated errors and could not produce a final report. Review the errors above before retrying."
+    result = None
+    try:
+        if await _is_interrupted(ctx):
+            raise OperationInterrupted
+        async with ctx.admit_llm_call(messages, []):
+            attempted_tools = False
+            try:
+                async with aclosing(_read_model_stream(ctx, messages, [])) as stream:
+                    async for delta in stream:
+                        attempted_tools |= bool(delta.tool_delta)
+                        if delta.result is not None:
+                            result = delta.result
+                            break
+                if result is None:
+                    raise LLMError("Error report ended without a final result", kind="incomplete_stream")
+            except (asyncio.CancelledError, OperationInterrupted):
+                await ctx.persist_llm_events([(LLM_USAGE, make_failed_llm_usage_data(
+                    LLMError("Error report interrupted", kind="interrupted"), **usage_params,
+                ))])
+                raise
+            except (LLMError, httpx.TransportError, ConnectionError) as exc:
+                error = exc if isinstance(exc, LLMError) else transport_error(exc, started=False)
+                entries = [(LLM_USAGE, make_failed_llm_usage_data(error, **usage_params))]
+            else:
+                entries = [(LLM_USAGE, make_llm_usage_data(result, **usage_params))]
+            text = fallback
+            if result is not None and not (
+                attempted_tools or result.tool_calls or result.finish_reason in ("tool_calls", "tool_use")
+            ):
+                text = result.content.strip() or fallback
+            entries.append((ASSISTANT_MESSAGE, {
+                "content": text, "tool_calls": [], "finish_reason": "stop", **_epoch_fields(ctx),
+            }))
+            events = await ctx.persist_llm_events(entries)
+        for event in events:
+            yield event
+    except OperationInterrupted:
+        yield await _append_step_end(ctx, step, stopped=True)
+        async for event in _emit_interrupted(ctx, turn_id, "error_report"):
+            yield event
+        return
+    except LLMQuotaExceeded as exc:
+        yield await _append_yield(ctx, AGENT_ERROR, {
+            "stage": "error_report", "message": str(exc), "kind": exc.kind, **_epoch_fields(ctx),
+        })
+        yield await _append_yield(ctx, ASSISTANT_MESSAGE, {
+            "content": fallback, "tool_calls": [], "finish_reason": "stop", **_epoch_fields(ctx),
+        })
+    yield await _append_step_end(ctx, step, stopped=True)
+    yield await _append_turn_end(ctx, turn_id, stop_reason="consecutive_errors", outcome="failed")
 
 
 async def _run_steps(

@@ -76,11 +76,13 @@ export function HitlApprovalCard({
   const [reason, setReason] = useState('');
   const args = useMemo(() => parseApprovalPayload(item.argumentsRaw), [item.argumentsRaw]);
   const mutation = item.name === 'edit' || item.name === 'write';
+  const fetchDestination = item.name === 'web_fetch' && typeof args.save_to === 'string' ? args.save_to : null;
   const command = typeof args.command === 'string' ? args.command
     : Array.isArray(args.argv) ? args.argv.map(String).join(' ')
     : typeof args.code === 'string' ? args.code : null;
   const impact = item.name === 'edit' ? '批准后将替换目标文件中的指定文本。'
     : item.name === 'write' ? '批准后将创建文件或覆盖目标文件的全部内容。'
+    : fetchDestination ? '批准后将下载网页原文，并创建或覆盖目标文件。'
     : item.name === 'run_command' || item.name === 'run_python' ? '批准后将在项目沙箱中执行以下操作。'
     : '批准后将执行此工具调用。';
 
@@ -157,6 +159,14 @@ export function HitlApprovalCard({
       </div>
 
       {mutation && <MutationPreview item={item} args={args} />}
+      {fetchDestination && (
+        <dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 text-[12px] text-[var(--fg-secondary)]">
+          <dt>来源网址</dt>
+          <dd className="[overflow-wrap:anywhere]"><code>{String(args.url ?? '')}</code></dd>
+          <dt>目标路径</dt>
+          <dd className="[overflow-wrap:anywhere]"><code>{fetchDestination}</code></dd>
+        </dl>
+      )}
       {command && (
         <div className="mt-3 flex items-start gap-1.5 rounded-lg bg-[var(--bg-tonal-0)] p-2.5"
           style={{ color: 'var(--fg-secondary)' }}>
