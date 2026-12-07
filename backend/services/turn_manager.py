@@ -217,7 +217,7 @@ class TurnManager:
         return self._coordinator
 
     def workspace_dir(self, project_id: uuid.UUID):
-        return self._projects.workspace_path(project_id)
+        return self._projects.workspace_dir(project_id)
 
     def _adapter_for_credentials(self, creds: ResolvedLLMCredentials) -> ModelAdapter:
         client = self._user_provider_client if creds.is_byok else self._http_client
@@ -498,7 +498,7 @@ class TurnManager:
             raise ConflictError("Session operation was cancelled", code=code) from exc
 
     def _build_sandbox(self, project_id: uuid.UUID) -> Sandbox:
-        ws = self._projects.workspace_path(project_id)
+        ws = self.workspace_dir(project_id)
         if self._settings.effective_sandbox_mode == "worker":
             return SandboxWorkerClient(
                 socket_path=self._settings.sandbox_socket_path,
@@ -959,7 +959,7 @@ class TurnManager:
             ctx = RuntimeContext(
                 session_id=sid_str,
                 project_id=str(project_id),
-                workspace_root=self._projects.workspace_path(project_id),
+                workspace_root=self.workspace_dir(project_id),
                 store=self.metered_store(
                     user_id, creds, expected_lease_epoch=lease_epoch, on_append=update_boundary,
                     after_append=after_append,

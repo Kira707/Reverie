@@ -311,8 +311,10 @@ class LocalRestrictedSandbox:
         max_workspace_bytes: int | None = None,
     ) -> ExecResult:
         target_cwd = contained_path(self._workspace_root, cwd or ".")
+        script_path = contained_path(target_cwd, script)
+        bootstrap = Path(__file__).with_name("local_python.py").resolve()
         return await self._execute(
-            [sys.executable, str(contained_path(target_cwd, script))],
+            [sys.executable, "-I", "-B", "-X", "utf8", str(bootstrap), str(self._workspace_root), str(script_path)],
             cwd, timeout_s, cancel_event, execution_id, max_workspace_bytes,
         )
 

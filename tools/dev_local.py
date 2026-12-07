@@ -104,12 +104,17 @@ def _terminate_tree(proc: subprocess.Popen[bytes] | subprocess.Popen[str] | None
 
 
 def _reset_dev_state() -> None:
+    workspace = DEV_WORKSPACES_DIR.absolute()
+    if workspace.resolve() != workspace or workspace.is_symlink() or workspace.is_junction():
+        raise OSError(f"工作区目录已重定向，已中止重置：{DEV_WORKSPACES_DIR}")
     for suffix in ("", "-wal", "-shm"):
         candidate = Path(f"{DEV_DB_PATH}{suffix}")
-        if candidate.exists():
-            candidate.unlink()
-    if DEV_WORKSPACES_DIR.exists():
-        shutil.rmtree(DEV_WORKSPACES_DIR)
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError as exc:
+            raise OSError(f"无法删除 {candidate}，已中止重置并保留工作区。请停止本地后端后重试。") from exc
+    if workspace.exists():
+        shutil.rmtree(workspace)
     print("已清空本地开发数据（var/dev.sqlite 与 var/dev-workspaces）。", flush=True)
 
 
@@ -179,7 +184,11 @@ def main() -> int:
         return _run_backend_server(args)
 
     if args.reset:
-        _reset_dev_state()
+        try:
+            _reset_dev_state()
+        except OSError as exc:
+            print(f"重置失败：{exc}", file=sys.stderr)
+            return 1
 
     if _port_in_use(args.host, args.backend_port):
         print(f"错误：后端端口 {args.host}:{args.backend_port} 已被占用，请更换 --backend-port 或停止旧进程。", file=sys.stderr)

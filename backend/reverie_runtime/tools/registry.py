@@ -20,6 +20,14 @@ ToolHandler = Callable[[dict[str, Any], ToolContext], Awaitable[ToolOutput]]
 _TOOLS_DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "tools"
 
 
+def _unexpected_failure(name: str, exc: Exception) -> ToolOutput:
+    return ToolOutput(
+        content=f"Tool '{name}' failed unexpectedly ({type(exc).__name__}). "
+                "Continue using the available results or choose another tool.",
+        is_error=True, error_kind="tool_execution_error",
+    )
+
+
 class ToolArgumentError(ValueError):
     """Raised when model-emitted tool call arguments fail parsing or schema checks."""
 
@@ -328,7 +336,10 @@ class ToolRegistry:
         return args, None
 
     def preflight(self, name: str, raw_arguments: str, tool_ctx: ToolContext) -> ToolOutput | None:
-        return self._prepare(name, raw_arguments, tool_ctx)[1]
+        try:
+            return self._prepare(name, raw_arguments, tool_ctx)[1]
+        except Exception as exc:
+            return _unexpected_failure(name, exc)
 
     async def approval_preview(
         self, name: str, raw_arguments: str, tool_ctx: ToolContext,
@@ -338,12 +349,22 @@ class ToolRegistry:
             return None, {}
         from .builtin.fs import preview_mutation
 
-        args, error = self._prepare(name, raw_arguments, tool_ctx)
-        return (error, {}) if error is not None else await preview_mutation(name, args, tool_ctx)
+        try:
+            args, error = self._prepare(name, raw_arguments, tool_ctx)
+            return (error, {}) if error is not None else await preview_mutation(name, args, tool_ctx)
+        except Exception as exc:
+            return _unexpected_failure(name, exc), {}
 
     async def execute(
         self, name: str, raw_arguments: str, tool_ctx: ToolContext
     ) -> ToolOutput:
+        try:
+            return await self._execute(name, raw_arguments, tool_ctx)
+        except Exception as exc:
+            # CancelledError derives from BaseException and must reach the runner.
+            return _unexpected_failure(name, exc)
+
+    async def _execute(self, name: str, raw_arguments: str, tool_ctx: ToolContext) -> ToolOutput:
         args, error = self._prepare(name, raw_arguments, tool_ctx)
         if error is not None:
             return error

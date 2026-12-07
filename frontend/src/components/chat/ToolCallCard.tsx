@@ -65,7 +65,7 @@ export function ToolCallCard({
     : item.subagentStatus === 'interrupted' ? '已停止'
     : item.subagentStatus === 'budget_exhausted' ? '步数用尽'
     : item.subagentStatus === 'truncated' ? '输出截断'
-    : item.subagentStatus ? '未完成' : '进行中';
+    : item.subagentStatus || item.status === 'error' ? '未完成' : '进行中';
 
   return (
     <div

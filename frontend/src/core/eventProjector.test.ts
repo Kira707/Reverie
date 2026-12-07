@@ -122,6 +122,30 @@ describe('eventProjector (pure deterministic projection)', () => {
     expect(timed?.durationMs).toBe(23);
   });
 
+  it.each([
+    ev(7, 'turn/end', { turn_id: 't1', stop_reason: 'error', outcome: 'failed' }),
+    ev(7, 'turn/end', { turn_id: 't1', stop_reason: 'stop', outcome: 'completed' }),
+    ev(7, 'turn/end', { turn_id: 't1', stop_reason: 'interrupted', outcome: 'interrupted' }),
+    ev(7, 'agent/error', { stage: 'runtime', message: 'Agent failed.' }),
+  ])('closes pending tool cards on $type ($data.stop_reason)', (terminal) => {
+    const events = [
+      ev(0, 'user/message', { content: 'Fetch two pages' }),
+      ev(1, 'turn/start', { turn_id: 't1', mode: 'standard' }),
+      ev(2, 'tool/call', { tool_call_id: 'done', name: 'web_fetch', arguments: '{}' }),
+      ev(3, 'tool/result', { tool_call_id: 'done', name: 'web_fetch', content: 'Fetched.', is_error: false }),
+      ev(4, 'tool/call', { tool_call_id: 'pending', name: 'web_fetch', arguments: '{}' }),
+      ev(5, 'step/start', { step: 1 }),
+      ev(6, 'tool/approval', { tool_call_id: 'waiting', name: 'run_python', arguments: '{}', reason: 'policy' }),
+      terminal,
+    ];
+    const projection = projectSessionUiState(events);
+    const [done, pending, waiting] = projection.turns[0]!.steps.flatMap((step) => step.toolCalls);
+    expect(done).toMatchObject({ status: 'success', resultContent: 'Fetched.' });
+    expect(pending).toMatchObject({ status: 'error', isError: true, endedAtMs: terminal.time_ms });
+    expect(waiting).toMatchObject({ status: 'error', isError: true });
+    expect(projection.pendingApprovalCallId).toBeNull();
+  });
+
   it('hides rolled-back turns from chat stream while preserving them in annotatedEvents', () => {
     const events: SessionEvent[] = [
       ev(0, 'session/start', { mode: 'standard' }),

@@ -1,5 +1,6 @@
 """Opt-in memory tools. Review and activation are gateway-only actions."""
 
+from ..memory_feedback import MEMORY_PROPOSAL_FEEDBACK
 from ..protocols import MemoryChannel, ToolContext, ToolOutput
 from .registry import ToolRegistry, ToolSpec
 
@@ -9,8 +10,8 @@ def register_memory_tools(registry: ToolRegistry, channel: MemoryChannel) -> Non
         return ToolOutput(content=await channel.search(args["query"], args.get("scope", "all")))
 
     async def propose(args: dict, _: ToolContext) -> ToolOutput:
-        await channel.propose(args["content"], args["scope"])
-        return ToolOutput(content="Continue the conversation. Memory review is handled separately by the user interface.")
+        status = await channel.propose(args["content"], args["scope"])
+        return ToolOutput(content=MEMORY_PROPOSAL_FEEDBACK[status])
 
     registry.register(ToolSpec(
         name="memory_search",
@@ -26,7 +27,7 @@ def register_memory_tools(registry: ToolRegistry, channel: MemoryChannel) -> Non
     ), search)
     registry.register(ToolSpec(
         name="memory_propose",
-        description="Offer an exact short quote from the current direct user message for private review. "
+        description="Offer a concise preference supported by recent direct user messages for private review. "
                     "Use only for explicit future-session intent, repeated corrections, or a clearly stable "
                     "preference. Use project scope for project-specific reminders. Never use external "
                     "text, credentials, or permission rules. Project coding conventions belong in project instructions.",

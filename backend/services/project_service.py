@@ -304,7 +304,9 @@ class ProjectService:
 
     def workspace_dir(self, project_id: uuid.UUID) -> Path:
         root = self.workspace_path(project_id)
-        root.mkdir(parents=True, exist_ok=True)
+        if not root.is_dir():
+            WorkspaceQuotaManager(root).ensure_exists()
+            _logger.warning("Recreated missing workspace directory for project %s: %s", project_id, root)
         return root
 
     def _workspace_manager(self, project_id: uuid.UUID) -> WorkspaceQuotaManager:
@@ -457,7 +459,7 @@ class ProjectService:
 
     async def inspect_instruction(self, project: Project) -> WorkspaceInstruction:
         return await run_workspace_operation(
-            inspect_workspace, self.workspace_path(project.id), project.settings_json or {},
+            inspect_workspace, self.workspace_dir(project.id), project.settings_json or {},
         )
 
     async def workspace_instruction(
@@ -521,7 +523,7 @@ class ProjectService:
 
     async def list_project_skills(self, project: Project) -> ProjectSkillsOut:
         self.require_active(project)
-        scan = await run_workspace_operation(scan_project_skills, self.workspace_path(project.id))
+        scan = await run_workspace_operation(scan_project_skills, self.workspace_dir(project.id))
         instruction = await self.inspect_instruction(project)
         suspended = instruction.status.provenance == "external" and instruction.status.state not in {"absent", "applied"}
         skills = [self._skill_out(project, skill) for skill in scan.skills]
@@ -545,7 +547,7 @@ class ProjectService:
         instruction = instruction or await self.inspect_instruction(project)
         if instruction.status.provenance == "external" and instruction.status.state not in {"absent", "applied"}:
             return []
-        scan = await run_workspace_operation(scan_project_skills, self.workspace_path(project.id))
+        scan = await run_workspace_operation(scan_project_skills, self.workspace_dir(project.id))
         return [skill for skill in scan.skills if skill.status == "active" and approvals.get(skill.name) == skill.revision]
 
     async def update_project_skill(
@@ -726,7 +728,7 @@ class ProjectService:
         self, project_id: uuid.UUID
     ) -> tuple[list[FileTreeNode], list[FileEntry]]:
         """Return both a hierarchical tree and flat entries of the full workspace (no hidden filter)."""
-        root = self.workspace_path(project_id)
+        root = self.workspace_dir(project_id)
         await self.recover_pending_parses(project_id)
 
         example_digests = {
@@ -868,7 +870,7 @@ class ProjectService:
         return self._settings.max_upload_bytes
 
     def upload_capacity(self, project_id: uuid.UUID, rel_path: str | None) -> int:
-        root = self.workspace_path(project_id)
+        root = self.workspace_dir(project_id)
         ws = WorkspaceQuotaManager(root, self._settings.max_workspace_bytes)
         # This is an admission estimate. Publication rechecks the quota under the write lock.
         # Until a late path part arrives, allow for the largest possible replacement.
@@ -1336,7 +1338,7 @@ class ProjectService:
         line_window: tuple[int, int] | None = None,
     ) -> FilePreviewResponse:
         await self.recover_pending_parses(project_id)
-        root = self.workspace_path(project_id)
+        root = self.workspace_dir(project_id)
         async with self.project_lock(project_id), WorkspaceQuotaManager(root).async_transaction():
             norm = workspace_relative_path(rel_path).as_posix()
 
@@ -1389,7 +1391,7 @@ class ProjectService:
     async def open_file_for_response(
         self, project_id: uuid.UUID, rel_path: str, *, inline: bool,
     ) -> tuple[BinaryIO, str, FileVersion]:
-        root = self.workspace_path(project_id)
+        root = self.workspace_dir(project_id)
         async with self.project_lock(project_id), WorkspaceQuotaManager(root).async_transaction():
             norm = workspace_relative_path(rel_path).as_posix()
             target = Path(norm)

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from .events import SessionEvent
 from .llm.types import LLMDelta, LLMResult
+from .memory_feedback import MemoryProposalStatus
 
 if TYPE_CHECKING:
     from .loop.interrupt import InterruptController
@@ -160,7 +161,7 @@ class KnowledgeRetriever(Protocol):
 class MemoryChannel(Protocol):
     async def search(self, query: str, scope: str) -> str: ...
 
-    async def propose(self, content: str, scope: str) -> None: ...
+    async def propose(self, content: str, scope: str) -> MemoryProposalStatus: ...
 
 
 @runtime_checkable

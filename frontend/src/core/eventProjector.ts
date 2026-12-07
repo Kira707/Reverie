@@ -459,6 +459,19 @@ export function projectSessionUiState(
     }
   };
 
+  const closePendingTools = (turn: RenderTurn, endedAtMs: number, message: string): void => {
+    for (const step of turn.steps) {
+      for (const item of step.toolCalls) {
+        if (item.status !== 'running' && item.status !== 'awaiting_approval') continue;
+        unresolvedApprovals.delete(item.id);
+        item.status = 'error';
+        item.isError = true;
+        item.endedAtMs = endedAtMs;
+        item.resultContent = message;
+      }
+    }
+  };
+
   const ensureTurn = (): RenderTurn => {
     if (!currentTurn) {
       const syntheticTurn: RenderTurn = {
@@ -1119,6 +1132,7 @@ export function projectSessionUiState(
       case EVENT_TYPES.AGENT_INTERRUPT: {
         stopCurrentStepStreaming();
         if (currentTurn) {
+          closePendingTools(currentTurn, ev.time_ms, '工具执行已中断。');
           currentTurn.interrupts.push({
             seq: ev.seq,
             where: ev.data.where ?? 'runtime',
@@ -1134,6 +1148,7 @@ export function projectSessionUiState(
         sawErrorInTurn = true;
         stopCurrentStepStreaming();
         if (currentTurn) {
+          closePendingTools(currentTurn, ev.time_ms, '代理运行出错，工具未返回结果。');
           currentTurn.errors.push({
             seq: ev.seq,
             stage: ev.data.stage ?? 'runtime',
@@ -1164,17 +1179,10 @@ export function projectSessionUiState(
           currentTurn.outcome = lastTurnOutcome;
           currentTurn.finishReason = ev.data.finish_reason ?? null;
           currentTurn.truncated = Boolean(ev.data.truncated);
-          if (lastTurnStoppedReason === 'interrupted' || lastTurnStoppedReason.endsWith('_timeout')) {
-            for (const step of currentTurn.steps) {
-              for (const item of step.toolCalls) {
-                if (item.status === 'running') {
-                  item.status = 'error';
-                  item.isError = true;
-                  item.resultContent = '工具执行已中断。';
-                }
-              }
-            }
-          }
+          const interrupted = lastTurnOutcome === 'interrupted' ||
+            lastTurnStoppedReason === 'interrupted' || lastTurnStoppedReason.endsWith('_timeout');
+          closePendingTools(currentTurn, ev.time_ms,
+            interrupted ? '工具执行已中断。' : '本轮已结束，工具未返回结果。');
         }
         break;
       }

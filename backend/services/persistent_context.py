@@ -11,11 +11,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.models import Project, User
 from backend.reverie_runtime.context_engine.managed import ManagedContext
-from backend.reverie_runtime.context_engine.memory_signals import discovery_evidence, grounded_candidate, normalized
+from backend.reverie_runtime.context_engine.memory_signals import (
+    discovery_evidence, grounded_candidate, has_external_evidence, normalized, safe_memory,
+)
 from backend.reverie_runtime.events import (
     TOOL_RESULT, TURN_ROLLED_BACK, TURN_START, USER_MESSAGE, SessionEvent, make_llm_usage_data,
 )
-from backend.reverie_runtime.session.projection import _filter_rolled_back, read_context
+from backend.reverie_runtime.memory_feedback import MemoryProposalStatus
+from backend.reverie_runtime.session.projection import _filter_rolled_back
 from backend.core.errors import NotFoundError
 from backend.services.memory_service import memory_entries, proposal_slot_available, propose
 
@@ -108,39 +111,48 @@ class SessionPersistentContext:
             {"id": item.key, "scope": item.scope, "version": item.version} for item in selected
         ])
 
-    async def _save(self, turn_id: str, log: list[SessionEvent], content: str, scope: str, origin: str) -> None:
-        if not grounded_candidate(log, content, scope):
-            return
-        source = next(event for event in reversed(_filter_rolled_back(log))
-                      if event.type == USER_MESSAGE and not event.data.get("is_synthetic"))
+    async def _save(self, turn_id: str, content: str, scope: str, origin: str) -> MemoryProposalStatus:
+        if not safe_memory(content) or scope not in {"user", "project"}:
+            return "blocked_by_policy"
         async with self.db() as db:
             try:
                 session = await self.store.lock_session(db, self.session_id)
             except NotFoundError:
-                return
+                return "blocked_by_policy"
             if session.user_id != self.owner_id or session.lifecycle != "active":
-                return
+                return "blocked_by_policy"
             current = _filter_rolled_back(await self.store.read_in_tx(
                 db, str(self.session_id), include_types=(TURN_START, USER_MESSAGE, TURN_ROLLED_BACK),
             ))
-            if (not any(event.type == TURN_START and event.data.get("turn_id") == turn_id for event in current)
-                or not any(event.type == USER_MESSAGE and event.seq == source.seq
-                           and event.data.get("turn_id") == turn_id for event in current)):
-                return
-            added = await propose(
-                db, owner_id=self.owner_id, project_id=self.project_id, session_id=self.session_id,
-                turn_id=turn_id, scope=scope, content=content, origin=origin,
+            start = next((event for event in reversed(current) if event.type == TURN_START), None)
+            source = next((event for event in reversed(current) if event.type == USER_MESSAGE
+                           and not event.data.get("is_synthetic")), None)
+            if (start is None or start.data.get("turn_id") != turn_id or source is None
+                or source.data.get("turn_id") != turn_id or source.data.get("attachments")):
+                return "blocked_by_policy"
+            results = await self.store.read_in_tx(
+                db, str(self.session_id), after_seq=start.seq, include_types=(TOOL_RESULT,),
             )
-        if added:
+            if has_external_evidence(results):
+                return "blocked_by_policy"
+            if not grounded_candidate(current, content, scope):
+                return "ungrounded"
+            try:
+                status = await propose(
+                    db, owner_id=self.owner_id, project_id=self.project_id, session_id=self.session_id,
+                    turn_id=turn_id, scope=scope, content=content, origin=origin,
+                )
+            except NotFoundError:
+                return "blocked_by_policy"
+        if status == "queued":
             await self.bus.memory_changed(self.owner_id)
+        return status
 
-    async def propose(self, content: str, scope: str) -> None:
+    async def propose(self, content: str, scope: str) -> MemoryProposalStatus:
         turn_id = self.ctx.metadata.get("turn_id")
-        if isinstance(turn_id, str):
-            log = await read_context(
-                self.ctx.store, self.ctx.session_id, retain_types=(USER_MESSAGE, TURN_ROLLED_BACK),
-            )
-            await self._save(turn_id, log, content, scope, "tool")
+        if not isinstance(turn_id, str):
+            return "blocked_by_policy"
+        return await self._save(turn_id, content, scope, "tool")
 
     async def discover(self, turn_id: str, record_usage: Callable[[dict], Awaitable[None]]) -> None:
         async with self.db() as db:
@@ -177,4 +189,4 @@ class SessionPersistentContext:
         except (ValueError, TypeError):
             return
         if isinstance(candidate, dict) and isinstance(candidate.get("content"), str) and isinstance(candidate.get("scope"), str):
-            await self._save(turn_id, log, candidate["content"], candidate["scope"], "background")
+            await self._save(turn_id, candidate["content"], candidate["scope"], "background")

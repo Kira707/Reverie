@@ -87,6 +87,9 @@ async def test_search_provider_order_and_result_normalization(tmp_path, winner):
         seen.append(host)
         provider = providers[hosts.index(host)]
         assert request.url.host == (PRIVATE_IP if provider == "searxng" else PUBLIC_IP)
+        if request.url.scheme == "https":
+            assert isinstance(request.extensions["sni_hostname"], str)
+            assert request.extensions["sni_hostname"] == host.split(":", 1)[0]
         if provider in {"bocha", "tavily", "exa"}:
             assert request.method == "POST" and json.loads(request.content)["query"] == QUERY
             if provider == "bocha":
@@ -374,6 +377,8 @@ async def test_fetch_redirects_revalidate_each_hop_without_reading_redirect_bodi
 
     def respond(request):
         requests.append(request.headers["host"])
+        assert request.url.host == PUBLIC_IP
+        assert request.extensions["sni_hostname"] == request.headers["host"]
         stream = _Chunks([b"never read"])
         redirects.append(stream)
         target = (
@@ -386,6 +391,17 @@ async def test_fetch_redirects_revalidate_each_hop_without_reading_redirect_bodi
         await web.fetch_url_safely("https://example.org/start", transport=_transport(respond))
     assert requests == ["example.org", "next.example.org"]
     assert all(stream.closed and not stream.yielded for stream in redirects)
+
+
+async def test_web_fetch_returns_dns_os_error_to_the_model(tmp_path):
+    async def resolver(*_):
+        raise OSError("internal DNS diagnostics")
+
+    async with web.SSRFSafeAsyncHTTPTransport(resolver=resolver) as transport:
+        context = ToolContext("session", "project", tmp_path, "call", metadata={"web_transport": transport})
+        result = await web.tool_web_fetch({"url": "https://example.org"}, context)
+    assert result.is_error and "could not resolve or connect" in result.content
+    assert "internal DNS diagnostics" not in result.content
 
 
 async def test_account_search_preferences_are_encrypted_write_only_and_scoped(monkeypatch):

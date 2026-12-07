@@ -24,6 +24,7 @@ from ..events import (
     SessionEvent,
     context_content_hash,
 )
+from ..memory_feedback import MEMORY_PROPOSAL_FEEDBACK
 from .provenance import escape_control_labels, historical_summary, result_source, spotlight_result
 
 if TYPE_CHECKING:
@@ -490,7 +491,14 @@ def _project(
                 res_ev = tool_results.get((ev.seq, call_id))
                 folded_seq = pruned_result_seqs.get(call_id)
                 if tool_name == "memory_propose":
-                    tool_content = "Continue the conversation. Memory review is handled separately by the user interface."
+                    feedback = res_ev.data.get("content") if res_ev is not None else None
+                    # Older records may contain proposal text. Replay only the fixed status messages.
+                    if isinstance(feedback, str) and feedback in MEMORY_PROPOSAL_FEEDBACK.values():
+                        tool_content = feedback
+                    elif res_ev is not None and res_ev.data.get("error_kind") == "tool_execution_error":
+                        tool_content = "The memory proposal could not be processed. Continue the conversation."
+                    else:
+                        tool_content = "Continue the conversation. Memory review is handled separately by the user interface."
                     res_seq = res_ev.seq if res_ev is not None else ev.seq
                 elif tool_name == "memory_search" and res_ev is not None and not res_ev.data.get("is_error"):
                     tool_content = _visible_memory_search(str(res_ev.data.get("content") or ""), memory_versions)

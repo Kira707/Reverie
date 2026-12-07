@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.core.errors import ConflictError, NotFoundError, ValidationError
 from backend.models import MemoryEntry, MemoryProposal, MemoryRevision, Project, User
 from backend.reverie_runtime.context_engine.memory_signals import fingerprint, safe_memory
+from backend.reverie_runtime.memory_feedback import MemoryProposalStatus
 from backend.schemas.memory import MemoryEntryOut, MemoryOut, MemoryProposalOut, MemoryUpdate
 
 PROPOSAL_COOLDOWN = timedelta(minutes=2)
@@ -85,16 +86,14 @@ async def proposal_slot_available(db: AsyncSession, owner_id: uuid.UUID, session
 async def propose(
     db: AsyncSession, *, owner_id: uuid.UUID, project_id: uuid.UUID, session_id: uuid.UUID,
     turn_id: str, scope: str, content: str, origin: str,
-) -> bool:
+) -> MemoryProposalStatus:
     if not safe_memory(content) or scope not in {"user", "project"}:
-        return False
+        return "blocked_by_policy"
     owner = await _lock_owner(db, owner_id)
     prefs = owner.preferences_json or {}
     if not prefs.get("memory_enabled", True) or (origin == "background" and not prefs.get("memory_auto_suggest", False)):
-        return False
+        return "disabled"
     await _owned_project(db, owner_id, project_id)
-    if not await proposal_slot_available(db, owner_id, session_id, turn_id):
-        return False
     scoped_project = project_id if scope == "project" else None
     scope_key = str(scoped_project) if scoped_project is not None else "user"
     digest = fingerprint(content)
@@ -103,19 +102,21 @@ async def propose(
         MemoryProposal.normalized_hash == digest,
     ))
     if duplicate is not None:
-        return False
+        return "duplicate"
     if any(
         item.scope == scope and fingerprint(item.content) == digest
         for item in await memory_entries(db, owner_id, scoped_project)
     ):
-        return False
+        return "duplicate"
+    if not await proposal_slot_available(db, owner_id, session_id, turn_id):
+        return "cooldown"
     db.add(MemoryProposal(
         owner_id=owner_id, project_id=scoped_project, scope=scope, scope_key=scope_key, normalized_hash=digest,
         content=content.strip(), status="pending", session_id=session_id, turn_id=turn_id, origin=origin,
         created_at=datetime.now(timezone.utc),
     ))
     await db.commit()
-    return True
+    return "queued"
 
 
 async def review_proposal(db: AsyncSession, owner_id: uuid.UUID, proposal_id: uuid.UUID, action: str) -> None:

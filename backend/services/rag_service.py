@@ -494,7 +494,7 @@ class RAGService:
             project = await self._projects.get_owned_project(db, owner_id, project_id)
             self._projects.require_active(project)
             base = (project.files_revision, project.kb_generation, project.rag_enabled)
-            root = self._projects.workspace_path(project_id)
+            root = self._projects.workspace_dir(project_id)
             sources = await run_workspace_operation(_index_sources, root)
             existing = {}
             if mode == "incremental":

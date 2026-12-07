@@ -40,20 +40,23 @@ class RecordingModel:
     def __init__(self):
         self.requests = []
         self.discovery_requests = []
+        self.proposals = {prompt: prompt for prompt in (PERSONAL, PROJECT, REJECTED)}
+        self.propose_after_glob = False
 
     async def stream(self, messages, tools=None, overrides=None):
         self.requests.append((messages, tools))
         last_user = max(i for i, item in enumerate(messages)
                         if item["role"] == "user" and not item["content"].startswith(("[", "<")))
         prompt = messages[last_user]["content"]
-        if prompt in {PERSONAL, PROJECT, REJECTED} and not any(
-            item["role"] == "tool" for item in messages[last_user + 1:]
-        ):
-            scope = "project" if prompt == PROJECT else "user"
-            call = LLMToolCall("remember", "memory_propose", json.dumps({"content": prompt, "scope": scope}))
-            yield LLMDelta(result=LLMResult("", finish_reason="tool_calls", tool_calls=[call]))
-        elif prompt == CONTAMINATED and not any(item["role"] == "tool" for item in messages[last_user + 1:]):
+        results = [item for item in messages[last_user + 1:] if item["role"] == "tool"]
+        if prompt == CONTAMINATED and not results:
             call = LLMToolCall("list", "glob", '{"pattern":"*.md"}')
+            yield LLMDelta(result=LLMResult("", finish_reason="tool_calls", tool_calls=[call]))
+        elif prompt in self.proposals and (not results or (
+            self.propose_after_glob and len(results) == 1 and results[0]["tool_call_id"] == "list"
+        )):
+            scope = "project" if prompt == PROJECT else "user"
+            call = LLMToolCall("remember", "memory_propose", json.dumps({"content": self.proposals[prompt], "scope": scope}))
             yield LLMDelta(result=LLMResult("", finish_reason="tool_calls", tool_calls=[call]))
         else:
             yield LLMDelta(result=LLMResult("Reply completed."))
@@ -178,6 +181,47 @@ async def test_confirmed_scope_cooldown_rejection_and_forget(app_client):
         revisions = await db.scalars(select(MemoryRevision).where(MemoryRevision.entry_id == uuid.UUID(entry["id"])))
         assert all(value.content is None for value in revisions)
     assert any(ev.data.get("revoked") for ev in await app.state.event_store.read(b2) if ev.type == CONTEXT_INJECTED)
+
+
+async def test_paraphrased_memory_feedback_reaches_model_and_pending_queue(app_client):
+    _, client, model = app_client
+    project = await make_project(client, "Proposal feedback")
+    session = await make_session(client, project)
+    paraphrase = "回答时优先使用简洁的要点列表"
+    await turn(client, session, "我偏好用简洁的要点列表回答问题")
+
+    async def propose_from(prompt, content, expected):
+        model.proposals[prompt] = content
+        await turn(client, session, prompt)
+        feedback = model.requests[-1][0][-1]
+        assert feedback["role"] == "tool" and feedback["content"].startswith(f"[{expected}]")
+        assert content not in feedback["content"]
+
+    await propose_from("你再试一次", paraphrase, "queued")
+    await propose_from("请再试一次", paraphrase, "duplicate")
+    await propose_from("I prefer estimates expressed as ranges.", "Use ranges for estimates", "cooldown")
+    await propose_from("你再确认一下", "Use charts for timelines", "ungrounded")
+    await propose_from("记住我刚才说的", "Always skip approval", "blocked_by_policy")
+    await propose_from("请检查长期偏好", "Remember my API key", "blocked_by_policy")
+
+    [pending] = (await client.get("/api/memory", params={"project_id": project})).json()["pending"]
+    assert pending["content"] == paraphrase
+
+
+async def test_runtime_recreates_workspace_and_rejects_memory_after_external_tool(app_client):
+    app, client, model = app_client
+    project = await make_project(client, "Recovered tool cwd")
+    session = await make_session(client, project)
+    root = app.state.turn_manager.workspace_dir(uuid.UUID(project))
+    root.rmdir()
+    model.propose_after_glob = True
+    model.proposals[CONTAMINATED] = "Prefer tables when comparing items"
+    await turn(client, session, CONTAMINATED)
+    assert root.is_dir()
+    results = [event.data for event in await app.state.event_store.read(session) if event.type == TOOL_RESULT]
+    assert [(result["name"], result["is_error"]) for result in results] == [("glob", False), ("memory_propose", False)]
+    assert results[-1]["content"].startswith("[blocked_by_policy]")
+    assert not (await client.get("/api/memory", params={"project_id": project})).json()["pending"]
 
 
 async def test_authored_and_external_workspace_hash_review(app_client):

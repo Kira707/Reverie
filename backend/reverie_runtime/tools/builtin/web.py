@@ -153,7 +153,7 @@ class SSRFSafeAsyncHTTPTransport(httpx.AsyncBaseTransport):
         extensions = dict(request.extensions)
         if scheme == "https":
             # Preserve original hostname for TLS SNI certificate validation.
-            extensions["sni_hostname"] = request.url.raw_host
+            extensions["sni_hostname"] = request.url.raw_host.decode("ascii")
 
         pinned_request = httpx.Request(
             method=request.method,
@@ -424,6 +424,8 @@ async def tool_web_fetch(args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
         return ToolOutput(content=f"SSRF blocked: {exc}", is_error=True)
     except httpx.HTTPError as exc:
         return ToolOutput(content=f"web_fetch transport error: {exc}", is_error=True)
+    except OSError:
+        return ToolOutput(content="web_fetch could not resolve or connect to the host.", is_error=True)
 
     source = {"source_kind": "web_fetch", "final_url": final_url}
     if status_code >= 400:
