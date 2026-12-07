@@ -228,11 +228,14 @@ class AnthropicCompatibleAdapter:
         self, merged: dict[str, Any], fallback_max_tokens: int | None = None
     ) -> tuple[int, int]:
         profile = self.profile
+        effort = str(merged.get("thinking_effort") or merged.get("reasoning_effort") or "").strip().lower()
+        default = profile.default_request_output_tokens or 8192
+        if effort == "high":
+            default = profile.max_output_tokens
         max_tokens = min(
             profile.max_output_tokens,
-            int(fallback_max_tokens or merged.get("max_tokens") or profile.default_request_output_tokens or 8192),
+            int(fallback_max_tokens or merged.get("max_tokens") or default),
         )
-        effort = str(merged.get("thinking_effort") or merged.get("reasoning_effort") or "").strip().lower()
         budget = _THINKING_BUDGETS.get(effort, 0)
         if self._explicit_output_limit is not None:
             budget = min(budget, self._explicit_output_limit - 1)

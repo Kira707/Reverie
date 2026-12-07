@@ -17,6 +17,8 @@ from ..sandbox.command_policy import (
     ensure_argv_allowed,
     ensure_executable_allowed,
     ensure_shell_allowed,
+    is_readonly_pipeline_block,
+    shell_command_segments,
     uses_powershell,
 )
 from ..sandbox.worker_client import validate_sandbox_argv, validate_sandbox_command
@@ -62,6 +64,16 @@ _GIT_CONFIG_KEYS = {
              "precomposeunicode", "symlinks"},
     "remote": {"url", "fetch"},
     "branch": {"remote", "merge"},
+}
+_PYTEST_FLAGS = frozenset({
+    "-q", "-qq", "-v", "-vv", "-s", "-x", "--collect-only", "--disable-warnings",
+    "--lf", "--ff", "--no-header", "--no-summary", "--strict-markers", "--strict-config",
+})
+_PYTEST_NODE = re.compile(r"[\w./+\\-]+(?:::[\w-]+)*")
+_PIPELINE_FILTERS = {
+    "select-object": ("-Unique", "-First -Last -Skip -Property -ExpandProperty"),
+    "head": _READ_OPTIONS["head"],
+    "tail": ("-q -v", "-n --lines"),
 }
 
 
@@ -214,6 +226,56 @@ def effective_tool_permission(ctx: RuntimeContext, call: LLMToolCall, permission
     return "read"
 
 
+def _safe_test_operands(operands: list[str], cwd: Path) -> bool:
+    remaining = iter(operands)
+    for arg in remaining:
+        if arg in _PYTEST_FLAGS or re.fullmatch(r"--maxfail=\d+|--tb=(?:short|long|line|no|auto)", arg):
+            continue
+        if arg == "-p" and next(remaining, None) == "no:cacheprovider":
+            continue
+        if arg in ("-k", "-m") and re.fullmatch(r"[\w ().-]+", next(remaining, "")):
+            continue
+        if arg.startswith("-") or not _PYTEST_NODE.fullmatch(arg):
+            return False
+        contained_path(cwd, arg.split("::", 1)[0])
+    return True
+
+
+def _auto_edit_command(ctx: RuntimeContext, args: dict[str, Any]) -> bool:
+    powershell = uses_powershell(ctx.sandbox)
+    try:
+        segments = (
+            shell_command_segments(validate_sandbox_command(args["command"]), powershell=powershell)
+            if "command" in args else [(False, validate_sandbox_argv(args["argv"]))]
+        )
+        cwd = args.get("cwd") or "."
+        target = contained_path(ctx.workspace_root, cwd)
+        for piped, words in segments:
+            exe, *operands = words
+            exe = exe.lower()
+            if not piped and exe == "pytest":
+                if not _safe_test_operands(operands, target):
+                    return False
+                continue
+            if piped and powershell and is_readonly_pipeline_block(exe, operands):
+                continue
+            if piped and exe in _PIPELINE_FILTERS:
+                if exe == "select-object" and not powershell:
+                    return False
+                if not _read_options(operands, _PIPELINE_FILTERS[exe]):
+                    return False
+            elif not _is_readonly(words):
+                return False
+            for arg in operands:
+                if _literal_operand(arg):
+                    contained_path(target, arg)
+            if exe == "git" and not _readonly_git_workspace(ctx.workspace_root, cwd):
+                return False
+        return bool(segments)
+    except (OSError, ValueError):
+        return False
+
+
 @dataclass(frozen=True, slots=True)
 class CommandPolicy:
     denied_executables: frozenset[str]
@@ -287,8 +349,9 @@ def absolute_command_denial(
         if "command" in args:
             ensure_shell_allowed(
                 validate_sandbox_command(args["command"]),
-                powershell=uses_powershell(ctx.sandbox),
+                powershell=uses_powershell(getattr(ctx, "sandbox", None)),
                 denylist=denylist,
+                cwd=contained_path(ctx.workspace_root, args.get("cwd") or ".") if ctx else None,
             )
         else:
             ensure_argv_allowed(validate_sandbox_argv(args["argv"]), denylist)
@@ -316,6 +379,7 @@ class ApprovalPolicy:
             approval_mode != "confirm_mutations" if approval_mode else auto_approve_writes
         )
         self.auto_approve_exec = approval_mode == "auto_all" if approval_mode else auto_approve_exec
+        self._explicit_auto_all = approval_mode == "auto_all"
         self._cmd_policy = command_policy or load_command_policy()
 
     async def __call__(
@@ -337,7 +401,7 @@ class ApprovalPolicy:
             if workspace_rule_name(path) is not None:
                 return ExecutionDecision(action="ask", reason="Changes to workspace instructions require your approval")
         if metadata.get("workspace_instructions_active") and (
-            permission == "exec" or (permission != "read" and call.name.casefold().startswith("mcp_"))
+            permission != "read" and call.name.casefold().startswith("mcp_")
         ):
             return ExecutionDecision(
                 action="ask", reason="Delegated workspace instructions cannot authorize execution or external changes",
@@ -362,22 +426,29 @@ class ApprovalPolicy:
                 return ExecutionDecision(action="allow")
             if ("command" in args) == ("argv" in args):
                 return ExecutionDecision(action="allow")
-            words = args["argv"] if "argv" in args else _shell_words(args["command"])
+            if self._execution_allowed(metadata):
+                return ExecutionDecision(action="allow")
             if (
-                (self.auto_approve_exec and words)
-                or effective_tool_permission(ctx, call, "exec") == "read"
+                effective_tool_permission(ctx, call, "exec") == "read"
+                or (self.approval_mode == "auto_edit" and _auto_edit_command(ctx, args))
             ):
                 return ExecutionDecision(action="allow")
+            words = args["argv"] if "argv" in args else _shell_words(args["command"])
             if words:
                 return self._cmd_policy.evaluate_executable(words[0])
             return ExecutionDecision(action="ask", reason="Shell command requires approval")
 
-        if self.auto_approve_exec:
+        if self._execution_allowed(metadata):
             return ExecutionDecision(action="allow")
 
         return ExecutionDecision(
             action="ask",
             reason=f"Tool '{call.name}' requires human approval before execution",
+        )
+
+    def _execution_allowed(self, metadata: dict[str, Any]) -> bool:
+        return self.auto_approve_exec and (
+            self._explicit_auto_all or not metadata.get("workspace_instructions_active")
         )
 
 

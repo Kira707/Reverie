@@ -169,6 +169,14 @@ def latest_plan_approval(
     ), None)
 
 
+async def active_plan_approval(ctx: RuntimeContext) -> SessionEvent | None:
+    epoch_id = ctx.metadata.get("mode_epoch_id")
+    if ctx.execution_mode != "plan" or not epoch_id:
+        return None
+    log = await ctx.store.read(ctx.session_id, include_types=_PLAN_EVENT_TYPES)
+    return latest_plan_approval(log, epoch_id)
+
+
 async def model_mode_switch_denial(
     ctx: RuntimeContext, source: str | None, target: str | None, epoch_id: str | None,
 ) -> str | None:
@@ -270,11 +278,8 @@ class PlanModePolicy:
             )
 
         if permission in ("write", "exec"):
-            epoch_id = ctx.metadata.get("mode_epoch_id")
-            if epoch_id:
-                log = await ctx.store.read(ctx.session_id, include_types=_PLAN_EVENT_TYPES)
-                if is_plan_approved(log, epoch_id):
-                    return ExecutionDecision(action="allow")
+            if await active_plan_approval(ctx):
+                return ExecutionDecision(action="allow")
             return ExecutionDecision(
                 action="deny",
                 reason=(

@@ -161,7 +161,9 @@ class ParameterResolver:
 
             resolved[key] = value
 
-        if profile.default_request_output_tokens is not None:
+        if str(resolved.get("reasoning_effort", "")).strip().lower() == "high":
+            resolved.setdefault(profile.token_limit_key, profile.max_output_tokens)
+        elif profile.default_request_output_tokens is not None:
             resolved.setdefault(
                 profile.token_limit_key,
                 min(profile.default_request_output_tokens, profile.max_output_tokens),

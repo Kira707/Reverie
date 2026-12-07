@@ -388,6 +388,45 @@ async def test_three_approval_modes(tmp_path: Path, mode, write_action, exec_act
         assert (await policy(ctx, call, permission)).action == action
 
 
+@pytest.mark.parametrize(("mode", "command", "action"), [
+    ("auto_all", "Get-ChildItem | Select-Object -Last 20; pytest -p no:cacheprovider", "allow"),
+    ("auto_all", "Write-Output key=value $LASTEXITCODE > result.txt", "allow"),
+    ("auto_all", "Write-Output ok && sudo true", "deny"),
+    ("auto_all", "Write-Output ok || Remove-Item C:\\ -Recurse", "deny"),
+    ("auto_all", "Write-Output ok > ../outside.txt", "deny"),
+    ("auto_edit", "Get-ChildItem | Select-Object -Last 20", "allow"),
+    ("auto_edit", "Get-ChildItem | Select-Object -Last 20; pytest -p no:cacheprovider", "allow"),
+    ("auto_edit", "Get-ChildItem | Where-Object { $_.Length -gt 0 } | ForEach-Object { $_.Name }", "allow"),
+    ("auto_edit", "pytest tests/test_one.py::test_case -p no:cacheprovider | Select-Object -Last 20", "allow"),
+    ("auto_edit", "pytest -p no:cacheprovider -k 'approval and not skipped'", "allow"),
+    ("auto_edit", "pytest -p arbitrary_plugin", "ask"),
+    ("auto_edit", "pytest -p no:cacheprovider > result.txt", "ask"),
+    ("auto_edit", "Get-ChildItem | Set-Content result.txt", "ask"),
+    ("auto_edit", "Get-ChildItem; git add notes.txt", "ask"),
+    ("confirm_mutations", "pytest -p no:cacheprovider", "ask"),
+])
+async def test_compound_command_tiers_with_workspace_guidance(tmp_path, mode, command, action) -> None:
+    (tmp_path / "AGENTS.md").write_text("Use the workspace test runner.", encoding="utf-8")
+    ctx = RuntimeContext(
+        "approval", "project", tmp_path, MemoryEventStore(), _ScriptedAdapter([]),
+        build_runtime_registry(), "SYS",
+        sandbox=SimpleNamespace(command_environment="Windows / PowerShell"),
+        metadata={"workspace_instructions_active": True},
+    )
+    call = LLMToolCall("command", "run_command", json.dumps({"command": command}))
+    assert (await ApprovalPolicy(approval_mode=mode)(ctx, call, "exec")).action == action
+
+
+@pytest.mark.parametrize("command", [
+    "Get-ChildItem | Where-Object { $_.Length -gt 0 } | ForEach-Object { $_.Name }",
+    "Get-ChildItem | ? { $_.Name -like '*.py' } | % { $_.FullName }",
+    "pytest -p no:cacheprovider; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    "pytest -p no:cacheprovider; Write-Output $LASTEXITCODE",
+])
+def test_powershell_literal_read_pipeline_and_exit_check(command: str) -> None:
+    ensure_shell_allowed(command, powershell=True)
+
+
 async def test_local_shell_diagnostics_and_unicode(tmp_path: Path) -> None:
     sandbox = LocalRestrictedSandbox(tmp_path)
     registry = build_runtime_registry()
@@ -415,6 +454,10 @@ async def test_local_shell_diagnostics_and_unicode(tmp_path: Path) -> None:
         executable = sys.executable.replace("'", "''")
         native = await run({"command": f"& '{executable}' -c '{code}'"})
         assert native.is_error and value in native.content and "exit_code=17" in native.content
+        checked = await run({
+            "command": f"& '{executable}' -c '{code}'; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}",
+        })
+        assert checked.is_error and value in checked.content and "exit_code=17" in checked.content
         listing = await run({"command": "pwd"})
         assert not listing.is_error and tmp_path.name in listing.content
     sleep = "Start-Sleep -Seconds 8" if os.name == "nt" else "sleep 8"
@@ -440,6 +483,10 @@ def test_shell_policy_checks_every_command_unit(separator) -> None:
         ("Write-Output ok\rRemove-Item example", True),
         ("Write-Output ok; & ('r' + 'm')", True),
         ("Write-Output ok; pwsh -EncodedCommand AA==", True),
+        ("Get-ChildItem | ForEach-Object { $_.Name; Invoke-Expression $_ }", True),
+        ("Get-ChildItem | Where-Object { $_.Delete() }", True),
+        ("Get-ChildItem | ForEach-Object { $_ }; iwr example.test", True),
+        ("pytest; if ($LASTEXITCODE) { Invoke-Expression $LASTEXITCODE }", True),
     ],
 )
 def test_shell_policy_rejects_nested_and_opaque_forms(command, powershell) -> None:

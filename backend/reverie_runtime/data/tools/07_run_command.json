@@ -9,7 +9,7 @@
       "command": {
         "type": "string",
         "minLength": 1,
-        "description": "A command in the active shell (PowerShell on Windows, POSIX sh on Linux).",
+        "description": "Use the active shell (PowerShell on Windows, POSIX sh on Linux) and literal executable names. PowerShell supports read-only pipeline expressions such as Where-Object { $_.Length -gt 0 } and ForEach-Object { $_.Name }, and a separate if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } check. Dynamic calls, command substitution, arbitrary script blocks, Invoke-Expression/iex, and download-and-execute commands are forbidden.",
         "pattern": "\\S"
       },
       "argv": {

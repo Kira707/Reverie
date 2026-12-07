@@ -322,6 +322,7 @@ export type ToolResultEvent = SessionEventBase<
     is_error: boolean;
     execution_ms?: number | null;
     error_kind?: string;
+    runtime_feedback?: string;
     artifacts?: ToolArtifact[];
     stops_turn?: boolean;
     ui_diff?: string;

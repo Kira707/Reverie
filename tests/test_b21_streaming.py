@@ -7,6 +7,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -38,10 +39,11 @@ from backend.reverie_runtime.llm import (
 from backend.reverie_runtime.llm.profiles import match_model_profile
 from backend.reverie_runtime.loop import runner
 from backend.reverie_runtime.loop.interrupt import InterruptController
+from backend.reverie_runtime.protocols import ExecResult
 from backend.reverie_runtime.session.compaction import HANDOFF_SECTIONS
 from backend.reverie_runtime.session import MemoryEventStore, derive_messages
 from backend.reverie_runtime.session.compaction import compact_session
-from backend.reverie_runtime.tools import build_default_registry
+from backend.reverie_runtime.tools import build_default_registry, build_runtime_registry
 from backend.reverie_runtime.tools.registry import ToolRegistry
 from backend.services.quota_service import ResolvedLLMCredentials
 from backend.services.turn_manager import _default_model_factory
@@ -85,6 +87,118 @@ def _runtime(tmp_path: Path, model: Any, **kwargs: Any) -> RuntimeContext:
         runtime_mode=kwargs.pop("runtime_mode", RuntimeMode.DETERMINISTIC),
         **kwargs,
     )
+
+
+@pytest.mark.parametrize("model_id", ["deepseek-flash", "deepseek-v4.1-flash", "deepseek-reasoner"])
+@pytest.mark.parametrize(("overrides", "explicit_limit"), [
+    ({"thinking_effort": "high"}, None),
+    ({"reasoning_effort": "high"}, None),
+    ({"thinking_effort": "high", "max_tokens": 4096}, 4096),
+])
+async def test_high_effort_wire_output_budget(model_id, overrides, explicit_limit) -> None:
+    profile = match_model_profile(model_id)
+    assert profile.max_output_tokens >= 32768
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["max_tokens"] == (explicit_limit or profile.max_output_tokens)
+        return _sse(_openai("stop", content="Done"), "[DONE]")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        model = OpenAICompatibleAdapter(
+            base_url="https://test.invalid/v1", api_key="test", model_id=model_id, client=client,
+        )
+        deltas = [delta async for delta in model.stream([_USER], overrides=overrides)]
+    assert deltas[-1].result.content == "Done"
+
+
+async def test_anthropic_high_effort_uses_profile_ceiling() -> None:
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["max_tokens"] == 32768
+        return _sse(
+            {**_TOOL_START, "content_block": {"type": "text", "text": "Done"}}, _BLOCK_STOP,
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}, _MESSAGE_STOP,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        model = AnthropicCompatibleAdapter(
+            base_url="https://test.invalid", api_key="test", model_id="deepseek-v4.1-flash", client=client,
+        )
+        deltas = [delta async for delta in model.stream([_USER], overrides={"thinking_effort": "high"})]
+    assert deltas[-1].result.content == "Done"
+
+
+@pytest.mark.parametrize("recover", [True, False])
+async def test_runner_retries_empty_length_only_once(tmp_path, recover) -> None:
+    requests = []
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        if recover and len(requests) == 2:
+            return _sse(_openai("stop", content="Actionable result"), "[DONE]")
+        return _sse(_openai("length", reasoning_content="Thinking through a long task..."), "[DONE]")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        model = OpenAICompatibleAdapter(
+            base_url="https://test.invalid/v1", api_key="test", model_id="deepseek-v4.1-flash",
+            client=client,
+        )
+        ctx = _runtime(tmp_path, model, model_overrides={"thinking_effort": "high"})
+        events = [event async for event in runner.run_turn(ctx, "Solve this")]
+
+    assert len(requests) == 2
+    assert requests[1]["messages"][:-1] == requests[0]["messages"]
+    assert "Keep reasoning brief" in requests[1]["messages"][-1]["content"]
+    usage = [event.data for event in events if event.type == LLM_USAGE]
+    assert len(usage) == 2 and usage[0]["error_kind"] == "length_exhausted"
+    if recover:
+        [message] = [event for event in events if event.type == ASSISTANT_MESSAGE]
+        assert message.data["content"] == "Actionable result"
+        assert not any(event.type == AGENT_ERROR for event in events)
+    else:
+        [error] = [event for event in events if event.type == AGENT_ERROR]
+        assert error.data["kind"] == usage[1]["error_kind"] == "length_exhausted"
+        assert events[-1].data["outcome"] == "failed"
+
+
+async def test_network_stop_guidance_in_second_result_and_reset_after_success(tmp_path) -> None:
+    timeout = ExecResult(-9, "", "", timed_out=True)
+    network = ExecResult(1, "", "Failed to connect to remote port 443: Connection refused")
+    unrelated = ExecResult(1, "", "Unexpected command error")
+    success = ExecResult(0, "Done", "")
+    outcomes = iter([timeout, unrelated, success, timeout, network, success, timeout, network])
+    requests = []
+
+    async def exec_command(command, cwd, timeout_s):
+        return next(outcomes)
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        step = len(requests)
+        if step == 9:
+            return _sse(_openai("stop", content="Network is limited. Try a local path."), "[DONE]")
+        arguments = json.dumps({"command": f"git status --short step-{step}"})
+        return _sse(_openai("tool_calls", tool_calls=_tool_delta(arguments, name="run_command")), "[DONE]")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        model = OpenAICompatibleAdapter(
+            base_url="https://test.invalid/v1", api_key="test", model_id="deepseek-v4.1-flash",
+            client=client,
+        )
+        ctx = _runtime(
+            tmp_path, model, tools=build_runtime_registry(),
+            sandbox=SimpleNamespace(exec_command=exec_command),
+        )
+        events = [event async for event in runner.run_turn(ctx, "Check tool recovery")]
+
+    results = [event.data for event in events if event.type == TOOL_RESULT]
+    assert len(results) == 8
+    assert [i for i, result in enumerate(results) if "Stop repeating" in result["content"]] == [4, 7]
+    for request_index in (5, 8):
+        last_result = next(m for m in reversed(requests[request_index]["messages"]) if m["role"] == "tool")
+        assert "Stop repeating the same fetch or retry" in last_result["content"]
+        assert last_result["content"].endswith("asking for a local path.")
 
 
 @pytest.mark.parametrize(

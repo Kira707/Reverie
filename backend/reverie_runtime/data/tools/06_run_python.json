@@ -1,6 +1,6 @@
 {
   "name": "run_python",
-  "description": "Pass Python source directly for in-memory computation in the isolated sandbox. Write requested charts or tables to .artifacts/ for preview. Do not create unrequested helper scripts in the user workspace.",
+  "description": "Use Python in the isolated sandbox only for computation, data processing, plotting, and experiments. Use glob and grep to discover files, read to inspect them, and edit or write to change them. Do not use Python to traverse the workspace or bypass edit to modify source files. Write requested charts or tables to .artifacts/ for preview, and keep temporary code in memory.",
   "permission": "exec",
   "stops_turn": false,
   "parameters": {

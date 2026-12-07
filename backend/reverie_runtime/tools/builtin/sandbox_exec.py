@@ -249,14 +249,14 @@ async def tool_run_command(args: dict[str, Any], ctx: ToolContext) -> ToolOutput
     try:
         if ("command" in args) == ("argv" in args):
             raise ValueError("Supply exactly one of command or argv")
+        target_cwd = contained_path(ctx.workspace_root, args.get("cwd") or ".")
         if "command" in args:
             method, value = "exec_command", validate_sandbox_command(args["command"])
-            ensure_shell_allowed(value, powershell=uses_powershell(ctx.sandbox))
+            ensure_shell_allowed(value, powershell=uses_powershell(ctx.sandbox), cwd=target_cwd)
         else:
             method, value = "exec", validate_sandbox_argv(args["argv"])
             ensure_argv_allowed(value)
         timeout_s = max(1, min(30, int(args.get("timeout_s") or 20)))
-        target_cwd = contained_path(ctx.workspace_root, args.get("cwd") or ".")
         rel_cwd = target_cwd.relative_to(ctx.workspace_root.resolve()).as_posix()
     except CommandDenied as exc:
         return command_failure(ctx, "command_denied", str(exc))

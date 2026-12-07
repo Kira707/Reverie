@@ -56,7 +56,7 @@
     {
       "pattern": "deepseek-reasoner",
       "context_window": 128000,
-      "max_output_tokens": 16384,
+      "max_output_tokens": 32768,
       "supports_tools": true,
       "supports_reasoning": true,
       "token_limit_key": "max_tokens",

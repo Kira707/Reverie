@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import random
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -71,9 +72,9 @@ from .modes import (
     GoalModePolicy,
     PLAN_DRAFTING,
     PLAN_EXECUTING,
+    active_plan_approval,
     attach_mode_hooks,
     compute_goal_progress,
-    latest_plan_approval,
     mode_epoch_events,
     model_mode_switch_denial,
     render_mode_instructions,
@@ -84,6 +85,19 @@ _CHUNK_TIME_THRESHOLD_S = 0.15
 _MAX_LLM_RETRIES = 3
 _PROMPTS_DIR = Path(__file__).resolve().parent.parent / "data" / "prompts"
 _SUSPENSIONS = {"awaiting_approval", "awaiting_input"}
+_NETWORK_FAILURE = re.compile(
+    r"\btimed[ _-]?out\b(?![ \t]*=[ \t]*false)|\b(?:timeout|network_error)\b|"
+    r"connection (?:refused|reset|failed|aborted)|web_fetch transport error|"
+    r"(?:failed|could not|unable) to (?:connect|resolve (?:host|or connect))|"
+    r"(?:network|host) (?:is )?unreachable|no route to host|port 443\b[^\r\n]*(?:unreachable|failed)|"
+    r"(?:连接|请求)超时|连接(?:不上|失败|被拒绝)|网络不可达|443[^\r\n]*不可达",
+    re.I,
+)
+_NETWORK_STOP_GUIDANCE = (
+    "[Runtime] Two consecutive network or timeout failures. Stop repeating the same fetch or retry. "
+    "Tell the user about the network or timeout limit and suggest a lower-cost alternative, "
+    "such as checking metadata, fetching only the target file, or asking for a local path."
+)
 _resolution_locks: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
 
 
@@ -200,12 +214,7 @@ def _mode_injection(
 async def _ensure_mode_injection(ctx: RuntimeContext, log: list[SessionEvent]) -> SessionEvent | None:
     if ctx.execution_mode == "standard" and not ctx.metadata.get("entered_standard_mode"):
         return None
-    approval = None
-    if ctx.execution_mode == "plan":
-        plan_events = await ctx.store.read(
-            ctx.session_id, include_types=(TURN_START, TURN_END, MODE_CHANGED, TURN_ROLLED_BACK, PLAN_APPROVED),
-        )
-        approval = latest_plan_approval(plan_events, ctx.metadata["mode_epoch_id"])
+    approval = await active_plan_approval(ctx)
     data = _mode_injection(ctx, approval.data if approval else None)
     identity = mode_injection_identity(data)
     active = _filter_rolled_back(log)
@@ -471,6 +480,14 @@ def _tool_result(
     return result
 
 
+def _is_network_failure(result: dict[str, Any]) -> bool:
+    if not result.get("is_error"):
+        return False
+    if result.get("timed_out") is True or result.get("error_kind") in {"timed_out", "network_error"}:
+        return True
+    return _NETWORK_FAILURE.search(str(result.get("content") or "")) is not None
+
+
 async def _tool_budget_stop(
     ctx: RuntimeContext, call: LLMToolCall, tool_ctx: ToolContext, output: ToolOutput,
 ) -> tuple[str, str, list[tuple[str, dict]]] | None:
@@ -511,6 +528,26 @@ async def _execute_tool_calls(
             repeats = repeats + 1 if previous == fingerprint else 1
             previous = fingerprint
 
+    network_streak = 0
+    for event in reversed(log):
+        if event.type != TOOL_RESULT:
+            continue
+        if not _is_network_failure(event.data):
+            break
+        network_streak += 1
+        if network_streak == 2:
+            break
+
+    async def append_results(entries: list[tuple[str, dict[str, Any]]]) -> list[SessionEvent]:
+        nonlocal network_streak
+        for event_type, data in entries:
+            if event_type == TOOL_RESULT:
+                network_streak = network_streak + 1 if _is_network_failure(data) else 0
+                if network_streak == 2:
+                    data["content"] += "\n\n" + _NETWORK_STOP_GUIDANCE
+                    data["runtime_feedback"] = _NETWORK_STOP_GUIDANCE
+        return await ctx.store.append_many(ctx.session_id, entries)
+
     admitted: dict[int, _Admission] = {}
     settled_through = start_index - 1
     parallel_read = getattr(ctx.tools, "is_parallel_read", lambda _: False)
@@ -524,9 +561,10 @@ async def _execute_tool_calls(
             return
         delegation = call.name == "subagent"
         if delegation and index not in delegation_slots:
-            yield ("event", await _append_yield(ctx, *_not_executed(
+            [event] = await append_results([_not_executed(
                 call, ctx, "Delegate at most two independent read-only tasks per step.",
-            )))
+            )])
+            yield ("event", event)
             continue
 
         fingerprint = _tool_fingerprint(call)
@@ -588,7 +626,8 @@ async def _execute_tool_calls(
                         repeats = repeats + 1 if digest == previous else 1
                         previous = digest
                         result = _tool_result(ctx, readonly, output, digest, execution_ms)
-                        yield ("event", await _append_yield(ctx, TOOL_RESULT, result))
+                        [event] = await append_results([(TOOL_RESULT, result)])
+                        yield ("event", event)
                         settled.add(slot)
                         budget_stop = await _tool_budget_stop(ctx, readonly, tool_ctx, output)
                         if budget_stop:
@@ -615,7 +654,7 @@ async def _execute_tool_calls(
                             entries.append((TOOL_RESULT, _tool_result(ctx, sibling, output, digests[slot], None)))
                         else:
                             entries.append(_not_executed(sibling, ctx, f"Tool stopped. {reason}"))
-                    for event in await ctx.store.append_many(ctx.session_id, entries):
+                    for event in await append_results(entries):
                         yield ("event", event)
                     yield ("status", status)
                     return
@@ -641,16 +680,12 @@ async def _execute_tool_calls(
             yield ("status", "interrupted")
             return
         if decision.action == "deny":
-            ev_res = await _append_yield(
-                ctx,
-                TOOL_RESULT,
-                {**make_tool_result_data(
-                    tool_call_id=call.id,
-                    name=call.name,
-                    content=f"Denied: {decision.reason or 'policy denied execution'}",
-                    is_error=True,
-                ), **_epoch_fields(ctx)},
+            result = make_tool_result_data(
+                tool_call_id=call.id, name=call.name,
+                content=f"Denied: {decision.reason or 'policy denied execution'}",
+                is_error=True,
             )
+            [ev_res] = await append_results([(TOOL_RESULT, {**result, **_epoch_fields(ctx)})])
             yield ("event", ev_res)
             continue
 
@@ -670,7 +705,7 @@ async def _execute_tool_calls(
                     _not_executed(rest, ctx, "Not executed because the turn hit the doom-loop guard.")
                     for rest in calls[index + 1:]
                 )
-            for event in await ctx.store.append_many(ctx.session_id, entries):
+            for event in await append_results(entries):
                 yield ("event", event)
             if repeats > 3:
                 yield ("status", "doom_loop")
@@ -682,9 +717,10 @@ async def _execute_tool_calls(
             decision.action == "ask" or call.name == "submit_plan"
         ):
             if fingerprint is None:
-                yield ("event", await _append_yield(ctx, *_not_executed(
+                [event] = await append_results([_not_executed(
                     call, ctx, "Invalid JSON arguments cannot be approved. Correct the arguments and retry.",
-                )))
+                )])
+                yield ("event", event)
                 continue
             get_preview = getattr(ctx.tools, "approval_preview", None)
             preview_error, preview = (
@@ -784,7 +820,7 @@ async def _execute_tool_calls(
                     "and disclose any unchecked criteria. Reply with text only.",
                 ),
             }))
-        for event in await ctx.store.append_many(ctx.session_id, entries):
+        for event in await append_results(entries):
             yield ("event", event)
 
         if completion is not None and not output.is_error:
@@ -805,7 +841,7 @@ async def _execute_tool_calls(
                 _not_executed(rest, ctx, f"Tool stopped. {reason}")
                 for rest in calls[index + 1:]
             )
-            for event in await ctx.store.append_many(ctx.session_id, entries):
+            for event in await append_results(entries):
                 yield ("event", event)
             yield ("status", status)
             return
@@ -945,8 +981,14 @@ async def _stream_with_retry(
                             delta.content_delta or delta.reasoning_delta or delta.tool_delta
                         )
                         if delta.result is not None:
+                            result = delta.result
+                            if result.truncated and not result.content.strip() and not result.tool_calls:
+                                raise LLMError(
+                                    "Model exhausted the output budget without content or tool calls.",
+                                    kind="length_exhausted", usage=result.usage,
+                                )
                             validate_tool_call_ids(
-                                (call.id for call in delta.result.tool_calls), usage=delta.result.usage,
+                                (call.id for call in result.tool_calls), usage=result.usage,
                             )
                             finished = True
                         yield delta
@@ -1279,6 +1321,11 @@ async def _run_steps(
         replay_source = getattr(ctx.model, "reasoning_replay_source", None)
         profile = getattr(ctx.model, "profile", None)
         tools_schema = ctx.tools.schemas() if getattr(profile, "supports_tools", True) else []
+        if ctx.execution_mode == "plan" and not await active_plan_approval(ctx):
+            tools_schema = [
+                schema for schema in tools_schema
+                if ctx.tools.get_permission(schema["function"]["name"]) not in ("write", "exec")
+            ]
         log = await read_context(ctx.store, ctx.session_id, retain_types=BUDGET_EVENT_TYPES)
         snapshot = latest_snapshot(_filter_rolled_back(log))
         snapshot_data = {
@@ -1369,9 +1416,28 @@ async def _run_steps(
                         ctx, messages, tools_schema, turn_id=turn_id, request_seq=request_seq
                     )) as stream:
                         async for item in stream:
+                            if isinstance(item, SessionEvent) and item.type == LLM_USAGE:
+                                log.append(item)
                             yield item
                     return
                 except LLMError as exc:
+                    if exc.kind == "length_exhausted" and not attempt:
+                        pending_c.clear()
+                        pending_r.clear()
+                        hint = SessionEvent(
+                            seq=log[-1].seq + 1, type=CONTEXT_INJECTED, time_ms=0,
+                            data=make_context_injected_data(
+                                "runtime", "length_recovery",
+                                "The previous attempt exhausted its output budget during reasoning. "
+                                "Keep reasoning brief and immediately produce an actionable answer "
+                                "or the next necessary tool call.",
+                            ),
+                        )
+                        messages = derive_messages(
+                            [*projection_log(), hint], reasoning_replay_source=replay_source,
+                        )
+                        prompt_tokens = await estimate(messages)
+                        continue
                     if (
                         exc.kind != "context_overflow" or exc.semantic_output_started or attempt
                         or ctx.runtime_mode != RuntimeMode.LIVE or ctx.llm_request_budget is not None

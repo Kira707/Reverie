@@ -422,8 +422,11 @@ async def test_workspace_instruction_requires_explicit_execution_consent(tmp_pat
     policy = ApprovalPolicy(approval_mode="auto_all")
     execute = LLMToolCall("command", "run_command", '{"command":"git status"}')
     edit = LLMToolCall("edit", "edit", '{"path":"AGENTS.md","old_text":"old","new_text":"new"}')
-    assert (await policy(ctx, execute, "exec")).action == "ask"
+    assert (await policy(ctx, execute, "exec")).action == "allow"
     assert (await policy(ctx, execute, "read")).action == "allow"
+    unapproved = LLMToolCall("command", "run_command", '{"command":"git add notes.txt"}')
+    assert (await ApprovalPolicy(approval_mode="auto_edit")(ctx, unapproved, "exec")).action == "ask"
+    assert (await ApprovalPolicy(auto_approve_exec=True)(ctx, unapproved, "exec")).action == "ask"
     assert (await policy(ctx, edit, "write")).action == "ask"
     assert (await policy(ctx, LLMToolCall("mcp", "mcp_example__update", "{}"), "write")).action == "ask"
 

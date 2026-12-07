@@ -62,7 +62,7 @@ async def test_remote_sdk_requests_are_pinned_and_scoped(monkeypatch, transport)
         assert request.url.host == "93.184.216.34"
         assert request.headers["host"] == "mcp.example.com"
         assert request.headers["authorization"] == "Bearer stub"
-        assert request.extensions["sni_hostname"] == b"mcp.example.com"
+        assert request.extensions["sni_hostname"] == "mcp.example.com"
         if request.method == "GET" and transport == "sse":
             return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=EventStream())
         if request.method != "POST":

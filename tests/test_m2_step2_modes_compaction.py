@@ -66,6 +66,7 @@ class _ScriptedModel:
         self._stream = list(stream_steps)
         self._complete = list(complete_steps or [])
         self.complete_calls: list[list[dict[str, Any]]] = []
+        self.stream_tools: list[set[str]] = []
 
     async def stream(
         self,
@@ -73,6 +74,7 @@ class _ScriptedModel:
         tools: list[dict[str, Any]] | None = None,
         overrides: dict[str, Any] | None = None,
     ) -> AsyncIterator[LLMDelta]:
+        self.stream_tools.append({schema["function"]["name"] for schema in tools or []})
         res = self._stream.pop(0)
         if res.content:
             yield LLMDelta(content_delta=res.content)
@@ -92,7 +94,7 @@ class _ScriptedModel:
 
 async def test_plan_mode_readonly_lock_and_approval_unlock(tmp_path: Path) -> None:
     store = MemoryEventStore()
-    reg = build_runtime_registry(include_sandbox=False, include_workflow=True)
+    reg = build_runtime_registry(include_sandbox=True, include_workflow=True)
     bus = HookBus()
     attach_mode_hooks(bus, "plan")
 
@@ -141,7 +143,8 @@ async def test_plan_mode_readonly_lock_and_approval_unlock(tmp_path: Path) -> No
                 finish_reason="tool_calls",
             ),
             LLMResult(content="Plan executed cleanly.", finish_reason="stop"),
-        ]
+        ],
+        context_window=16000,
     )
 
     ctx = RuntimeContext(
@@ -157,6 +160,9 @@ async def test_plan_mode_readonly_lock_and_approval_unlock(tmp_path: Path) -> No
     )
 
     evs1 = [e async for e in run_turn(ctx, "Prepare a plan to write note.md")]
+    execution_tools = {"run_command", "run_python", "write", "edit"}
+    assert not execution_tools.intersection(model.stream_tools[0])
+    assert {"read", "glob", "todo_write", "ask_user", "submit_plan"} <= model.stream_tools[0]
     blocked = next(e for e in evs1 if e.type == TOOL_RESULT and e.data["tool_call_id"] == "c_write_blocked")
     assert blocked.data["is_error"] is True and "Plan mode read-only lock" in blocked.data["content"]
     assert not (tmp_path / "early.txt").exists()
@@ -166,6 +172,8 @@ async def test_plan_mode_readonly_lock_and_approval_unlock(tmp_path: Path) -> No
     assert not any(e.type == TURN_END for e in evs1)
 
     evs2 = [e async for e in resume_turn(ctx, "c_plan", approved=True)]
+    assert len(model.stream_tools) > 1, [e.to_dict() for e in evs2]
+    assert execution_tools <= model.stream_tools[1]
     assert (tmp_path / "note.md").read_text(encoding="utf-8") == "Approved output\n"
     assert evs2[-1].type == TURN_END and evs2[-1].data["stop_reason"] == "stop"
 

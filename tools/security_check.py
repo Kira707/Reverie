@@ -233,7 +233,7 @@ async def check_ssrf_dns_rebinding_and_redirect_guard() -> str:
             continue
         raise AssertionError(f"Non-public IP should have been blocked: {ip}")
 
-    seen_hosts: list[tuple[str, str, bytes | None]] = []
+    seen_hosts: list[tuple[str, str, str | None]] = []
 
     def _mock_inner(req: httpx.Request) -> httpx.Response:
         seen_hosts.append((req.url.host, req.headers.get("host", ""), req.extensions.get("sni_hostname")))
@@ -249,7 +249,7 @@ async def check_ssrf_dns_rebinding_and_redirect_guard() -> str:
     tr = SSRFSafeAsyncHTTPTransport(resolver=_dns, inner_transport=httpx.MockTransport(_mock_inner))
     _, code, body = await fetch_url_safely("https://safe.example.org/ok", transport=tr)
     assert code == 200 and body == "public-ok"
-    assert seen_hosts[0] == ("93.184.216.34", "safe.example.org", b"safe.example.org")
+    assert seen_hosts[0] == ("93.184.216.34", "safe.example.org", "safe.example.org")
 
     for evil_url in (
         "file:///etc/passwd",

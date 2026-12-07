@@ -243,7 +243,10 @@ async def test_plan_approval_appends_current_scope_and_defers_batch_siblings(tmp
     assert "Write the approved report" in approved.data["content"]
     assert "supersede earlier mode instructions" in model.requests[1][0][-1]["content"]
     assert model.requests[1][0][0] == model.requests[0][0][0]
-    assert model.requests[1][1] == model.requests[0][1]
+    draft_tool_names = {tool["function"]["name"] for tool in model.requests[0][1]}
+    approved_tool_names = {tool["function"]["name"] for tool in model.requests[1][1]}
+    assert "write" not in draft_tool_names
+    assert "write" in approved_tool_names
     assert not (tmp_path / "early.txt").exists()
     assert (tmp_path / "report.txt").read_text() == "Approved report"
 

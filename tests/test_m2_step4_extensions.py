@@ -231,7 +231,7 @@ async def test_anti_ssrf_dns_rebinding_transport_and_web_tools(tmp_path: Path) -
     # Verify actual wire request targeted pinned IP with original Host + SNI!
     assert seen_requests[0].url.host == "93.184.216.34"
     assert seen_requests[0].headers["host"] == "example.org"
-    assert seen_requests[0].extensions["sni_hostname"] == b"example.org"
+    assert seen_requests[0].extensions["sni_hostname"] == "example.org"
 
     # Mixed DNS record resolving to loopback must be rejected before connecting.
     with pytest.raises(SSRFBlockedError):

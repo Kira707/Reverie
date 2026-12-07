@@ -515,8 +515,13 @@ def _project(
                     res_seq = ev.seq
                 provenance = result_source(res_ev.data) if res_ev is not None else None
                 external = provenance is not None and provenance["source_kind"] != "runtime"
+                feedback = res_ev.data.get("runtime_feedback") if res_ev is not None else None
+                if isinstance(feedback, str):
+                    tool_content = tool_content.removesuffix("\n\n" + feedback)
                 if external and spotlight_enabled:
                     tool_content = spotlight_result(tool_content, provenance)
+                if isinstance(feedback, str):
+                    tool_content += "\n\n" + feedback
                 if res_ev is not None and res_ev.data.get("goal_evidence_reference"):
                     tool_content = f"[Verification result event_seq={res_ev.seq}]\n{tool_content}"
 

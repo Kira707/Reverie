@@ -72,7 +72,7 @@ async def test_prod_provider_discovery_and_byok_turn_use_pinned_transport(
         wire_requests.append(request)
         assert request.url.host == "93.184.216.34"
         assert request.headers["Host"] == "provider.example.test"
-        assert request.extensions["sni_hostname"] == b"provider.example.test"
+        assert request.extensions["sni_hostname"] == "provider.example.test"
         location = "/moved" if case == "rebind" else "http://10.0.0.1/moved"
         return httpx.Response(307, headers={"Location": location})
 
@@ -160,7 +160,7 @@ async def test_user_provider_public_redirect_repins_and_scopes_credentials(monke
                 "Location": "https://next.example.test/v1/messages",
                 "Set-Cookie": "session=fixture; Path=/",
             })
-        assert request.extensions["sni_hostname"] == b"next.example.test"
+        assert request.extensions["sni_hostname"] == "next.example.test"
         assert "x-api-key" not in request.headers and "authorization" not in request.headers
         return httpx.Response(200)
 
@@ -188,7 +188,7 @@ async def test_prod_user_mcp_diagnostics_preserve_ownership_and_egress(gateway, 
         wire_requests.append(request)
         assert request.url.host == "93.184.216.34"
         assert request.headers["Host"] == "mcp.example.test"
-        assert request.extensions["sni_hostname"] == b"mcp.example.test"
+        assert request.extensions["sni_hostname"] == "mcp.example.test"
         if request.method != "POST":
             return httpx.Response(405)
         message = json.loads(request.content)
