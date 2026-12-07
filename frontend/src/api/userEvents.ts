@@ -68,6 +68,14 @@ export function subscribeUserEvents(handlers: UserEventsHandlers): () => void {
   const controller = new AbortController();
   let stopped = false;
 
+  const stopOnPageHide = () => {
+    stopped = true;
+    controller.abort();
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', stopOnPageHide);
+  }
+
   const runLoop = async () => {
     let attempt = 0;
     let hasConnectedOnce = false;
@@ -188,6 +196,9 @@ export function subscribeUserEvents(handlers: UserEventsHandlers): () => void {
 
   return () => {
     stopped = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', stopOnPageHide);
+    }
     controller.abort();
   };
 }
