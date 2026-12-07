@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseRagRefTokens, parseUnifiedDiff } from './parsers';
+import { parseRagRefTokens, parseUnifiedDiff, parseWorkspacePdfRef } from './parsers';
 
 describe('parsers (Unified Diff & RAG [ref:...] tokens)', () => {
   it('parses unified diff hunks, line numbers, and add/del counters', () => {
@@ -48,5 +48,15 @@ describe('parsers (Unified Diff & RAG [ref:...] tokens)', () => {
       startLine: 42,
       endLine: 55,
     });
+  });
+
+  it('opens encoded workspace PDF references with a valid one-based page', () => {
+    expect(parseWorkspacePdfRef('./papers/Annual%20Report.PDF#page=12')).toEqual({
+      path: 'papers/Annual Report.PDF', page: 12,
+    });
+    expect(parseWorkspacePdfRef('https://example.com/report.pdf#page=12')).toBeNull();
+    expect(parseWorkspacePdfRef('%2E%2E/report.pdf#page=12')).toBeNull();
+    expect(parseWorkspacePdfRef('report%ZZ.pdf#page=12')).toBeNull();
+    expect(parseWorkspacePdfRef('report.pdf#page=0')).toBeNull();
   });
 });

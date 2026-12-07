@@ -216,6 +216,7 @@ export type StepEndEvent = SessionEventBase<
   {
     step: number;
     stopped: boolean;
+    turn_id?: string;
     suspended?: boolean;
     failed_batch?: boolean;
     goal_progress?: GoalProgressSnapshot;
@@ -310,7 +311,7 @@ export type ToolApprovalEvent = SessionEventBase<
 export interface TodoItem {
   id: string;
   content: string;
-  status: 'pending' | 'in_progress' | 'completed';
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
 }
 
 export type ToolResultEvent = SessionEventBase<
@@ -318,6 +319,7 @@ export type ToolResultEvent = SessionEventBase<
   {
     tool_call_id: string;
     name: string;
+    turn_id?: string;
     content: string;
     is_error: boolean;
     execution_ms?: number | null;

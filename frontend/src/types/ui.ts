@@ -46,6 +46,7 @@ export interface PreviewAnchor {
   path: string;
   startLine?: number;
   endLine?: number;
+  page?: number;
   token: number;
 }
 
@@ -186,6 +187,10 @@ export interface RenderTurn {
   injections: ContextInjectionNotice[];
   modeChanges: ModeChangeNotice[];
   questionItems: InteractionQuestionItem[];
+  todos: TodoItem[];
+  planPhase: PlanPhase | null;
+  goalProgress: GoalProgressSnapshot | null;
+  goalCompleted: boolean;
   goalCompletion: GoalCompletionReport | null;
   errors: TurnErrorNotice[];
   interrupts: TurnInterruptNotice[];
@@ -243,7 +248,7 @@ export interface AnnotatedEvent {
 
 export interface ProjectedSessionState {
   streamItems: StreamItem[];
-  todos: TodoItem[];
+  activeTaskTurn: RenderTurn | null;
   turns: RenderTurn[];
   annotatedEvents: AnnotatedEvent[];
   rolledBackRanges: RolledBackRange[];
@@ -260,7 +265,6 @@ export interface ProjectedSessionState {
   planApproved: boolean;
   planPhase: PlanPhase | null;
   collaborationStatus: CollaborationStatus | null;
-  goalProgress: GoalProgressSnapshot | null;
   goalCompleted: boolean;
   latestGoalCompletion: GoalCompletionReport | null;
   citationsByChunkId: Record<string, RagCitation>;

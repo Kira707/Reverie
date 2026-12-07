@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import {
   AlertCircle,
   Download,
@@ -8,58 +8,34 @@ import {
   RefreshCw,
   Sparkles,
 } from 'lucide-react';
-import { fetchProjectPdfBlob, getProjectFileDownloadUrl, getProjectFileRawUrl, isAbortError } from '@/api/client';
+import { getProjectFileDownloadUrl, getProjectFileRawUrl } from '@/api/client';
 import { SafeMarkdown } from '@/components/chat/SafeMarkdown';
 import type { FilePreviewResponse } from '@/types/api';
+
+const PdfOriginalViewer = lazy(() => import('./PdfOriginalViewer'));
 
 interface PdfDualViewerProps {
   projectId: string;
   preview: FilePreviewResponse;
+  page?: number;
+  pageRequest?: number;
   onRefresh: () => void;
 }
 
-/**
- * Dual-Mode PDF Viewer (USR-11):
- * - Default view renders the downloaded PDF through a local object URL.
- * - Secondary tab switches to AI-parsed Markdown respecting unified ParseStatus:
- *   'ready' -> SafeMarkdown, 'queued' -> calm parsing status, 'failed' -> clear error.
- */
-export function PdfDualViewer({ projectId, preview, onRefresh }: PdfDualViewerProps) {
+export function PdfDualViewer({ projectId, preview, page, pageRequest, onRefresh }: PdfDualViewerProps) {
   const [viewMode, setViewMode] = useState<'pdf' | 'markdown'>('pdf');
-
   const rawUrl = preview.inline_url || getProjectFileRawUrl(projectId, preview.path);
   const downloadUrl = getProjectFileDownloadUrl(projectId, preview.path);
-  const [document, setDocument] = useState<{ rawUrl: string; etag: string; objectUrl: string | null } | null>(null);
-  const etag = preview.etag;
-  const currentDocument = document?.rawUrl === rawUrl && document.etag === etag ? document : null;
 
   useEffect(() => {
-    const controller = new AbortController();
-    let objectUrl: string | undefined;
-    async function load() {
-      try {
-        const pdf = await fetchProjectPdfBlob(rawUrl, controller.signal);
-        if (controller.signal.aborted) return;
-        objectUrl = URL.createObjectURL(pdf);
-        setDocument({ rawUrl, etag, objectUrl });
-      } catch (error) {
-        if (!controller.signal.aborted && !isAbortError(error)) {
-          setDocument({ rawUrl, etag, objectUrl: null });
-        }
-      }
-    }
-    void load();
-    return () => {
-      controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [rawUrl, etag]);
+    if (page !== undefined) setViewMode('pdf');
+  }, [page, pageRequest]);
 
   return (
     <div data-testid="pdf-dual-viewer" className="flex h-full flex-col overflow-hidden">
       {/* Top Segmented Switch: 原件 PDF | AI 解析 Markdown */}
       <div
-        className="flex shrink-0 items-center justify-between gap-2 px-4 py-2"
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-2 py-2"
         style={{
           backgroundColor: 'var(--bg-rail)',
           borderBottom: '1px solid var(--border-subtle)',
@@ -72,6 +48,7 @@ export function PdfDualViewer({ projectId, preview, onRefresh }: PdfDualViewerPr
           <button
             type="button"
             data-testid="pdf-mode-original-btn"
+            aria-pressed={viewMode === 'pdf'}
             onClick={() => setViewMode('pdf')}
             className="inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 font-medium transition-colors hover:bg-[var(--hover-wash)]"
             style={{
@@ -86,6 +63,7 @@ export function PdfDualViewer({ projectId, preview, onRefresh }: PdfDualViewerPr
           <button
             type="button"
             data-testid="pdf-mode-markdown-btn"
+            aria-pressed={viewMode === 'markdown'}
             onClick={() => setViewMode('markdown')}
             className="inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 font-medium transition-colors hover:bg-[var(--hover-wash)]"
             style={{
@@ -107,41 +85,30 @@ export function PdfDualViewer({ projectId, preview, onRefresh }: PdfDualViewerPr
             href={rawUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 transition-colors hover:bg-[var(--hover-wash)]"
+            className="grid size-7 place-items-center rounded-[7px] transition-colors hover:bg-[var(--hover-wash)]"
             style={{ color: 'var(--fg-secondary)' }}
             title="在新标签页中打开 PDF"
+            aria-label="在新标签页中打开 PDF"
           >
-            <ExternalLink size={12} />
-            <span>新窗口</span>
+            <ExternalLink size={14} aria-hidden="true" />
           </a>
           <a
             href={downloadUrl}
             download
-            className="inline-flex h-7 items-center gap-1 rounded-[7px] px-2 transition-colors hover:bg-[var(--hover-wash)]"
+            className="grid size-7 place-items-center rounded-[7px] transition-colors hover:bg-[var(--hover-wash)]"
             style={{ color: 'var(--fg-secondary)' }}
             title="下载原件 PDF"
+            aria-label="下载原件 PDF"
           >
-            <Download size={12} />
-            <span>下载</span>
+            <Download size={14} aria-hidden="true" />
           </a>
         </div>
       </div>
 
-      {/* Content Area */}
-      {currentDocument?.objectUrl && (
-        <iframe
-          data-testid="pdf-native-iframe"
-          title={preview.path}
-          src={currentDocument.objectUrl}
-          hidden={viewMode !== 'pdf'}
-          className="min-h-0 flex-1 border-0"
-          style={{ backgroundColor: 'var(--bg-code)' }}
-        />
-      )}
-      {viewMode === 'pdf' && !currentDocument?.objectUrl && (
-        <div role="status" className="p-6 text-[13px] text-[var(--fg-muted)]">
-          {currentDocument ? '无法加载 PDF 预览。请在新标签页打开或下载原件。' : '正在加载 PDF…'}
-        </div>
+      {viewMode === 'pdf' && (
+        <Suspense fallback={<div role="status" className="p-4 text-[13px] text-[var(--fg-muted)]">正在加载 PDF…</div>}>
+          <PdfOriginalViewer key={JSON.stringify([rawUrl, preview.etag])} url={rawUrl} page={page} pageRequest={pageRequest} />
+        </Suspense>
       )}
       {viewMode === 'markdown' && (
         <div

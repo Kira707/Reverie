@@ -4,13 +4,14 @@ import type { GoalProgressSnapshot } from '@/types/events';
 interface GoalBannerProps {
   progress: GoalProgressSnapshot;
   isRunning: boolean;
+  turnSummary?: boolean;
 }
 
 /**
  * Sticky Goal Mode autonomous circuit-breaker banner (§4.3 #6).
  * Height 36px with tabular step, cost, and error counts.
  */
-export function GoalBanner({ progress, isRunning }: GoalBannerProps) {
+export function GoalBanner({ progress, isRunning, turnSummary = false }: GoalBannerProps) {
   const tripped = Boolean(progress.tripped_breaker);
   const completed = progress.completed;
 
@@ -34,15 +35,13 @@ export function GoalBanner({ progress, isRunning }: GoalBannerProps) {
 
   return (
     <div
-      data-testid="goal-monitor-banner"
-      className="sticky top-0 z-20 flex h-[36px] shrink-0 items-center justify-between gap-3 px-4 text-[12px]"
-      style={{
-        backgroundColor: 'var(--bg-canvas)',
-        borderBottom: '1px solid var(--border-subtle)',
-      }}
+      data-testid={turnSummary ? 'turn-goal-metrics' : 'goal-monitor-banner'}
+      className={turnSummary
+        ? 'flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] px-3 py-2 text-xs'
+        : 'sticky top-0 z-20 flex min-h-9 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 text-xs'}
     >
-      <div className="flex items-center gap-3 overflow-x-auto">
-        <span className="flex shrink-0 items-center gap-1.5 font-medium" style={{ color: statusColor }}>
+      <div className={turnSummary ? "flex flex-wrap items-center gap-x-3 gap-y-1" : "flex items-center gap-3 overflow-x-auto"}>
+        {!turnSummary && <span className="flex shrink-0 items-center gap-1.5 font-medium" style={{ color: statusColor }}>
           {tripped ? (
             <AlertOctagon size={13} />
           ) : completed ? (
@@ -51,7 +50,7 @@ export function GoalBanner({ progress, isRunning }: GoalBannerProps) {
             <Target size={13} />
           )}
           <span>Goal 自治监控</span>
-        </span>
+        </span>}
 
         <span className="tabular-nums shrink-0 font-mono text-[11.5px]" style={{ color: 'var(--fg-secondary)' }}>
           步数 <strong style={{ color: 'var(--fg-primary)' }}>{progress.steps_used}</strong>
@@ -93,7 +92,7 @@ export function GoalBanner({ progress, isRunning }: GoalBannerProps) {
             ? '已提交结案'
             : isRunning
               ? '自治推进中'
-              : '待命'}
+              : turnSummary ? '未提交结案' : '等待确认'}
       </span>
     </div>
   );

@@ -270,10 +270,75 @@ describe('eventProjector (pure deterministic projection)', () => {
       ev(6, 'user/message', { content: 'Clear the checklist' }),
       ev(7, 'tool/result', { tool_call_id: 'todo', name: 'todo_write', content: '', todos: [], is_error: false }),
     ];
-    expect(projectSessionUiState(events).todos).toEqual([]);
+    expect(projectSessionUiState(events).turns.at(-1)?.todos).toEqual([]);
     expect(projectSessionUiState([
       ...events, ev(8, 'turn/rolled_back', { target_user_seq: 6, reverted_to_seq: 5 }),
-    ]).todos).toEqual(todos);
+    ]).turns.at(-1)?.todos).toEqual(todos);
+  });
+
+  it('removes the Goal monitor after completion and leaves the checklist on its original turn', () => {
+    const todos: TodoItem[] = [{ id: 'verify', content: 'Verify report.pdf', status: 'in_progress' }];
+    const progress = {
+      steps_used: 1, max_steps: 5, cost_usd: 0.01, max_cost_usd: 1,
+      consecutive_errors: 0, max_consecutive_errors: 3, completed: false, tripped_breaker: null,
+    };
+    const running = [
+      ev(0, 'session/start', { mode: 'goal' }),
+      ev(1, 'user/message', { content: 'Verify the report' }),
+      ev(2, 'turn/start', { turn_id: 'goal-turn', mode: 'goal' }),
+      ev(3, 'tool/result', { tool_call_id: 'todo1', name: 'todo_write', content: '', todos, is_error: false }),
+      ev(4, 'step/end', { turn_id: 'goal-turn', step: 1, stopped: false, goal_progress: progress }),
+    ];
+    expect(projectSessionUiState(running).activeTaskTurn).toMatchObject({
+      turnId: 'goal-turn', goalProgress: progress, todos,
+    });
+
+    const finalTodos: TodoItem[] = [
+      { ...todos[0]!, status: 'completed' },
+      { id: 'optional', content: 'Check optional appendix', status: 'cancelled' },
+    ];
+    const finalProgress = { ...progress, steps_used: 2, completed: true };
+    const finished = [
+      ...running,
+      ev(5, 'user/message', { turn_id: 'goal-turn', content: 'Continue toward the goal', is_synthetic: true }),
+      ev(6, 'tool/result', { tool_call_id: 'todo2', name: 'todo_write', content: '', todos: finalTodos, is_error: false }),
+      ev(7, 'turn/end', { turn_id: 'goal-turn', stop_reason: 'tool_stop', goal_progress: finalProgress }),
+    ];
+    expect(projectSessionUiState(finished).activeTaskTurn).toBeNull();
+    expect(projectSessionUiState([...finished, ev(8, 'user/message', { content: 'Thanks' })]).activeTaskTurn).toBeNull();
+
+    const next = projectSessionUiState([
+      ...finished,
+      ev(8, 'mode/changed', { from_mode: 'goal', to_mode: 'standard' }),
+      ev(9, 'user/message', { content: 'What is the time?' }),
+      ev(10, 'turn/start', { turn_id: 'ordinary-turn', mode: 'standard' }),
+      ev(11, 'compaction/summary', { covers_to_seq: 10, todos: finalTodos, summary: 'History' }),
+    ]);
+    expect(next.activeTaskTurn).toBeNull();
+    expect(next.turns[0]).toMatchObject({
+      turnId: 'goal-turn', mode: 'goal', goalProgress: finalProgress, todos: finalTodos,
+    });
+    expect(next.turns[1]).toMatchObject({
+      turnId: 'ordinary-turn', mode: 'standard', goalProgress: null, todos: [], planPhase: null,
+    });
+  });
+
+  it.each(['error', 'interrupted'])('clears a Plan monitor on %s and keeps its phase on the original turn', (stopReason) => {
+    const events = [
+      ev(0, 'user/message', { content: 'Plan the work' }),
+      ev(1, 'turn/start', { turn_id: 'plan-turn', mode: 'plan', plan_phase: 'plan_drafting' }),
+      ev(2, 'plan/approved', { turn_id: 'plan-turn', plan_phase: 'plan_approved' }),
+    ];
+    expect(projectSessionUiState(events).activeTaskTurn?.planPhase).toBe('plan_approved');
+    const ended = projectSessionUiState([
+      ...events,
+      ev(3, 'turn/end', { turn_id: 'plan-turn', stop_reason: stopReason, outcome: stopReason }),
+      ev(4, 'mode/changed', { from_mode: 'plan', to_mode: 'standard' }),
+      ev(5, 'user/message', { content: 'Hello' }),
+      ev(6, 'turn/start', { turn_id: 'ordinary-turn', mode: 'standard' }),
+    ]);
+    expect(ended.activeTaskTurn).toBeNull();
+    expect(ended.turns.map((turn) => turn.planPhase)).toEqual(['plan_approved', null]);
   });
 
   it('projects Plan approval proposals, Goal progress, Subagent links, and RAG citations', () => {
@@ -309,6 +374,17 @@ describe('eventProjector (pure deterministic projection)', () => {
     expect(pendingPlan.pendingApprovalItem?.planProposal?.steps).toEqual(['Index corpus', 'Run eval']);
     expect(pendingPlan.planApproved).toBe(false);
     expect(pendingPlan.collaborationStatus).toBe('awaiting_plan');
+    expect(pendingPlan.activeTaskTurn?.turnId).toBe('t1');
+
+    const resumed = projectSessionUiState([
+      ...events,
+      ev(6, 'interaction/resolved', {
+        suspension_id: 'susp-plan', call_id: 'plan-1', request_seq: 5, resolution: 'approved', kind: 'approval',
+      }),
+      ev(7, 'interaction/consumed', { call_id: 'plan-1', turn_id: 't1', request_seq: 5 }),
+      ev(8, 'plan/approved', { call_id: 'plan-1', turn_id: 't1' }),
+    ]);
+    expect(resumed.activeTaskTurn).toMatchObject({ turnId: 't1', isRunning: true, planPhase: 'plan_approved' });
 
     const completed = projectSessionUiState([
       ...events,
@@ -397,7 +473,7 @@ describe('eventProjector (pure deterministic projection)', () => {
 
     expect(completed.planApproved).toBe(true);
     expect(completed.goalCompleted).toBe(true);
-    expect(completed.goalProgress?.steps_used).toBe(4);
+    expect(completed.turns[0]?.goalProgress?.steps_used).toBe(4);
     expect(completed.citationsByChunkId['chk_01']?.parsed_path).toBe('.parsed/paper.md');
     const subCall = completed.turns[0]?.steps[0]?.toolCalls.find((t) => t.id === 'sub-1');
     expect(subCall?.childSessionId).toBe('child-uuid-1234');

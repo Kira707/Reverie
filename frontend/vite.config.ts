@@ -10,6 +10,16 @@ export default defineConfig({
       '@': fileURLToPath(new URL('./src', import.meta.url)),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(id)) return 'react';
+          if (/\/node_modules\/(?:react-markdown|remark-gfm)\//.test(id)) return 'markdown';
+        },
+      },
+    },
+  },
   server: {
     host: '127.0.0.1',
     port: 5173,

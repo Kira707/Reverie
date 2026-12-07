@@ -1,0 +1,112 @@
+.pdf-reader-toolbar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border-card);
+  background: var(--bg-tonal-3);
+  box-shadow: var(--bevel-specular);
+}
+
+.pdf-reader-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--fg-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-control {
+  display: grid;
+  place-items: center;
+  width: 27px;
+  height: 27px;
+  border-radius: var(--r-sm);
+  color: var(--fg-secondary);
+  transition: background-color 140ms ease, transform 140ms cubic-bezier(.23, 1, .32, 1);
+}
+
+.pdf-control:enabled:hover { background: var(--hover-wash); color: var(--fg-primary); }
+.pdf-control:enabled:active { transform: scale(.95); }
+.pdf-control[aria-pressed="true"] { background: var(--accent-cobalt-soft); color: var(--fg-cobalt); }
+.pdf-control:disabled { opacity: .4; }
+
+.pdf-page-input {
+  width: 4ch;
+  height: 25px;
+  border: 1px solid var(--border-card);
+  border-radius: var(--r-xs);
+  background: var(--bg-tonal-2);
+  color: var(--fg-primary);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.pdf-page-total { padding-inline: 3px; white-space: nowrap; }
+.pdf-zoom-value { min-width: 4ch; text-align: center; }
+
+.pdf-reader-viewport {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-tonal-1);
+}
+
+.pdf-reader-sheet {
+  display: grid;
+  justify-items: center;
+  align-items: start;
+  width: max-content;
+  min-width: 100%;
+  box-sizing: border-box;
+  padding: 12px;
+}
+
+.pdf-page-surface {
+  position: relative;
+  width: max-content;
+  box-shadow: var(--shadow-card);
+}
+
+.pdf-page-surface canvas { display: block; max-width: none; }
+
+.pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  text-align: initial;
+  line-height: 1;
+  text-size-adjust: none;
+  transform-origin: 0 0;
+  forced-color-adjust: none;
+}
+
+.pdf-text-layer :is(span, br) {
+  position: absolute;
+  color: transparent;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0 0;
+}
+
+.pdf-text-layer .markedContent { top: 0; height: 0; }
+.pdf-text-layer [role="img"] { user-select: none; cursor: default; }
+.pdf-text-layer ::selection { color: transparent; background: var(--accent-cobalt-border); }
+.pdf-text-layer[data-main-rotation="90"] { transform: rotate(90deg) translateY(-100%); }
+.pdf-text-layer[data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
+.pdf-text-layer[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
+
+.pdf-reader-status {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 16px;
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pdf-control { transition: none; }
+}

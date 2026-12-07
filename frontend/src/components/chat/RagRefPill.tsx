@@ -9,7 +9,7 @@ interface RagRefPillProps {
   startLine?: number;
   endLine?: number;
   citation?: RagCitation;
-  onJumpToCitation: (path: string, startLine?: number, endLine?: number) => void;
+  onJumpToCitation: (path: string, startLine?: number, endLine?: number, page?: number) => void;
 }
 
 /**
@@ -34,8 +34,11 @@ export function RagRefPill({
       : pageLabel.replace(/^p\./i, 'P.');
 
   const targetPath = citation?.parsed_path || `.parsed/${displayName}`;
-  const targetStart = citation?.start_line ?? startLine;
-  const targetEnd = citation?.end_line ?? endLine;
+  const pdfPage = /\.pdf$/i.test(targetPath)
+    ? citation?.page_no ?? Number(/^p\.(\d+)$/i.exec(pageLabel)?.[1])
+    : undefined;
+  const targetStart = /\.pdf$/i.test(targetPath) ? undefined : citation?.start_line ?? startLine;
+  const targetEnd = targetStart === undefined ? undefined : citation?.end_line ?? endLine;
 
   const snippetPreview = citation?.snippet
     ? citation.snippet.length > 160
@@ -53,7 +56,7 @@ export function RagRefPill({
         type="button"
         data-testid="rag-ref-pill"
         data-chunk-id={chunkId}
-        onClick={() => onJumpToCitation(targetPath, targetStart, targetEnd)}
+        onClick={() => onJumpToCitation(targetPath, targetStart, targetEnd, pdfPage && pdfPage > 0 ? pdfPage : undefined)}
         className="inline-flex h-[20px] items-center gap-1 rounded-full px-2 font-mono text-[11px] leading-none transition-colors hover:bg-[var(--accent-cobalt-soft)]"
         style={{
           backgroundColor: 'var(--bg-tonal-3)',

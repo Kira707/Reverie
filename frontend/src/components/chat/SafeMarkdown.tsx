@@ -1,7 +1,7 @@
 import { Children, cloneElement, isValidElement, useMemo, useRef, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { parseRagRefTokens } from '@/core/parsers';
+import { parseRagRefTokens, parseWorkspacePdfRef } from '@/core/parsers';
 import type { RagCitation } from '@/types/events';
 import { CollapsibleCodeBlock } from './CollapsibleCodeBlock';
 import { RagRefPill } from './RagRefPill';
@@ -23,7 +23,7 @@ function sanitizeHref(href: string | undefined): string | undefined {
 function hydrateRagRefs(
   nodes: ReactNode,
   citationsByChunkId: Record<string, RagCitation>,
-  onJumpToCitation?: (path: string, startLine?: number, endLine?: number) => void,
+  onJumpToCitation?: (path: string, startLine?: number, endLine?: number, page?: number) => void,
 ): ReactNode {
   if (!onJumpToCitation) return nodes;
 
@@ -81,7 +81,7 @@ interface SafeMarkdownProps {
   className?: string;
   isStreaming?: boolean;
   citationsByChunkId?: Record<string, RagCitation>;
-  onJumpToCitation?: (path: string, startLine?: number, endLine?: number) => void;
+  onJumpToCitation?: (path: string, startLine?: number, endLine?: number, page?: number) => void;
 }
 
 /**
@@ -103,6 +103,16 @@ export function SafeMarkdown({
   const components = useMemo<Components>(
     () => ({
       a: ({ href, children }) => {
+        const jump = latestRef.current.onJumpToCitation;
+        const pdfRef = parseWorkspacePdfRef(href);
+        if (jump && pdfRef) {
+          return (
+            <button type="button" className="text-[var(--fg-cobalt)] underline underline-offset-2"
+              onClick={() => jump(pdfRef.path, undefined, undefined, pdfRef.page)}>
+              {children}
+            </button>
+          );
+        }
         const safe = sanitizeHref(href);
         if (!safe) {
           return <span>{children}</span>;

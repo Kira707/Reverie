@@ -33,7 +33,6 @@ export function WorkbenchPage() {
   const authUserId = useAuthStore((s) => s.user?.id ?? null);
 
   const {
-    mode,
     dismissedErrorAuraSeq,
     goalCompletedAuraActive,
     dismissErrorAura,
@@ -82,7 +81,6 @@ export function WorkbenchPage() {
           (typeof activeSessionDetail?.model_overrides_json?.model === 'string'
             ? activeSessionDetail.model_overrides_json.model
             : undefined),
-        initialGoalProgress: activeSessionDetail?.goal_progress ?? null,
         sessionStatus: isStreaming ? 'running' : sessionStatus?.status ?? activeSessionDetail?.status,
         pendingInteraction: sessionStatus?.pending_interaction ?? null,
       }),
@@ -94,7 +92,6 @@ export function WorkbenchPage() {
       sessionStatus?.status,
       activeSessionDetail?.model_id,
       activeSessionDetail?.model_overrides_json,
-      activeSessionDetail?.goal_progress,
       activeSessionDetail?.status,
       isStreaming,
     ],
@@ -295,9 +292,9 @@ export function WorkbenchPage() {
     null;
   const workspaceProjectId = routeProjectId ?? activeProject?.id ?? null;
   const handleOpenFilePreview = useCallback(
-    (path: string, start?: number, end?: number) => {
+    (path: string, start?: number, end?: number, page?: number) => {
       previewRequest.cancelTransferUnless(`${workspaceProjectId ?? ''}\0${path}`);
-      openFileTab(path, start, end, workspaceProjectId);
+      openFileTab(path, start, end, workspaceProjectId, page);
     },
     [openFileTab, previewRequest, workspaceProjectId],
   );
@@ -323,20 +320,19 @@ export function WorkbenchPage() {
     [kbCitationsCache, projected.citationsByChunkId],
   );
 
-  const effectiveGoalProgress =
-    projected.goalProgress ??
-    (mode === 'goal' && projected.turns.length > 0
-      ? {
-          steps_used: projected.stepCount,
+  const activeTaskTurn = projected.activeTaskTurn;
+  const activeGoalProgress = activeTaskTurn?.mode === 'goal'
+    ? activeTaskTurn.goalProgress ?? {
+          steps_used: 0,
           max_steps: goalContract.max_steps,
-          cost_usd: projected.waterline.cumulativeCostUsd,
+          cost_usd: 0,
           max_cost_usd: goalContract.max_cost_usd,
           consecutive_errors: 0,
           max_consecutive_errors: goalContract.max_consecutive_errors,
-          completed: projected.goalCompleted,
+          completed: false,
           tripped_breaker: null,
         }
-      : null);
+    : null;
 
   return (
     <>
@@ -377,10 +373,9 @@ export function WorkbenchPage() {
               hasActiveSession={Boolean(activeSessionId)}
               sessionId={activeSessionId}
               streamItems={projected.streamItems}
-              todos={projected.todos}
               citationsByChunkId={mergedCitations}
-              goalProgress={effectiveGoalProgress}
-              showGoalBanner={mode === 'goal' || Boolean(projected.goalProgress)}
+              activeGoalProgress={activeGoalProgress}
+              activeTaskTurn={activeTaskTurn}
               primaryPendingApprovalId={projected.pendingApprovalCallId}
               isStreaming={isStreaming}
               reconnectingAttempt={reconnectingAttempt}

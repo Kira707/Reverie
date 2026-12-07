@@ -78,6 +78,20 @@ export function parseUnifiedDiff(raw: string): ParsedUnifiedDiff {
   return { lines, added, removed };
 }
 
+export function parseWorkspacePdfRef(href?: string): { path: string; page: number } | null {
+  const match = /^([^#?]+\.pdf)#page=([1-9]\d*)$/i.exec(href ?? '');
+  if (!match?.[1] || !match[2]) return null;
+  const page = Number(match[2]);
+  if (!Number.isSafeInteger(page)) return null;
+  try {
+    const path = decodeURIComponent(match[1]).replace(/^\.\//, '');
+    if (path.startsWith('/') || /[:\\\x00-\x1f]/.test(path) || path.split('/').includes('..')) return null;
+    return { path, page };
+  } catch {
+    return null;
+  }
+}
+
 export interface ParsedRagRef {
   kind: 'ref';
   raw: string;

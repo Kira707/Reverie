@@ -132,7 +132,7 @@ interface UiState {
 
   setActiveTabProject: (projectId: string | null) => void;
   clearProjectTabs: (projectId: string) => void;
-  openFileTab: (path: string, startLine?: number, endLine?: number, projectId?: string | null) => void;
+  openFileTab: (path: string, startLine?: number, endLine?: number, projectId?: string | null, page?: number) => void;
   openExtensionsTab: (projectId?: string | null) => void;
   openTraceTab: (turnIndex?: number, projectId?: string | null) => void;
   openLauncherTab: (projectId?: string | null) => void;
@@ -377,7 +377,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       };
     }),
 
-  openFileTab: (path, startLine, endLine, projectId) => {
+  openFileTab: (path, startLine, endLine, projectId, page) => {
     const id = `file:${path}`;
     set((s) => {
       const scope = resolveScope(projectId, s.activeTabProjectId);
@@ -397,7 +397,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       return {
         rightOpen: true,
         inspectorTab: 'files',
-        previewAnchor: { path, startLine, endLine, token: Date.now() },
+        previewAnchor: { path, startLine, endLine, page, token: (s.previewAnchor?.token ?? 0) + 1 },
         ...updateProjectTabState(s, scope, nextTabs, id),
       };
     });

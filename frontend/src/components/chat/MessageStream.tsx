@@ -7,7 +7,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Circle,
+  ClipboardList,
   Copy,
   FileDiff,
   History,
@@ -20,7 +20,7 @@ import {
 import { formatRelativeTime } from '@/core/formatTime';
 import { sharedStreamFeather } from '@/core/streamFeather';
 import type { GoalProgressOut, ProjectOut, ResolveInteractionRequest } from '@/types/api';
-import type { RagCitation, TodoItem } from '@/types/events';
+import type { RagCitation } from '@/types/events';
 import type { CompactionDividerItem, GoalCompletionReport, RenderTurn, StreamItem, TurnFileChange } from '@/types/ui';
 import { AskUserCard } from './AskUserCard';
 import { GoalBanner } from './GoalBanner';
@@ -30,6 +30,7 @@ import { NavigatorRail } from './NavigatorRail';
 import { PlanCard } from './PlanCard';
 import { ReasoningBlock } from './ReasoningBlock';
 import { SafeMarkdown } from './SafeMarkdown';
+import { TodoTimelineCard } from './TodoTimelineCard';
 import { ToolCallCard } from './ToolCallCard';
 import { UserBubble } from './UserBubble';
 import { WelcomeView } from './WelcomeView';
@@ -65,10 +66,9 @@ interface MessageStreamProps {
   hasActiveSession: boolean;
   sessionId?: string | null;
   streamItems: StreamItem[];
-  todos: TodoItem[];
   citationsByChunkId: Record<string, RagCitation>;
-  goalProgress: GoalProgressOut | null;
-  showGoalBanner: boolean;
+  activeGoalProgress: GoalProgressOut | null;
+  activeTaskTurn: RenderTurn | null;
   primaryPendingApprovalId: string | null;
   isStreaming: boolean;
   reconnectingAttempt: number;
@@ -88,7 +88,7 @@ interface MessageStreamProps {
   onResolveInteraction?: (suspensionId: string, payload: ResolveInteractionRequest) => void;
   onPlanRequestModify: (callId: string, feedback: string, suspensionId?: string | null) => void;
   onOpenSubagentSession: (childSessionId: string) => void;
-  onOpenFilePreview: (path: string, startLine?: number, endLine?: number) => void;
+  onOpenFilePreview: (path: string, startLine?: number, endLine?: number, page?: number) => void;
 }
 
 const GOAL_REPORT_BADGE: Record<
@@ -232,39 +232,6 @@ function CompactionDivider({ item }: { item: CompactionDividerItem }) {
   );
 }
 
-const TODO_STATUS = { pending: '待处理', in_progress: '进行中', completed: '已完成' };
-
-function TodoProgress({ todos }: { todos: TodoItem[] }) {
-  const done = todos.filter((todo) => todo.status === 'completed').length;
-  const current = todos.find((todo) => todo.status === 'in_progress') ??
-    todos.find((todo) => todo.status === 'pending');
-  return (
-    <details data-testid="todo-progress" className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-4 text-[12.5px]">
-      <summary className="cursor-pointer py-2 text-[var(--fg-primary)]">
-        <span className="ml-1 font-medium">待办进度</span>
-        <span className="ml-2 tabular-nums text-[var(--fg-secondary)]">{done}/{todos.length} 已完成</span>
-        {current && (
-          <span className="ml-4 mt-0.5 block truncate text-[var(--fg-secondary)]">
-            {TODO_STATUS[current.status]}：{current.content}
-          </span>
-        )}
-      </summary>
-      <ul aria-label="当前会话待办" className="rev-scroll max-h-44 space-y-1.5 overflow-y-auto pb-3 pl-5">
-        {todos.map((todo) => {
-          const Icon = todo.status === 'completed' ? CheckCircle2 : todo.status === 'in_progress' ? PauseCircle : Circle;
-          return (
-            <li key={todo.id} className="flex items-start gap-2 text-[var(--fg-primary)]">
-              <Icon aria-hidden="true" size={14} className="mt-0.5 shrink-0" />
-              <span className="shrink-0 text-[var(--fg-secondary)]">{TODO_STATUS[todo.status]}</span>
-              <span className="[overflow-wrap:anywhere]">{todo.content}</span>
-            </li>
-          );
-        })}
-      </ul>
-    </details>
-  );
-}
-
 function StreamingFeatherMarkdown({
   content,
   isStreaming,
@@ -274,7 +241,7 @@ function StreamingFeatherMarkdown({
   content: string;
   isStreaming: boolean;
   citationsByChunkId: Record<string, RagCitation>;
-  onJumpToCitation?: (path: string, startLine?: number, endLine?: number) => void;
+  onJumpToCitation?: (path: string, startLine?: number, endLine?: number, page?: number) => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const prevLenRef = useRef(content.length);
@@ -387,6 +354,7 @@ export interface TurnViewProps {
   sessionId?: string | null;
   turn: RenderTurn;
   isLastUserMessage?: boolean;
+  isMonitored?: boolean;
   citationsByChunkId: Record<string, RagCitation>;
   primaryPendingApprovalId?: string | null;
   isStreaming?: boolean;
@@ -403,13 +371,14 @@ export interface TurnViewProps {
   onResolveInteraction?: (suspensionId: string, payload: ResolveInteractionRequest) => void;
   onPlanRequestModify?: (callId: string, feedback: string, suspensionId?: string | null) => void;
   onOpenSubagentSession?: (childSessionId: string) => void;
-  onOpenFilePreview?: (path: string, startLine?: number, endLine?: number) => void;
+  onOpenFilePreview?: (path: string, startLine?: number, endLine?: number, page?: number) => void;
 }
 
 export function TurnView({
   turn,
   sessionId,
   isLastUserMessage = false,
+  isMonitored = false,
   citationsByChunkId,
   primaryPendingApprovalId = null,
   isStreaming = false,
@@ -522,22 +491,16 @@ export function TurnView({
                         </Fragment>
                       );
                     }
-                    if (
-                      tc.name === 'submit_plan' &&
-                      tc.planProposal &&
-                      !readOnly &&
-                      onSubmitApproval &&
-                      onPlanRequestModify
-                    ) {
+                    if (tc.name === 'submit_plan' && tc.planProposal) {
                       return (
                         <PlanCard
                           key={tc.id}
                           item={tc}
                           submitting={isStreaming}
-                          onApprove={(id) => onSubmitApproval(id, true, '', tc.suspensionId)}
-                          onRequestModify={(id, fb) =>
-                            onPlanRequestModify(id, fb, tc.suspensionId)
-                          }
+                          onApprove={readOnly || !onSubmitApproval ? undefined :
+                            (id) => onSubmitApproval(id, true, '', tc.suspensionId)}
+                          onRequestModify={readOnly || !onPlanRequestModify ? undefined :
+                            (id, fb) => onPlanRequestModify(id, fb, tc.suspensionId)}
                         />
                       );
                     }
@@ -665,6 +628,23 @@ export function TurnView({
           />
         ))}
 
+        {turn.todos.length > 0 && (
+          <TodoTimelineCard
+            todos={turn.todos}
+            mode={turn.mode}
+            interrupted={turn.interrupts.length > 0 || turn.outcome === 'interrupted' || turn.stopReason === 'interrupted'}
+          />
+        )}
+        {turn.goalProgress && !isMonitored && (
+          <details data-testid="turn-goal-summary" className="group overflow-hidden rounded-[12px] border border-[var(--border-card)] bg-[var(--bg-tonal-3)] shadow-[var(--bevel-specular)]">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-[11px] px-3 py-2 text-[13px] text-[var(--fg-primary)] hover:bg-[var(--hover-wash)] [&::-webkit-details-marker]:hidden">
+              <span>Goal 运行指标</span>
+              <ChevronDown size={14} aria-hidden="true" className="text-[var(--fg-muted)] transition-transform group-open:rotate-180 motion-reduce:transition-none" />
+            </summary>
+            <GoalBanner progress={turn.goalProgress} isRunning={false} turnSummary />
+          </details>
+        )}
+
         {/* Structured Goal Completion Report Card (USR-17) */}
         {turn.goalCompletion && <GoalCompletionCard report={turn.goalCompletion} />}
 
@@ -740,10 +720,9 @@ export function MessageStream({
   passiveMemoryCard,
   hasActiveSession,
   streamItems,
-  todos,
   citationsByChunkId,
-  goalProgress,
-  showGoalBanner,
+  activeGoalProgress,
+  activeTaskTurn,
   primaryPendingApprovalId,
   isStreaming,
   reconnectingAttempt,
@@ -952,15 +931,25 @@ export function MessageStream({
     }
   }, [captureScroll]);
 
+  const activePlanTurn = activeTaskTurn?.mode === 'plan' ? activeTaskTurn : null;
   const showWelcome = !loadingSession && visibleItems.length === 0;
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Sticky Goal Monitor Banner */}
-      {showGoalBanner && goalProgress && (
-        <GoalBanner progress={goalProgress} isRunning={isStreaming} />
+      {activeGoalProgress && <GoalBanner progress={activeGoalProgress} isRunning={Boolean(activeTaskTurn?.isRunning)} />}
+      {activePlanTurn && (
+        <div data-testid="plan-monitor-banner" className="flex min-h-9 shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 text-xs text-[var(--fg-iris)]">
+          <ClipboardList size={14} aria-hidden="true" />
+          <span className="font-medium">Plan</span>
+          <span className="text-[var(--fg-secondary)]">
+            {activePlanTurn.isRunning
+              ? activePlanTurn.planPhase === 'plan_approved' ? '正在执行计划' : '正在拟定方案'
+              : activePlanTurn.steps.some((step) => step.toolCalls.some(
+                (call) => call.name === 'submit_plan' && call.status === 'awaiting_approval',
+              )) ? '等待计划审批' : '等待确认'}
+          </span>
+        </div>
       )}
-      {todos.length > 0 && <TodoProgress todos={todos} />}
 
       {/* Reconnecting Banner */}
       {reconnectingAttempt > 0 && (
@@ -1062,6 +1051,7 @@ export function MessageStream({
                     <TurnView
                       key={item.turn.id}
                       turn={item.turn}
+                      isMonitored={item.turn === activeTaskTurn}
                       sessionId={sessionId}
                       isLastUserMessage={item.turn.userSeq === lastNonSyntheticUserSeq}
                       citationsByChunkId={citationsByChunkId}

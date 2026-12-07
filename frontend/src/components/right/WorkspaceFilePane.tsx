@@ -150,6 +150,9 @@ export function WorkspaceFilePane({
   const citationRequest = useUiStore((state) => state.previewAnchor?.path === activeFilePath
     ? state.previewAnchor.token
     : undefined);
+  const citationPage = useUiStore((state) => state.previewAnchor?.path === activeFilePath
+    ? state.previewAnchor.page
+    : undefined);
   const citationStart = highlightSpan?.start;
   const citationEnd = highlightSpan?.end;
   const citationSpan = useMemo(() => citationStart === undefined ? null : ({
@@ -922,6 +925,8 @@ export function WorkspaceFilePane({
             <PdfDualViewer
               projectId={projectId}
               preview={preview}
+              page={citationPage}
+              pageRequest={citationRequest}
               onRefresh={() => void loadPreview(projectId, activeFilePath)}
             />
           ) : (preview?.preview_kind === 'image' || isImagePath(activeFilePath)) && projectId ? (

@@ -1,0 +1,173 @@
+.todo-timeline {
+  --timeline-accent: var(--accent-cobalt-solid);
+  overflow: hidden;
+  border: 1px solid var(--border-card);
+  border-radius: 12px;
+  background: var(--bg-tonal-3);
+  box-shadow: var(--bevel-specular);
+}
+
+.todo-timeline[data-turn-mode="goal"] { --timeline-accent: var(--accent-amber-solid); }
+.todo-timeline[data-turn-mode="plan"] { --timeline-accent: var(--accent-iris-solid); }
+
+.todo-timeline-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 11px;
+  color: var(--fg-primary);
+  font-size: 13px;
+  transition: background-color 140ms ease;
+}
+
+.todo-timeline-toggle:hover { background: var(--hover-wash); }
+
+.todo-timeline-count {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--hover-wash);
+  color: var(--fg-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.todo-timeline-chevron {
+  flex: none;
+  color: var(--fg-muted);
+  transition: transform 180ms cubic-bezier(.23, 1, .32, 1);
+}
+
+.todo-timeline-toggle[aria-expanded="true"] .todo-timeline-chevron { transform: rotate(180deg); }
+
+.todo-timeline-track {
+  height: 3px;
+  overflow: hidden;
+  background: var(--border-card);
+}
+
+.todo-timeline-track > span {
+  display: block;
+  height: 100%;
+  background: var(--timeline-accent);
+  transform-origin: left;
+  transition: transform 200ms cubic-bezier(.23, 1, .32, 1), background-color 160ms ease;
+}
+
+.todo-timeline-track > [data-finished="true"] { background: var(--fg-muted); }
+.todo-timeline-track > [data-completed="true"] { background: var(--accent-emerald-solid); }
+
+.todo-timeline-disclosure {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 180ms cubic-bezier(.23, 1, .32, 1), opacity 140ms ease;
+}
+
+.todo-timeline-disclosure[data-expanded="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.todo-timeline-list-wrap {
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.todo-timeline-list {
+  margin: 0;
+  padding: 6px 8px;
+  list-style: none;
+}
+
+.todo-timeline-list.is-scrollable {
+  max-height: 208px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.todo-timeline-fade {
+  position: absolute;
+  inset: auto 0 0;
+  height: 16px;
+  background: linear-gradient(transparent, var(--bg-tonal-3));
+  pointer-events: none;
+}
+
+.todo-timeline-step {
+  position: relative;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  color: var(--fg-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.todo-timeline-step:not(:last-child)::before,
+.todo-timeline-step:not(:first-child)::after {
+  position: absolute;
+  left: 15px;
+  width: 1px;
+  background: var(--border-strong);
+  content: "";
+}
+.todo-timeline-step:not(:last-child)::before { inset-block: 23px 0; }
+.todo-timeline-step:not(:first-child)::after { inset-block: 0 auto; height: 8px; }
+
+.todo-timeline-marker {
+  display: grid;
+  place-items: center;
+  height: 16px;
+  margin-top: 2px;
+  color: var(--fg-muted);
+}
+
+.todo-timeline-step[data-status="completed"],
+.todo-timeline-step[data-status="cancelled"] { color: var(--fg-muted); }
+
+.todo-timeline-step[data-status="completed"] .todo-timeline-marker { color: var(--fg-emerald); }
+.todo-timeline-step[data-status="cancelled"] .todo-timeline-text { font-style: italic; }
+
+.todo-timeline-step[data-status="in_progress"] {
+  background: color-mix(in srgb, var(--timeline-accent) 12%, transparent);
+  color: var(--fg-primary);
+}
+
+.todo-timeline-step[data-status="in_progress"] .todo-timeline-marker svg {
+  width: 8px;
+  height: 8px;
+  fill: var(--timeline-accent);
+  color: var(--timeline-accent);
+  animation: todo-timeline-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes todo-timeline-pulse {
+  50% { opacity: .52; transform: scale(.82); }
+}
+
+.todo-timeline-text { overflow-wrap: anywhere; }
+
+.todo-timeline-code {
+  padding: 1px 4px;
+  border-radius: var(--r-xs);
+  background: var(--bg-tonal-1);
+  font-family: var(--font-mono);
+  font-size: .9em;
+  font-style: normal;
+  box-decoration-break: clone;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .todo-timeline *,
+  .todo-timeline-step[data-status="in_progress"] .todo-timeline-marker svg {
+    animation: none;
+    transition: none;
+  }
+}

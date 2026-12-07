@@ -30,7 +30,7 @@ interface ToolCallCardProps {
   item: ToolCallItem;
   onSubmitApproval?: (callId: string, approved: boolean, reason?: string) => void;
   onOpenSubagentSession?: (childSessionId: string) => void;
-  onOpenFilePreview?: (path: string, startLine?: number, endLine?: number) => void;
+  onOpenFilePreview?: (path: string, startLine?: number, endLine?: number, page?: number) => void;
 }
 
 /**
@@ -240,7 +240,7 @@ export function ToolCallCard({
                     docName={c.doc_name}
                     pageLabel={c.page_no !== null ? `P.${c.page_no}` : '节'}
                     citation={c}
-                    onJumpToCitation={(path, s, e) => onOpenFilePreview?.(path, s, e)}
+                    onJumpToCitation={(path, s, e, page) => onOpenFilePreview?.(path, s, e, page)}
                   />
                 ))}
               </div>
