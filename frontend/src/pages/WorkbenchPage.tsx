@@ -299,7 +299,7 @@ export function WorkbenchPage() {
     [openFileTab, previewRequest, workspaceProjectId],
   );
   const memory = useMemory(workspaceProjectId, memoryRevision);
-  const memoryEnabled = useAuthStore((s) => s.user?.preferences?.memory_enabled ?? true);
+  const memoryEnabled = useAuthStore((s) => s.user?.preferences?.memory_enabled ?? false);
   const latestTurnId = projected.turns.at(-1)?.turnId;
   const passiveMemory = memoryEnabled && !isStreaming && activeSessionId && latestTurnId
     ? memory.data?.pending.find((proposal) => proposal.session_id === activeSessionId

@@ -177,8 +177,13 @@ def delegated(messages, source="memory"):
 
 async def test_confirmed_scope_cooldown_rejection_and_forget(app_client):
     app, client, model = app_client
+    me = (await client.get("/api/auth/me")).json()
+    assert me["preferences"]["memory_enabled"] is False
     a, b = await make_project(client, "Project A"), await make_project(client, "Project B")
     session_a = await make_session(client, a)
+    await turn(client, session_a, "Check defaults.")
+    assert all(tool["function"]["name"] not in {"memory_propose", "memory_search"} for tool in model.requests[-1][1])
+    assert (await client.patch("/api/account/settings", json={"memory_enabled": True})).status_code == 200
     await turn(client, session_a, PERSONAL)
     first_system = model.requests[-1][0][0]
     assert first_system["role"] == "system"
@@ -244,6 +249,7 @@ async def test_confirmed_scope_cooldown_rejection_and_forget(app_client):
 
 async def test_paraphrased_memory_feedback_reaches_model_and_pending_queue(app_client):
     _, client, model = app_client
+    assert (await client.patch("/api/account/settings", json={"memory_enabled": True})).status_code == 200
     project = await make_project(client, "Proposal feedback")
     session = await make_session(client, project)
     paraphrase = "回答时优先使用简洁的要点列表"
@@ -269,6 +275,7 @@ async def test_paraphrased_memory_feedback_reaches_model_and_pending_queue(app_c
 
 async def test_runtime_recreates_workspace_and_rejects_memory_after_external_tool(app_client):
     app, client, model = app_client
+    assert (await client.patch("/api/account/settings", json={"memory_enabled": True})).status_code == 200
     project = await make_project(client, "Recovered tool cwd")
     session = await make_session(client, project)
     root = app.state.turn_manager.workspace_dir(uuid.UUID(project))
@@ -353,7 +360,7 @@ async def test_background_memory_opt_in_and_external_evidence_gate(app_client):
     sid = await make_session(client, pid)
     await turn(client, sid, BACKGROUND)
     assert not model.discovery_requests
-    assert (await client.patch("/api/account/settings", json={"memory_auto_suggest": True})).status_code == 200
+    assert (await client.patch("/api/account/settings", json={"memory_enabled": True, "memory_auto_suggest": True})).status_code == 200
     await turn(client, sid, CONTAMINATED)
     await finish_discovery()
     assert not model.discovery_requests
@@ -381,7 +388,7 @@ async def test_background_memory_discards_a_candidate_when_its_source_rolls_back
     app, client, model = app_client
     pid = await make_project(client, "Rollback source")
     sid = await make_session(client, pid)
-    assert (await client.patch("/api/account/settings", json={"memory_auto_suggest": True})).status_code == 200
+    assert (await client.patch("/api/account/settings", json={"memory_enabled": True, "memory_auto_suggest": True})).status_code == 200
     started, release = asyncio.Event(), asyncio.Event()
     complete = model.complete
 

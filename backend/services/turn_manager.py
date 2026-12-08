@@ -800,7 +800,7 @@ class TurnManager:
                 l1_cat = ""
             else:
                 hooks = make_default_hook_bus()
-            if not delegated_session and user_prefs.get("memory_enabled", True):
+            if not delegated_session and user_prefs.get("memory_enabled", False):
                 register_memory_tools(registry, persistent)
 
             if not delegated_session:
@@ -1078,7 +1078,7 @@ class TurnManager:
             session_id=session_id, ctx=ctx, event_stream=gen, mcp_configs=mcp_configs,
             handle=handle, ready=ready, turn_id=turn_id, cursor=cursor, admitted=sess,
             discovery=partial(persistent.discover, turn_id, record_discovery_usage)
-            if not delegated_session and user_prefs.get("memory_enabled", True) and user_prefs.get("memory_auto_suggest", False) else None,
+            if not delegated_session and user_prefs.get("memory_enabled", False) and user_prefs.get("memory_auto_suggest", False) else None,
             title_polish=polish_title if initial_request and self._settings.session_title_polish else None,
         )
 

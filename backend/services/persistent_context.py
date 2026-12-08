@@ -37,7 +37,7 @@ async def confirmed_context(
     db: AsyncSession, owner_id: uuid.UUID, project_id: uuid.UUID,
 ) -> list[ManagedContext]:
     owner = await db.get(User, owner_id)
-    if owner is None or not (owner.preferences_json or {}).get("memory_enabled", True):
+    if owner is None or not (owner.preferences_json or {}).get("memory_enabled", False):
         return []
     return [
         ManagedContext("memory", str(row.id), row.content, row.version, row.scope)
@@ -158,7 +158,7 @@ class SessionPersistentContext:
         async with self.db() as db:
             owner = await db.get(User, self.owner_id)
             prefs = (owner.preferences_json or {}) if owner else {}
-            if not prefs.get("memory_enabled", True) or not prefs.get("memory_auto_suggest", False):
+            if not prefs.get("memory_enabled", False) or not prefs.get("memory_auto_suggest", False):
                 return
             if not await proposal_slot_available(db, self.owner_id, self.session_id, turn_id):
                 return

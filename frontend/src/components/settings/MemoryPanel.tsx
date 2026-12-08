@@ -53,7 +53,7 @@ export function MemoryProposalCard({
   passive?: boolean;
   onResolved?: () => void;
 }) {
-  const enabled = useAuthStore((s) => s.user?.preferences?.memory_enabled ?? true);
+  const enabled = useAuthStore((s) => s.user?.preferences?.memory_enabled ?? false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const card = useRef<HTMLElement>(null);
@@ -195,7 +195,7 @@ export function MemoryPanel({ memory }: { memory: MemoryState }) {
   const prefs = useAuthStore((s) => s.user?.preferences);
   const updateSettings = useAuthStore((s) => s.updateSettings);
   const showToast = useUiStore((s) => s.showToast);
-  const enabled = prefs?.memory_enabled ?? true;
+  const enabled = prefs?.memory_enabled ?? false;
   const autoSuggest = prefs?.memory_auto_suggest ?? false;
   const toggle = async (key: 'memory_enabled' | 'memory_auto_suggest', value: boolean) => {
     setSaving(true);

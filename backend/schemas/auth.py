@@ -36,7 +36,7 @@ class UserPreferencesOut(BaseModel):
     auto_approve_writes: bool = True
     auto_approve_exec: bool = False
     auto_compact: bool = True
-    memory_enabled: bool = True
+    memory_enabled: bool = False
     memory_auto_suggest: bool = False
     max_steps: int | None = Field(default=None, gt=0, strict=True)
     searxng_url: str | None = None

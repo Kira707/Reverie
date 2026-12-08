@@ -91,7 +91,7 @@ async def propose(
         return "blocked_by_policy"
     owner = await _lock_owner(db, owner_id)
     prefs = owner.preferences_json or {}
-    if not prefs.get("memory_enabled", True) or (origin == "background" and not prefs.get("memory_auto_suggest", False)):
+    if not prefs.get("memory_enabled", False) or (origin == "background" and not prefs.get("memory_auto_suggest", False)):
         return "disabled"
     await _owned_project(db, owner_id, project_id)
     scoped_project = project_id if scope == "project" else None
@@ -132,7 +132,7 @@ async def review_proposal(db: AsyncSession, owner_id: uuid.UUID, proposal_id: uu
     if row.status != "pending" or row.content is None:
         raise ConflictError("This proposal has already been reviewed")
     if action == "remember":
-        if not (owner.preferences_json or {}).get("memory_enabled", True):
+        if not (owner.preferences_json or {}).get("memory_enabled", False):
             raise ConflictError("Enable memory before remembering a proposal")
         if not safe_memory(row.content):
             raise ValidationError("This memory cannot be saved")
