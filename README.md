@@ -1,295 +1,382 @@
 <div align="center">
+  <img src="assets/reverie-logo.svg" alt="Reverie" width="210" />
 
-# Reverie
+  <h3>围绕项目工作区构建的通用 AI Agent 协作工作台</h3>
 
-**简体中文** | [English](./README.en.md)
+  <p>
+    在持续存在的文件与执行环境中，与 Agent 共同完成代码开发、资料研读、数据分析与多步工程任务。<br />
+    执行过程透明可查，关键决策由人把关。
+  </p>
 
-**面向真实研究与工程任务的白盒事件溯源通用 Agent 工作台**
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-4b5563?style=flat-square" alt="MIT License" /></a>
+    <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square" alt="Python 3.12+" />
+    <img src="https://img.shields.io/badge/React-19%20%C2%B7%20TypeScript-0f172a?style=flat-square" alt="React 19 · TypeScript" />
+  </p>
 
-事件溯源回放 · 缓存稳定投影 · 无网沙箱执行 · 混合检索引用 · 可控自治模式
+  <p>
+    <strong>简体中文</strong> · <a href="README.en.md">English</a>
+  </p>
 
-[核心特性](#核心亮点) · [系统架构](#核心工作流与系统架构) · [实测基准](#可靠性与实测基准) · [快速开始](#快速开始) · [工程细节](#技术实现细节)
-
-![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
-![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=111827)
-![FastAPI](https://img.shields.io/badge/FastAPI-Async-009688?style=flat-square&logo=fastapi&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2B%20pgvector-336791?style=flat-square&logo=postgresql&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-4CC61E?style=flat-square)
-![Runtime Gates](https://img.shields.io/badge/Gates-20%20Checks%20%2B%2037%20Tests-3B82F6?style=flat-square)
-
-<!-- TODO: 后续可将实机主界面截图（深浅双主题工作台 / Prompt 积木检查器 / 评测看板）放至 docs/assets/ 后取消下方注释启用 -->
-<!--
-<img src="./docs/assets/reverie-workbench-hero.png" alt="Reverie Workbench" width="100%" />
-<sub>Reverie 三栏光学工作台：对话流原位 Diff、水平上下文水位条、Prompt 积木与事件溯源检查器</sub>
--->
-
+  <p>
+    <a href="#overview">✨ 产品概述</a> ·
+    <a href="#features">🧩 核心功能</a> ·
+    <a href="#quickstart">🚀 快速开始</a> ·
+    <a href="#architecture">🏗️ 系统架构</a> ·
+    <a href="#engineering">💡 工程设计</a> ·
+    <a href="#deployment">🐳 部署与配置</a>
+  </p>
 </div>
 
----
+<br />
 
-## 核心亮点
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/home-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/home-light.png" />
+    <img src="assets/home-light.png" alt="Reverie 工作台主界面" width="100%" />
+  </picture>
+</p>
 
-- **全链路白盒可检视**：每一次提问、工具调用、上下文压缩与动态注入都以不可变事件落盘，随时在右侧检查器查看发给模型的真实分段 Prompt 积木、缓存前缀命中比例与精确费用。
-- **分支探索与无损回溯**：在任意稳态助手回复节点一键 Fork 派生平行分支对比方案，或一键撤回上轮提问重新改写；历史轨迹永不物理篡改，断网刷新通过 `after_seq` 自动无缺口续接。
-- **双层文档检索开箱即用**：上传 PDF/DOCX 后在独立进程池自动转为结构化 Markdown，无需等待向量化即可用 `glob` + `grep` + 分页 `read` 精读核验；按需开启 Hybrid RAG（`pgvector` + `tsvector` RRF + Rerank），点击正文 `[ref:chunk_id]` 药丸即可定位高亮原文行段。
-- **Plan / Goal 可控自治与人工审批**：支持 **Standard**（即时交互）、**Plan**（先只读探索、提交方案批准后再解锁写/执行）与 **Goal**（绑定验收条件与步数/费用/连错三重硬熔断的自治循环）；高危命令与代码执行经 HITL 审批卡确认后继续。
-- **隔离沙箱执行与原位预览**：Python 科研制图与命令行运行在默认断网、只读根文件系统、受资源配额约束的常驻 `sandbox-worker` 容器内，生成的 PNG/SVG 图表、CSV 表格与文件修改 Unified Diff 直接在工作台内原位检视。
-- **热插拔技能、预设与 MCP 生态**：免重启热扫描 `SKILL.md` 技能包（支持按需加载与尾部自动注入，带行号级异常诊断），同构支持角色卡 V2、提示词预设、世界书与标准 MCP Server 工具挂载。
-- **经实测验证的长会话流畅度与纵深防线**：长对话高频流式吐字保持主线程丝滑流畅、空闲态零 GPU/CPU 消耗，静态前缀锁定大幅降低长程调用成本；内置 20 项自动化运行时与安全门禁，覆盖路径收敛、防 DNS Rebinding SSRF、CSRF 与 BYOK 密文隔离。
-
----
-
-## 核心工作流与系统架构
-
-Reverie 将「Agent 运行时」与「Web 交互网关」彻底解耦：**`reverie_runtime`** 是零 Web、零 ORM 依赖的纯 Python 事件溯源内核，既驱动线上多租户工作台，也直接驱动离线基准评测与自动化验收门禁。
-
-常见使用路径：
-1. **文献与代码深度研究**：上传资料 → 自动伴生解析至 `.parsed/` → Agent 自主多轮检索核对或调用 `kb_search` 输出带原文行号锚点的结论。
-2. **计划先行与自动化分析**：切换至 `Plan` 模式审查方案 → 批准解锁后在无网沙箱运行 `run_python` 生成统计表与图表 → 在右侧工作区预览并打包导出。
-3. **长任务自治与成本控制**：切换至 `Goal` 模式设定目标预算 → 实时观察吸顶熔断条与底部水平上下文水位条 → 超水位自动分级压缩或手动附带 `keep_hint` 压缩。
-
-```mermaid
-flowchart TD
-    subgraph L1["第一层：前端光学工作台 (frontend/)"]
-        UI["React 19 + TypeScript · 三栏工作台 · 原位 Diff · 白盒 Inspector · 评测看板"]
-    end
-
-    subgraph L2["第二层：异步网关与业务编排 (backend/{routers,services})"]
-        GW["FastAPI REST / SSE 网关 · 独立后台 TurnManager · 认证与额度结算 · ProcessPool 解析 · Hybrid RAG"]
-    end
-
-    subgraph L3["第三层：Reverie 独立运行时内核 (backend/reverie_runtime/ · 零 Web/ORM 依赖)"]
-        RT["RuntimeContext · ReAct 异步引擎 · 不可变 EventStore · 唯一投影 derive_messages() · HookBus · ToolRegistry · 零 SDK 流式 LLM"]
-    end
-
-    subgraph L4["第四层：隔离执行与基础设施层"]
-        SBX["常驻无网 sandbox-worker (Unix Socket · network_mode: none · setrlimit)"]
-        INFRA[("PostgreSQL 16 (pgvector) · Redis 7 · 受限项目工作区")]
-    end
-
-    L1 -->|"HTTPS JSON / SSE (after_seq)"| L2
-    L2 --> L3
-    L3 -->|"Protocol 抽象接缝"| SBX
-    L2 --> INFRA
-    L3 -.->|"离线直驱"| EVAL["离线消融评测 (eval/) & 门禁 (tools/)"]
-```
-
-- **前端层（`frontend/`）**：纯函数事件投影器 `eventProjector`、单帧 `rAF` 合并器 `streamBatcher` 与基于原生 `CSS.highlights` 的零 DOM 节点流式淡入，确保长会话高刷不卡顿。
-- **网关层（`backend/{routers,services,models,schemas}`）**：将 Agent 回合托管于独立后台 `asyncio.Task`，客户端断线不影响服务端推进；负责多租户隔离、邀请码与 BYOK 密钥加密、文档伴生解析与混合检索。
-- **独立内核（`backend/reverie_runtime/`）**：系统核心，经 AST 门禁强制保证零 `fastapi`/`sqlalchemy`/`redis` 导入；`derive_messages()` 是全仓唯一允许构造 LLM `messages` 的纯函数。
-- **执行与存储层（`sandbox_worker/` + Postgres + Redis）**：代码执行彻底隔离在无网常驻容器内，后端容器不挂载宿主机 `docker.sock`。
+<p align="center">
+  <sub>Reverie 三栏协作工作台：左侧管理项目与会话，中央承载推理与任务流，右侧通过多标签面板检视文件、扩展与请求上下文。</sub>
+</p>
 
 ---
 
-## 可靠性与实测基准
+<a id="overview"></a>
+## ✨ 产品概述
 
-### 1. 长会话高频流式渲染压测（Playwright + Headless Chromium）
+借助大模型处理真实的开发、调研与数据分析任务时，常见工具往往落在两个极端：传统的对话界面缺乏持续存在的文件目录与代码执行环境，多轮追问后上下文变成难以核实的黑盒；而强调“全自动代办”的代理工具又容易在缺少过程约束的情况下连续修改文件、偏离原始意图，或是在结果尚未得到验证时提前收尾。
 
-为验证长自治任务与高频吐字下的前端流畅度，仓库内置 [`tools/perf_browser_check.py`](./tools/perf_browser_check.py) 自动化压测门禁：向工作台一次性注入 **500 条历史事件**，再在 1 秒内突发灌入 **4,000 个高频 `assistant/chunk` SSE 帧**，实机测得结果如下：
+Reverie 是一个支持自托管的 Web 端 AI Agent 协作工作台。它将**持久化的项目工作区**、**匹配任务复杂度的协作模式**与**按需展开的运行检查视图**整合在同一套界面中：
 
-| 压测维度 | 实测结果 | 目标阈值 | 结论 |
-| :--- | :--- | :--- | :--- |
-| 历史事件窗口裁剪 | 500 条历史事件，可见轮次稳定收敛至 `40` 轮 | `<= 60` 轮有界窗口 | 通过 |
-| 4,000 帧突发注入耗时 | `775.46 ms` 内完成全部 4,000 帧处理 | 无丢帧、无页面异常 | 通过 |
-| 对话区 DOM 节点增量 | 注入前 `1,507` → 峰值 `1,709`（净增 `+202`） | 拒绝 `O(N)` 线性节点膨胀 | 通过 |
-| 主线程 `rAF` 最大帧间隔 | **P95 `27.8 ms`** / **峰值 `61.1 ms`** | `< 200 ms` | 通过 |
-| `CSS.highlights` 流式淡入 | 活跃 Range 峰值 `18`（流结束立即归 `0`） | `<= 32` | 通过 |
-| 空闲态稳定性（600 ms 观测） | **`0` DOM 变更 · `0` 活跃 Range · `0` 报错** | 严格 `0fps` 空闲 | 通过 |
-
-### 2. 多跳检索单变量消融实测（60 题 `BrowseComp-Plus` 困难子集）
-
-为验证长程多步工具调用下的 Prefix Cache 命中稳定性与检索策略表现，我们在 `RuntimeMode.DETERMINISTIC`（零中途压缩、静态时间锁、锁定 `EnvStamp` 指纹）下，使用 `deepseek-v4.1-flash`（官方闲时定价：缓存命中 `¥0.02/1M`、未命中 `¥1.00/1M`、输出 `¥4.00/1M`）在 **60 题多证据困难子集 + 1,800 篇冻结语料** 上执行了 **G1（`glob + grep + read`）vs G2（`glob + grep + kb_search + read`）** 配对消融实验（10,000 次 Paired Bootstrap 95% CI）：
-
-| 评测指标 | G1（自主文件检索） | G2（+ 离线混合检索 `kb_search`） | 差值（G2 − G1）与 95% CI |
-| :--- | :---: | :---: | :--- |
-| **Prefix Cache 命中率** | **83.8%** | **84.3%** | 10+ 步长轨迹稳定保持 >83% 缓存命中 |
-| **Gold Doc 召回率** | 86.7% `[78.3%, 95.0%]` | **91.7%** `[83.3%, 98.3%]` | **+5.0%** `[-5.0%, +15.0%]`（`p=0.404`） |
-| **答题准确率（Judge, T=0）** | **40.0%** `[28.3%, 53.3%]` | 38.3% `[26.7%, 51.7%]` | -1.7% `[-13.3%, +10.0%]`（`p=0.884`） |
-| **单题平均步数 / Tokens** | 10.70 步 / 100.8K | 10.78 步 / 103.7K | +0.08 步（单题预算上限 12 步） |
-| **单题净成本 / 60 题总计** | ¥0.061 / ¥3.65 (`$0.51`) | ¥0.070 / ¥4.19 (`$0.58`) | 缓存抵扣后双臂合计仅 ¥7.84 (`$1.09`) |
-| **错题归因（未召回 / 推理错 / 步数耗尽）** | `0` / `1` / `35` | `0` / **`0`** / `37` | `g2_win=6`、`g2_loss=7`、`both_ok=17` |
-
-> **客观边界说明**：本组离线消融使用无外部 API 依赖的本地哈希向量 + 倒排 BM25 混合检索器与 `max_steps=12` 硬上限。结果表明：① Reverie 的静态前缀冻结机制在单题 10 万+ Tokens 长链路中稳定兑现 **84% 级别缓存命中率**，使 60 题重度评测总花费控制在 ¥8 以内；② G1 自主检索默认即可达到 86.7% 黄金证据召回，叠加 G2 进一步提升至 91.7% 且消除已召回推理错；③ 当前准确率主要受限于 12 步预算耗尽（>97% 错题为 `step_exhausted`），实际自部署时配置云端语义 Embedding + Cross-Encoder Rerank 并适当放宽复杂任务步数上限可进一步释放 G2 增益。
+- 🗂️ **工作区是一等上下文，而非临时附件**：每个项目拥有独立的文件目录、解析后的参考文档、多轮会话与技能配置。Agent 直接在工作区内检索资料、编辑代码、运行脚本；产出的代码变更、图表或分析报告在同一界面内即可预览、编辑并继续迭代，省去在聊天窗口与本地目录之间反复搬运文本的成本。
+- 🧭 **自主程度随任务确定性切换**：探索性问答与局部调整保持直接的对话节奏；涉及多模块改动时，先通过只读调研对齐方案再落盘修改；当目标与验证标准已经明确时，再将任务交由 Agent 在预算边界内持续推进并凭执行证据完成交付。
+- 🔍 **日常界面保持专注，底层细节按需可查**：主画布默认聚焦于思考脉络、代码变更与协作决策，不向用户倾倒底层系统日志；当需要确认模型本轮实际读取了哪些工作区规范、调用了哪些工具、命中了多少缓存，或某条结论对应文档的哪一页时，右侧工作区面板随时提供可核对的原始依据。
 
 ---
 
-<a id="技术实现细节"></a>
-<details>
-<summary><strong>技术实现细节：reverie_runtime 机制、纵深安全防线与评测说明（点击展开）</strong></summary>
+<a id="features"></a>
+## 🧩 核心功能
 
-### 1. `reverie_runtime` 核心运行机制
-- **Write-Ahead Yield 与事件词表（`events.py` / `loop/runner.py`）**：定义 5 大类 18 种不可变 `SessionEvent(seq, type, time_ms, data)`；所有事件严格先持久化至 `EventStore` 再 `yield` 推送 SSE，`assistant/chunk` 按 32 字符或 150ms 攒批落盘；`user/message` 预留 `is_synthetic` 标记合成续跑消息，`tool/result` 将 `ui_diff` 与 `citations[]` 与模型可见 `content` 严格隔离。
-- **唯一确定性投影器（`session/projection.py::derive_messages`）**：
-  1. 扫描 `turn/rolled_back` 剔除 `[target_user_seq, rollback.seq]` 闭区间（不删原事件）；
-  2. 定位最新 `compaction/summary` 的 `covers_to_seq` 与 `pruned_calls`；
-  3. 冻结最新 `config/snapshot` 作为 `messages[0]` 静态 `system` 前缀，并按文件名固定排序加载 `data/tools/*.json` 保障 Prefix Cache 字节级稳定；
-  4. 顺序重放剩余事件，`context/injected` 严守尾部邻近追加；对缺失 `tool/result` 的中断调用自动补齐占位符 `"[未完成：调用已中断]"` 防止上游 API 400 报错。
-- **三级上下文压缩（`session/compaction.py` + `loop/hooks.py`）**：
-  - **L3 瞬时外置**：`POST_TOOL` 钩子自动将单次 >8KB 工具输出转存 `.artifacts/tool_{call_id}.txt`，上下文仅留 1KB 预览；
-  - **L1 零成本折叠**：被动撞 80% 窗口水位且预估净收益 ≥ 800 tokens 时，优先折叠早期长 `tool/result` 写入 `pruned_calls`；
-  - **L2 滚动摘要**：仍超限或手动 `/compact`（支持 `keep_hint`）时，在倒数第 2 条 `user/message` 前的安全边界生成结构化摘要（`RuntimeMode.DETERMINISTIC` 强制禁用中途自动压缩）。
-- **零 SDK 流式推理与容错（`llm/openai_compatible.py` + `tools/registry.py`）**：
-  - 直连 `httpx.AsyncClient` 流式 `/chat/completions`，`ToolCallAccumulator` 增量聚合分片并兜底确定性 `call_{n}`；
-  - `ParameterResolver` 依据 `model_profiles.json` 自动重命名/清洗冲突参数（如 `max_tokens → max_completion_tokens`）；
-  - `parse_arguments()` 支持未转义换行 `strict=False` 容错，并精准识别 `max_tokens` 末尾截断引导模型拆分为小段 `write` + `edit`；
-  - 思考模型 `finish_reason == "length"` 且正文为空时显式抛出 `LLMError` 告警。
+### 🎛️ 1. 匹配任务确定性的三种协作模式
 
-### 2. 纵深安全防线（经 `tools/security_check.py` 机械化校验）
-| 防线层级 | 实现模块 | 核心约束与不变量 |
-| :--- | :--- | :--- |
-| **生产强配置门禁** | `backend/core/config.py` | `REVERIE_ENV=prod` 强制拒绝默认/弱 JWT 密钥、默认 BYOK 主密钥、`cookie_secure=false` 与 `sandbox_mode=local` |
-| **鉴权与 CSRF 防御** | `core/security.py` / `main.py` | Argon2 密码哈希、`HttpOnly` JWT Cookie、全写接口双提交 CSRF Header `hmac.compare_digest` 校验 |
-| **BYOK 密文隔离** | `core/security.py` / `quota_service.py` | `AES-256-GCM` 随机 12B Nonce + 绑定 `user_id` 的 AAD 认证加密，API 仅回显脱敏尾号 |
-| **路径收敛沙箱** | `sandbox/workspace.py::contained_path` | 拦截 NUL 字节、POSIX/Windows/UNC 绝对路径、`..` 穿越及逐级越界软链接 |
-| **防 DNS Rebinding SSRF** | `tools/builtin/web.py` | 自定义 `SSRFSafeAsyncHTTPTransport` 解析校验全部 A/AAAA 记录（拒绝回环/私网/链路本地/`169.254.169.254`/IPv4-mapped IPv6），直连校验通过的 IP 并保留 `Host`/SNI，禁用自动跳转并手工逐跳复验 ≤ 3 跳 |
-| **无网代码执行沙箱** | `sandbox_worker/daemon.py` / `deploy/docker-compose.yml` | 独立常驻容器 `network_mode: none`、`read_only: true`、`cap_drop: [ALL]`、`mem_limit: 512m`、`pids_limit: 64`、`Semaphore(2)`、直调 `execve` 禁裸壳管道、`setrlimit` 与超时 `killpg(SIGKILL)` 回收；后端容器零 `docker.sock` 挂载 |
+输入栏支持通过 `+` 菜单或斜杠命令（`/plan`、`/goal`）按任务性质切换协作方式，同一会话也可在不同阶段平滑衔接到下一模式：
 
-### 3. 压测与消融复现口径及 Canary 合规说明
-- **浏览器压测复现**：构建前端 `cd frontend && npm run build` 后执行 `python tools/perf_browser_check.py`（环境：Windows 11 + Headless Chrome via Playwright，注入 500 历史事件 + 4,000 chunk）。
-- **BrowseComp-Plus 评测复现与 Canary 合规**：遵循官方 `BENCHMARK DATA SHOULD NEVER APPEAR AS PLAIN TEXT ONLINE` 政策，解密后的 BrowseComp-Plus 语料（`var/eval/browsecomp_plus_subset/`）与含明文题面的完整轨迹（`var/eval/runs/browsecomp-plus-60/`）均位于 `.gitignore` 忽略目录下；Git 仓库仅保留零明文的脱敏汇总报告 [`eval/fixtures/runs/browsecomp-plus-60-redacted/summary.json`](./eval/fixtures/runs/browsecomp-plus-60-redacted/summary.json) 与完全原创的 4 题合成学术检索评测及轨迹 [`eval/fixtures/runs/synthetic-deepseek-v41-flash/`](./eval/fixtures/runs/synthetic-deepseek-v41-flash/summary.json) 供克隆即用。
+- 💬 **标准模式（Standard）**：默认的交互式协作模式，适合代码检索、资料问答、问题排查与即时文件修改。
+- 📝 **计划模式（Plan）**：适合需求边界尚待收敛、或改动涉及多个模块的任务。在方案获得确认前，Agent 仅通过只读检索梳理工作区现状，不会直接修改文件或运行外部命令，而是先提交包含实施步骤与潜在风险的方案卡片。用户补充修改意见或批准方案后，系统才解锁写入与执行操作，并在对话流内配合任务清单逐步展示推进进度。
 
-</details>
+<p align="center">
+  <img src="assets/plan-mode.png" alt="Reverie 计划模式与任务清单追踪" width="100%" />
+</p>
+<p align="center">
+  <sub>计划模式执行视图：方案获批后解锁编辑与测试工具，并通过轮次内的任务清单追踪分步完成状态。</sub>
+</p>
+
+- 🎯 **目标模式（Goal）**：面向验收标准明确的长链路任务，例如按规格实现功能模块并通过测试套件、或完成多源数据核对脚本。用户可按需设定最大执行步数与费用预算上限，运行时同时内置连续错误熔断保护；执行期间，若模型在尚未完成验证时提前停下，系统会自动注入核验提示驱动其继续检查，直至提交绑定具体执行事件的完成总结，或在触及预算与熔断边界时安全停机。
+
+<p align="center">
+  <img src="assets/goal-mode.png" alt="Reverie 目标模式执行完成总结" width="100%" />
+</p>
+<p align="center">
+  <sub>目标模式完成视图：汇总文件修改统计、运行指标与关联到具体工具调用事件的核验记录。</sub>
+</p>
+
+### 🖥️ 2. 一体化的三栏工作区与多标签面板
+
+工作台围绕人机协作中的高频检视动作组织空间布局，减少跨工具切换带来的注意力中断：
+
+- **多项目与会话状态管理**：左栏按项目组织会话列表，实时指示后台运行、等待确认与未读完成状态，支持置顶、重命名与一键复制会话，并可通过左上角搜索或 `Ctrl/Cmd + K` 跨项目全文检索会话标题与对话内容；当任务委派子代理执行独立子任务时，可从工具卡片直接切入子会话查看完整推理过程，再由顶栏一键返回父会话。
+- **原位变更审阅与原文引用跳转**：Agent 新建或修改工作区文件时，对话流内的工具卡片直接渲染 Unified Diff 以便逐行审阅；回答中引用的项目文档段落会渲染为可点击的引用标签，点击即可在右侧面板打开对应文件并定位到目标行段或页码。
+- **按项目隔离的动态右侧标签栏**：右侧面板支持同时打开多个标签页、拖拽调整顺序或全屏展开，且不同项目的标签页状态彼此独立。面板整合了三类核心视图：
+  - 📁 **工作区文件**：分栏文件树与多格式预览编辑器，支持代码行号高亮与在线编辑保存、Markdown 源码与渲染切换、PDF 原文与解析文本双栏对照阅读、CSV 数据表格检视以及受限沙盒内的 HTML 预览。
+  - 🧩 **技能与扩展**：统一管理全局与项目级技能、外部 MCP 服务连接，以及系统提示词预设、角色与世界书条目。
+  - 🔎 **请求明细**：按对话轮次查看实际发往模型的上下文分段、当轮可用工具快照、各区块缓存命中情况与单轮 Token 开销。
+
+### 🛡️ 3. 渐进式权限把关与会话过程控制
+
+赋予 Agent 文件读写与命令执行能力的同时，Reverie 通过分级审批与实时干预机制把关键控制权留在用户手中：
+
+- **三档执行审批策略**：输入栏底部可随时切换**需要确认**、**自动审批**与**完全访问**。默认的「自动审批」档位会自动放行工作区内的文件编辑、只读查看与常用测试命令，保持开发与调研节奏；当遇到未分类的外部命令，或 Agent 尝试修改工作区规则文件（`REVERIE.md`、`AGENTS.md`、`CLAUDE.md`）时，回合会立即挂起并弹出审批卡片，完整展示待执行命令或目标路径。
+- **运行中澄清与协作式中断**：遇到需求歧义时，Agent 可主动发出结构化提问卡片等待用户确认后再继续；长任务运行期间，用户也可随时点击停止按钮触发协作式中断，正在执行的工具与子代理任务会同步停止。
+- **上下文占用查看与手动压缩**：点击输入栏右下角的上下文百分比圆环，可随时查看当前上下文占用、缓存命中率与配额使用情况，并在需要时手动触发上下文压缩或打开当轮请求明细。
+
+### 🔌 4. 开放的模型接入、文档理解与扩展体系
+
+- **多协议自定义模型服务（BYOK）**：支持在设置面板接入遵循 OpenAI 或 Anthropic 接口协议的模型服务商，支持自动拉取可用模型列表、按模型单独覆盖上下文窗口与输出上限，并为支持深度思考的模型提供推理强度调节。用户配置的 API Key 经对称加密后落库保存，前端仅回显脱敏尾号。
+- **即传即用的文档解析与按需知识库**：上传至项目的 PDF 与 DOCX 文档会在后台自动转换为带页码标记的结构化 Markdown，Agent 无需等待向量索引构建即可通过文件名检索、正则搜索与按行精读查阅原文；当项目资料体量较大时，可按需开启混合语义知识库，结合向量召回、全文检索与重排模型获取带页码引用的相关片段。
+- **Skills 与 MCP 工具扩展**：内置多类面向代码审计、数据分析与文献研读的技能包，同时自动识别工作区 `.agents/skills/` 或 `.reverie/skills/` 目录下的项目技能，支持按需调用或按关键词自动激活；外部工具可通过 `stdio`、`SSE` 或 `Streamable HTTP` 协议以标准 MCP 服务挂载，并统一接受系统的权限审批约束。
+- **可选的审批式长期记忆**：提供默认关闭、按需启用的长期记忆功能。每条记忆提议均需经用户确认后才会生效，支持按用户级或项目级随时编辑、暂停与移除，避免隐式记忆污染后续会话。
 
 ---
 
-## 快速开始
+## 🎯 使用场景
 
-### 方式一：Docker Compose 一键部署（推荐自托管，适配 2C4G 主机）
+以下示例展示 Reverie 在几类常见开发、分析与知识工作中的典型协作方式：
 
-1. **构建前端静态产物并准备环境变量**
-   ```bash
-   git clone https://github.com/Kira707/Reverie.git
-   cd Reverie
+### 🛠️ 接手陌生代码库并落地跨文件改动
 
-   # 构建前端静态资源供 Nginx 托管
-   cd frontend && npm ci && npm run build && cd ..
+拉下一份不熟悉的开源项目或历史业务仓库后，需要弄清核心调用链并完成一项跨模块改造或缺陷修复。将代码放入项目工作区后，可先在计划模式下让 Agent 自主梳理目录结构与关键依赖，输出改动范围与潜在影响评估；确认方案边界后再放行编辑，通过对话流中的逐行 Diff 审阅每处修改，并由 Agent 直接运行测试套件验证结果。
 
-   # 生成生产环境配置
-   cp .env.example .env
-   ```
+### 📊 原始数据清洗、异常核对与图表生成
 
-2. **编辑 `.env` 填入必填强密钥与模型接口**
-   ```dotenv
-   # 生成 32 字节强随机密钥（示例：openssl rand -hex 32）
-   REVERIE_JWT_SECRET=<至少 32 位随机字符>
-   REVERIE_BYOK_MASTER_KEY=<64 位十六进制 32 字节主密钥>
-   POSTGRES_PASSWORD=<强数据库密码>
-   REVERIE_DATABASE_URL=postgresql+asyncpg://reverie:<强数据库密码>@postgres:5432/reverie
+手头有若干份格式不统一的 CSV 台账、实验记录或日志导出文件，希望快速排查异常数据并整理成汇报材料。将原始文件上传至项目后，可让 Agent 在沙箱中编写并执行 Python 脚本完成字段对齐、统计汇总与异常标记；生成的清洗结果、数据表格或可视化图表可以直接在右侧工作区预览核对，发现统计口径需要调整时随时迭代脚本重新产出。
 
-   # 兼容任意 OpenAI 协议端点（火山方舟 / DeepSeek / OpenAI / 本地 vLLM 等）
-   REVERIE_DEFAULT_LLM_BASE_URL=https://ark.cn-beijing.volces.com/api/coding/v3
-   REVERIE_DEFAULT_LLM_API_KEY=<可选平台试用 Key；留空则要求用户配置个人 BYOK>
-   REVERIE_DEFAULT_LLM_MODEL=deepseek-v4.1-flash
-   ```
-   > 将 TLS 证书（`fullchain.pem` / `privkey.pem`）放至 `deploy/certs/` 后启动生产编排；若仅内网 HTTP 测试，可注释 `deploy/nginx.conf` 中的 443 块并在 `.env` 中将 `REVERIE_COOKIE_SECURE` 设为 `false`。
+### 📚 技术选型评估与带出处的深度写作
 
-3. **启动整套 5 容器栈**（`nginx` + `backend` + 无网 `sandbox-worker` + `postgres/pgvector` + `redis`）
-   ```bash
-   docker compose -f deploy/docker-compose.yml up -d --build
-   ```
+撰写技术选型方案、竞品对比或专题综述时，往往需要同时综合多份本地规范文档、PDF 论文与最新的公开网页资料。将本地文档上传至同一项目并结合联网检索后，Agent 会交叉比对不同来源的观点、限制条件与数据口径并整理出结构化草稿；审稿时点击正文中的引用标记即可在右侧对照 PDF 原页核实细节，并直接在工作区在线编辑定稿。
 
-### 方式二：本地源码启动（推荐二次开发）
+### 🔁 将重复性规范沉淀为可复用的项目工作流
 
-前置依赖：Python 3.12+、Node.js 20+、`ripgrep`（可选，缺失时自动降级纯 Python 扫描），以及本地 PostgreSQL 16 (`pgvector`) 与 Redis 7（或在测试环境使用 SQLite + 内存协调器）。
+日常工作中存在大量遵循固定标准的重复任务，例如按团队检查清单做代码审查、按既定格式整理排查记录，或联动外部服务查询业务状态。通过在工作区配置规则文件与自定义技能，并借助 MCP 接入外部工具源，Agent 每次进入该项目都会按约定标准推进流程，同时在涉及敏感变更或外部命令时暂停等待人工确认，在复用效率与操作可控之间取得平衡。
+
+---
+
+<a id="quickstart"></a>
+## 🚀 快速开始
+
+Reverie 提供了零外部服务依赖的本地启动脚本，使用 SQLite 与进程内协调器替代外部数据库与缓存服务，无需预装 Docker、PostgreSQL 或 Redis 即可在本地完整运行工作台。容器化生产部署方式参见后文[部署与配置](#deployment)。
+
+### 环境要求
+
+- **Python** `3.12` 或更高版本
+- **Node.js** `20` 或更高版本（含 `npm`）
+- **可选命令行工具**：建议安装 [`ripgrep`](https://github.com/BurntSushi/ripgrep)（`rg`）以加速大型工作区的全文代码搜索；未安装时系统会自动回退至内置的 Python 搜索实现
+
+### 1. 安装依赖
+
+克隆仓库并在根目录下创建虚拟环境、安装前后端依赖：
 
 ```bash
-# 1. 安装后端依赖
-python -m venv .venv
-source .venv/bin/activate   # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+git clone https://github.com/Kira707/Reverie.git
+cd Reverie
+
+# 创建并激活 Python 虚拟环境（macOS / Linux）
+python3 -m venv .venv
+source .venv/bin/activate
+
+# Windows PowerShell 请改用：
+# python -m venv .venv
+# .\.venv\Scripts\Activate.ps1
+
+# 安装后端与本地开发依赖
 pip install -r backend/requirements-dev.txt
 
-# 2. 启动后端 API（dev 环境自动回退至受限本地沙箱 LocalRestrictedSandbox）
-uvicorn backend.main:app --reload --port 8000
-
-# 3. 另开终端启动前端开发服务
-cd frontend
-npm ci
-npm run dev
+# 安装前端依赖
+npm --prefix frontend install
 ```
 
-### 部署后自检与常见问题
+### 2. 启动本地工作台
 
-- **健康检查与工程门禁自检**：
-  ```bash
-  curl -fsS http://127.0.0.1:8000/api/health   # 期望返回 {"status":"ok","service":"reverie"}
-  python tools/runtime_check.py               # 13 项内核不变量 + 零 Web 导入 AST 审计
-  python tools/security_check.py              # 7 项配置/CSRF/BYOK/路径/SSRF/Canary 安全门禁
-  ```
-- **初始化首个管理员与邀请码**：系统采用邀请码注册准入；首次部署可在后端容器内通过一次性脚本向 `users` 写入 `role="admin"` 管理员账号及一条 `invite_codes` 记录（使用 `backend.core.security.hash_password` 与 `hash_invite_code`），登录后即可在 `/api/admin/invite-codes` 签发更多带额度的体验邀请码，新注册用户会自动获得预置演示论文项目。
-- **SSE 流式卡顿排查**：若在反向代理前再套一层 CDN 或负载均衡，请务必保持 `proxy_buffering off` 与长超时设置，否则 SSE 帧会被缓冲合并。
-- **沙箱报错提示**：`REVERIE_ENV=prod` 下强制要求连接无网 `sandbox-worker`，若 `REVERIE_SANDBOX_MODE=local` 会主动拒绝启动以防越权。
+在已激活虚拟环境的项目根目录下执行：
+
+```bash
+python tools/dev_local.py --open
+```
+
+脚本会依次启动本地后端（默认 `http://127.0.0.1:8000`）与前端开发服务器（默认 `http://127.0.0.1:5173`），就绪后自动在浏览器打开工作台；在终端按 `Ctrl+C` 可同时停止前后端服务。本地数据与项目工作区默认存放在 `var/dev.sqlite` 与 `var/dev-workspaces/`，如需清空重置本地环境可附加 `--reset` 参数。
+
+### 3. 注册账号并配置模型
+
+1. **创建首个管理员账号**：在登录页切换至「注册」标签页填写用户名、邮箱与密码。本地开发模式下，首个注册账号无需邀请码，将自动初始化为管理员并创建默认项目工作区。
+2. **接入模型服务**：点击工作台左下角的设置图标，进入**设置 → 模型服务**添加服务商，选择 `OpenAI 兼容` 或 `Anthropic 兼容` 协议，填入接口地址与 API Key 并勾选需要启用的模型，保存后即可开始对话。若启动前已在环境变量中设置了 `DEEPSEEK_API_KEY`，启动脚本也会自动预置默认的 DeepSeek 模型端点。
+
+> [!TIP]
+> 本地开发模式下，**第一个注册的账号无需填写邀请码**，会自动初始化为管理员并创建默认项目工作区；如需清空重置本地数据库与工作区，可运行 `python tools/dev_local.py --reset`。
 
 ---
 
-<details>
-<summary><strong>开发维护命令与仓库目录结构（点击展开）</strong></summary>
+<a id="architecture"></a>
+## 🏗️ 系统架构
 
-### 常用开发、测试与评测命令
+Reverie 按职责划分为四个单向依赖的层次，核心架构原则是**将 Agent 运行时内核与 Web 应用框架解耦**：
 
-```bash
-# 后端全量测试与门禁
-python tools/runtime_check.py
-python tools/security_check.py
-pytest -v
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.png" />
+    <img src="assets/architecture-light.png" alt="Reverie 四层单向依赖系统架构" width="100%" />
+  </picture>
+</p>
 
-# 前端类型检查、单测、生产构建与 4,000 帧 Playwright 压测
-cd frontend && npm run typecheck && npm run test && npm run build && cd ..
-python tools/perf_browser_check.py
+<p align="center">
+  <sub>Reverie 四层单向依赖架构：线上工作台经 FastAPI 网关驱动内核，离线评测与自检脚本直连同一内核；外部模型、存储与无网沙箱均通过抽象协议注入。</sub>
+</p>
 
-# 离线消融评测（原创合成夹具，开箱可跑）
-python -m eval.runner \
-  --dataset-dir eval/fixtures/synthetic_academic \
-  --run-dir var/eval/runs/local-synthetic \
-  --run-id local-synthetic \
-  --model deepseek-v4.1-flash
+1. **表现与交互层（`frontend/`）**：基于 React 19 与 TypeScript 构建的三栏工作台客户端。前端以不可变会话事件流（`SessionEvent`）作为统一事实源，通过纯函数投影派生对话轮次、工具卡片、任务时间线与上下文水位状态，并结合单帧合并批处理保证高频流式输出时的界面响应。
+2. **网关与业务服务层（`backend/`）**：基于 FastAPI 构建的应用服务层，负责身份认证与邀请码配额体系、用户加密密钥管理、项目文件管理与后台文档解析、混合知识库构建，并通过独立的回合任务管理器（`TurnManager`）驱动会话执行与双通道 SSE 事件推送。
+3. **独立运行时内核（`backend/reverie_runtime/`）**：纯 Python 编写的核心 Agent 引擎，不依赖 FastAPI、HTTP 请求上下文或数据库 ORM。内核封装了不可变事件模型、确定性上下文投影（`derive_messages`）、执行主循环与生命周期钩子总线、双协议流式模型适配以及契约驱动的工具注册表，同时支持线上交互（`LIVE`）与锁定环境指纹的确定性离线评测（`DETERMINISTIC`）两种运行态。
+4. **能力适配与基础设施层**：内核仅通过 `protocols.py` 定义的抽象接口（`EventStore`、`ModelAdapter`、`Sandbox`、`KnowledgeRetriever`）与外部资源交互。生产环境下接入 PostgreSQL 16（含 `pgvector` 与全文检索）、Redis 7 以及独立部署的常驻无网沙箱容器（`sandbox_worker/`）；本地开发与自动化测试环境下则可透明切换为 SQLite / 内存事件存储与本地受限进程沙箱。
 
-# 离线消融评测（BrowseComp-Plus 60 题困难子集，自动解密并流式补齐语料至 var/eval/）
-python -m eval.build_subset --source browsecomp-plus --output-dir var/eval/browsecomp_plus_subset --num-tasks 60 --corpus-size 1800
-python -m eval.runner \
-  --dataset-dir var/eval/browsecomp_plus_subset \
-  --run-dir var/eval/runs/browsecomp-plus-60 \
-  --run-id browsecomp-plus-60 \
-  --model deepseek-v4.1-flash \
-  --api-key-var ARK_API_KEY_1,ARK_API_KEY_2,ARK_API_KEY_3 \
-  --concurrency 9 --max-steps 12 \
-  --redacted-summary-out eval/fixtures/runs/browsecomp-plus-60-redacted/summary.json
-```
-
-### 仓库核心目录结构
+### 仓库目录概览
 
 ```text
 Reverie/
 ├── backend/
-│   ├── main.py                      # FastAPI 入口、Lifespan、CSRF 中间件与领域异常映射
-│   ├── core/                        # config, database, redis, security, paths, errors
-│   ├── models/                      # 9 张核心 SQLAlchemy 2.0 ORM 表（含 pgvector & tsvector）
-│   ├── schemas/                     # 冻结 API 契约（auth, projects, sessions, kb, runtime_configs, eval）
-│   ├── services/                    # PgEventStore, TurnManager, SessionService, ProjectService, RAGService, QuotaService
-│   ├── routers/                     # REST & SSE 路由（auth, configs, projects, kb, sessions, eval）
-│   └── reverie_runtime/             # 独立零 Web/ORM 运行时内核
-│       ├── context.py, events.py, protocols.py
-│       ├── loop/                    # runner.py, hooks.py, modes.py (Standard/Plan/Goal), interrupt.py
-│       ├── session/                 # projection.py (derive_messages), compaction.py, memory_store.py
-│       ├── llm/                     # 零 SDK openai_compatible.py, profiles.py, pricing.py
-│       ├── context_engine/          # skills.py, presets.py, injector.py
-│       ├── tools/                   # registry.py, approval.py, mcp_bridge.py, builtin/{fs,sandbox_exec,rag_search,web,workflow,subagent}.py
-│       ├── sandbox/                 # workspace.py (contained_path), worker_client.py
-│       └── data/                    # prompts/, tools/*.json, skills/, model_profiles.json, command_policy.json
-├── sandbox_worker/                  # 常驻无网沙箱容器 Dockerfile 与 Unix Socket 守护进程
-├── frontend/                        # React 19 + TypeScript + Vite + Tailwind CSS 工作台与评测看板
-├── eval/                            # BrowseComp-Plus 解密子集构建器、确定性消融运行器、Bootstrap CI 与脱敏夹具
-├── tools/                           # runtime_check.py, security_check.py, perf_browser_check.py
-├── deploy/                          # 2C4G 生产 Dockerfile, docker-compose.yml, nginx.conf
-├── tests/                           # 37 项后端单元与全链路 ASGI 集成测试
-└── .github/workflows/ci.yml         # 前后端全门禁 CI 流水线
+│   ├── core/                 # 环境配置强校验、数据库连接、加解密、路径收敛与领域异常
+│   ├── models/ & schemas/    # ORM 持久化模型与 REST / SSE 接口数据结构
+│   ├── routers/ & services/  # FastAPI 路由、后台回合调度、文档解析、知识库、记忆与配额服务
+│   └── reverie_runtime/      # 独立纯 Python Agent 运行时内核（零 Web / ORM 依赖）
+│       ├── loop/             # 异步执行主循环、生命周期钩子、执行模式策略与协作式中断
+│       ├── session/          # 确定性上下文投影 derive_messages()、分级压缩与内存事件存储
+│       ├── llm/              # OpenAI / Anthropic 流式适配、工具调用容错拼装与模型画像计费
+│       ├── context_engine/   # 动态上下文注入、Skills 扫描加载、工作区规则与预设解析
+│       ├── tools/            # JSON 契约驱动的工具注册表、分级审批策略、内置工具集与 MCP 桥接
+│       ├── sandbox/          # 工作区路径隔离、磁盘配额、本地受限进程与沙箱 Worker 客户端
+│       └── data/             # 系统提示词、工具 JSON Schema、命令策略与预置技能库
+├── frontend/                 # React 19 + TypeScript + Tailwind CSS v4 三栏工作台客户端
+├── sandbox_worker/           # 生产环境常驻无网沙箱容器守护进程（Unix Socket + Bubblewrap）
+├── deploy/                   # Docker Compose 生产编排、Dockerfile 与 Nginx 配置
+├── eval/                     # 直接调用 reverie_runtime 驱动的离线评测与轨迹复现套件
+├── tools/                    # 本地启动脚本以及运行时、安全与浏览器渲染自检工具
+└── tests/                    # 内核、网关与跨层行为自动化测试集
 ```
-
-</details>
 
 ---
 
-## 开源协议与使用说明
+## ⚙️ Agent 工作机制
 
-- 本项目基于 [MIT License](./LICENSE) 开源发布。
-- **评测数据合规声明**：仓库严守 BrowseComp-Plus 官方防泄漏要求，不包含任何受 Canary 保护的明文题面、标准答案或原始语料；如需本地复现完整评测，请按上述命令自行从 HuggingFace 拉取并在本地被忽略的 `var/eval/` 目录中解密运行。
-- **安全部署提示**：向公网开放实例前，请务必启用 HTTPS、配置独立强随机 `REVERIE_JWT_SECRET` 与 `REVERIE_BYOK_MASTER_KEY`，并始终在 `REVERIE_ENV=prod` 下配合 `network_mode: none` 的 `sandbox-worker` 容器运行。
+在静态分层之上，Reverie 的动态运行机制围绕三个核心环节协同工作：
+
+### 与连接解耦的后台回合与事件落库
+
+用户在界面发送提问或提交审批决策后，HTTP 请求不会阻塞等待整轮任务结束，而是由 `TurnManager` 在服务端启动独立的后台异步任务驱动内核主循环，并通过有界队列向前端 SSE 连接持续推送增量事件；另一条用户级全局事件流则负责跨窗口同步会话状态与工作区文件变更。
+
+主循环产出的所有事件均遵循**先落库、后推送（Write-Ahead Yield）**原则：用户输入、流式推理片段、工具执行结果与用量记录都会先写入 `EventStore` 并获得单调递增序号，随后再交由网关向外广播。因此，页面刷新或短暂断网不会中断正在推进的任务，客户端重连后携带最后已知序号即可补齐缺失事件并恢复实时流。
+
+### 基于生命周期钩子的单步推进与容错
+
+内核主循环本身保持精简，将策略逻辑挂载在五个明确的生命周期钩子点上：回合开始前对齐工作区规则文件、已启用记忆与自动触发技能；单步推理前估算上下文预算并按需执行压缩；工具调用前校验当前执行模式锁与权限策略；工具返回后隔离异常并转存超长输出；模型准备结束回答前核验目标模式下的验收条件。
+
+在单步执行层面，同一批次内互不冲突的多个只读工具调用会并发执行以降低多文件探查延迟。针对模型在生成长代码参数时偶发的未转义控制字符，或因触及单次输出上限导致的 JSON 截断，工具注册表会区分语法瑕疵与长度截断并向模型返回明确的拆分写入提示，避免模型陷入原样重试循环。
+
+### 协程挂起与现场恢复
+
+当某个工具调用触发人工审批、计划模式提交方案等待确认、或 Agent 调用 `ask_user` 请求用户澄清时，内核不会挂着阻塞线程空等用户输入，而是将待决请求写入事件日志并直接结束当前运行协程以释放资源。待用户在界面作出批准、拒绝或补充回答后，`resume_turn()` 从事件日志重建中断点现场，继续处理同批次剩余未决调用并无缝接回后续推理循环。
+
+---
+
+<a id="engineering"></a>
+## 💡 工程设计亮点
+
+### 🧾 1. 不可变事件日志与兼顾前缀缓存的确定性投影
+
+在多轮 Agent 应用中，若直接在数据库里原地增删改一份可变的 `messages` 消息数组，一旦同时面对**断线增量续接**、**中途激活技能或工作区规范**、**长会话压缩**以及**按轮次还原请求快照**等需求，不仅容易导致前后端视图与实际请求失步，还会因为频繁改动请求前部内容，致使大模型服务商的前缀缓存（Prefix Cache）反复失效，推高首字延迟与调用成本。
+
+Reverie 以只追加、不原地篡改的 `SessionEvent` 日志作为唯一事实源，所有发往模型的消息统一由纯函数 `derive_messages(log)` 单遍扫描派生：
+
+- **单一事件事实源与非破坏性演进**：无论是前端对话视图渲染、断线后按序号增量补齐、复制会话副本，还是上下文压缩后建立新基线，均在同一条追加式事件流上通过纯函数折叠完成，原始历史事件始终完整保留（内核投影层与后端接口亦在此基础上预留了基于墓碑事件的非破坏性区间裁剪与指定序号派生能力）。
+- **静态前缀锁定与尾部动态注入**：系统核心指令、按固定文件名顺序加载的工具 JSON Schema 以及技能摘要目录在会话建立时固定于头部快照，跨轮保持字节级一致以复用服务商前缀缓存。运行中途新激活的技能正文、模式切换指令与更新后的工作区规范，全部作为 `context/injected` 事件追加在发生轮次的邻近尾部，不反向修改头部的 `system` 消息。
+- **中断孤儿调用自动补齐**：若某次工具执行因进程重启或手动中断而缺少配对的 `tool/result`，投影器在重放时会自动补齐明确的中断占位结果，防止上游模型接口因孤立的 `tool_call` 返回协议错误而卡死会话。
+
+前端右侧面板的「请求明细」直接复用同一套投影结构生成，使界面展示的每个上下文积木与缓存命中状态都与实际请求保持一致。
+
+### 🗜️ 2. 面向长任务的分级上下文治理
+
+连续的代码搜索、测试输出与网页抓取很容易在十余步内占满上下文窗口；但如果每轮对话都主动删减几条旧消息，同样会破坏原本稳定的前缀缓存。
+
+Reverie 将上下文治理拆分为平时不扰动前缀的分级机制：
+
+- **单次超长输出即时外置**：当单次工具返回内容超出内联阈值时，步后钩子立即将完整输出写入工作区 `.artifacts/` 目录，上下文中仅保留头部预览与文件相对路径；模型确需深入查看时，可通过 `read` 工具按行分段读取。
+- **按需触发的两步压缩**：在未触及窗口预算阈值前，历史消息保持原状以持续命中前缀缓存。一旦估算体积越过阈值（或由用户手动触发压缩），系统优先执行**零模型调用的早期工具观测批量折叠**，将较早轮次中体积较大的工具输出替换为紧凑摘要指针；若释放空间仍不足，再在保留最近完整交互轮次的安全边界处调用模型生成包含用户目标、已核实进展、关键决策与待办事项的**结构化交接摘要**，以一条 `compaction/summary` 基线事件追加到日志中，原始事件依然完整留存。
+
+### 🔒 3. 不暴露 Docker Socket 的沙箱隔离与分级命令策略
+
+支持命令执行的自托管 Agent 服务面临一个常见的安全权衡：若让 Web 后端容器直接挂载宿主机的 `/var/run/docker.sock` 来按需启停临时沙箱容器，一旦后端出现漏洞，攻击者即可借助 Docker Socket 获取等同于宿主机的 root 权限。
+
+Reverie 在生产部署中采用**常驻无网 Worker 容器 + Unix Domain Socket 通信**的分离设计：
+
+- **断网容器与双层进程隔离**：`sandbox-worker` 作为独立容器常驻运行，开启 `network_mode: none` 切断内外网访问，配合只读根文件系统、清空 Linux Capabilities 以及严格的进程数与内存上限；后端仅通过共享卷内的 Unix Socket 发送结构化执行指令，无需接触宿主机 `docker.sock`。在容器内部，守护进程进一步通过 Bubblewrap（`bwrap`）与 `setrlimit` 隔离每次命令执行的命名空间与资源配额，并在超时后整树清理进程组。
+- **命令语义识别与子代理防死锁**：在容器隔离之上，权限策略会对命令参数与工作目录进行词法和路径收敛校验，仅在路径合法且参数明确属于只读检视（或受控档位下的安全测试参数）时自动放行。当主会话委派子代理后台运行时，子会话自动切换为 `StrictApprovalPolicy`——任何需要弹窗等待人工确认的操作都会被立即转换为结构化拒绝反馈返回给子模型，引导其改用只读方式或交回主会话处理，防止父子回合互相等待造成死锁。
+
+### 🌐 4. 双层文档理解与连接级外部请求防护
+
+在资料研读场景中，要求所有上传文档必须先完成切片和向量化才能提问，既拉长了准备链路，也容易在核对跨段表格或上下文细节时丢失原文邻近结构。
+
+- **结构化预解析与按需混合检索结合**：上传 PDF 或 DOCX 后，后端通过独立进程池提取排版层次并生成保留页码锚点的 `.parsed/<文档名>.md` 与目录索引。Agent 立即可用 `glob`、`grep` 与 `read` 完成关键词定位和上下文精读；当项目文档规模扩大、需要跨文档概念召回时，开启项目知识库即可直接复用已解析文本切片入库，由 PostgreSQL `pgvector` 向量检索与 `tsvector` 全文检索并行召回、经倒数秩融合（RRF）与云端 Rerank 精排后返回精确到页码的引用片段。
+- **底层连接级防 SSRF 与 DNS Rebinding**：针对外部网页抓取（`web_fetch`）与用户自定义模型端点探测，单纯依赖请求前的 URL 校验无法防御恶意域名在建连瞬间将 DNS 解析切换至环回地址、内网网段或云元数据地址。Reverie 通过自定义 `httpx` 异步传输层在建立 Socket 连接前实时解析并校验目标 IP，校验通过后直连该 IP，同时禁用自动重定向改为逐跳手动复验，收敛服务端请求伪造风险。
+
+---
+
+## 🧰 技术栈
+
+| 层次 | 主要技术 | 职责说明 |
+|---|---|---|
+| **前端客户端** | React 19 · TypeScript · Vite 6 · Tailwind CSS v4 · Zustand · PDF.js | 三栏工作台界面、事件投影状态管理、流式批量渲染与双视图 PDF 阅读器 |
+| **运行时内核** | Python 3.12+ · `httpx` · `mcp` · `tiktoken` | 独立 `reverie_runtime` 引擎、OpenAI / Anthropic 双协议流式适配、上下文投影压缩与 MCP 客户端桥接 |
+| **后端服务** | FastAPI · SQLAlchemy 2.0 (Async) · Alembic · Pydantic v2 | REST / SSE 网关、后台回合调度、Argon2 密码哈希与 AES-256-GCM 密钥加解密 |
+| **文档与检索** | `pymupdf4llm` · `python-docx` · `ripgrep` · `pgvector` | PDF / DOCX 结构化解析、高速工作区全文搜索、向量与全文混合召回 |
+| **存储与协调** | PostgreSQL 16 (`pgvector`) · Redis 7 · SQLite (`aiosqlite`) | 生产环境事件持久化、向量/全文索引、分布式租约与中断广播；本地开发自动切换为 SQLite 与内存协调器 |
+| **部署与沙箱** | Docker Compose · Nginx · Bubblewrap (`bwrap`) | 多容器生产编排、TLS 终结与静态资源托管、`network_mode: none` 常驻无网沙箱容器 |
+
+---
+
+<a id="deployment"></a>
+## 🐳 部署与配置
+
+[`deploy/docker-compose.yml`](deploy/docker-compose.yml) 提供了面向单机自托管的完整容器编排，包含 `nginx`、`migrate`（自动执行 Alembic 数据库迁移）、`backend`、`sandbox-worker`、`postgres`（`pgvector:pg16`）与 `redis` 六个服务。各容器均设定了明确的 CPU 与内存上限，可在 **2 核 4 GB 内存**的 Linux 主机上稳定部署运行。
+
+### 容器化生产部署步骤
+
+1. **构建前端静态资源并准备证书**：Nginx 容器直接挂载前端构建产物与 TLS 证书文件。先在宿主机（或构建流水线）生成 `frontend/dist`，并将证书放置于 `deploy/certs/fullchain.pem` 与 `deploy/certs/privkey.pem`（若在内网或前置反向代理后以纯 HTTP 运行，请先相应调整 [`deploy/nginx.conf`](deploy/nginx.conf)）：
+   ```bash
+   npm --prefix frontend install
+   npm --prefix frontend run build
+   ```
+2. **配置生产环境变量**：将仓库根目录的 [`.env.example`](.env.example) 复制为 `.env`，填入强随机密钥、数据库密码与允许的跨域来源。生产模式下后端启用启动强校验——若检测到默认占位密钥、未开启 `REVERIE_COOKIE_SECURE` 或试图将沙箱降级为 `local` 模式，服务将直接拒绝启动：
+   ```bash
+   cp .env.example .env
+   # 可使用 openssl rand -hex 32 生成 REVERIE_JWT_SECRET 与 REVERIE_BYOK_MASTER_KEY
+   ```
+3. **构建并拉起服务栈**：
+   ```bash
+   docker compose -f deploy/docker-compose.yml up -d --build
+   ```
+
+### 主要配置项说明
+
+完整配置项定义位于 [`.env.example`](.env.example) 与 [`backend/core/config.py`](backend/core/config.py)：
+
+- **准入控制与首个管理员引导**：`REVERIE_ENV=prod` 下默认要求凭邀请码注册。首次部署时可在 `.env` 中配置 `REVERIE_ADMIN_BOOTSTRAP_INVITE` 设定一次性管理员引导邀请码；完成首个管理员注册后，即可通过管理员接口按需签发带初始额度的普通邀请码。
+- **平台默认模型与个人 BYOK**：可通过 `REVERIE_DEFAULT_LLM_*` 配置平台默认模型端点，供未绑定个人密钥的受邀账号在试用额度内使用；个人或小团队自托管也可将其留空，登录后直接在「设置 → 模型服务」中添加个人 API Key。
+- **可选混合知识库与联网搜索**：配置 `REVERIE_EMBEDDING_*` 与 `REVERIE_RERANK_*` 后可启用项目语义知识库索引；联网搜索支持在环境变量或用户设置面板中配置 SearXNG、Tavily、Bocha（博查）或 Exa 等检索源。
+
+### 🛡️ 安全与运行边界
+
+> [!IMPORTANT]
+> `tools/dev_local.py` 默认使用的 `local` 沙箱模式通过宿主机受限子进程运行，仅面向本地单人开发调试，**不应用于对公网开放的多用户托管环境**。生产环境请使用 `REVERIE_SANDBOX_MODE=worker`，将命令执行隔离在断网、只读根文件系统的独立 `sandbox-worker` 容器及 Bubblewrap 命名空间内。
+
+- **外部接口数据流向**：所有会话事件日志、项目文件与加密密钥均保存在自托管数据库与本地磁盘中；但对话上下文、开启语义建库时的文档切片以及联网搜索查询词，会发送至你所配置的第三方模型或检索服务接口。
+
+---
+
+## 📌 项目状态与能力边界
+
+Reverie 目前已完成核心运行时、三栏交互工作台、多模式协作、无网沙箱容器以及生产编排方案的开发与测试闭环，可作为个人日常编码与资料研究的自托管主力工作台，或面向小范围团队通过邀请码共享部署。
+
+使用或二次开发前，建议留意以下当前能力边界：
+
+- **可选能力的外部接口依赖**：基础对话、工作区文件自主检索（`glob` / `grep` / `read`）与 PDF / DOCX 结构化解析均可直接运行；项目级语义知识库（Hybrid RAG）与实时联网搜索（`web_search`）则依赖外部 Embedding / Rerank 或搜索引擎接口。
+- **模态覆盖范围**：当前交互流主要围绕源代码、结构化数据表与文本文档（含 PDF / DOCX 提取）构建，尚未将原生多模态图像理解或实时语音交互纳入主工作流。
+- **团队协作定位**：系统提供多账号登录、邀请码配额与每用户独立项目空间，但不包含多人实时协同编辑同一文件或面向大型组织的细粒度 RBAC 权限体系。
+
+---
+
+## 🙏 参考与致谢
+
+Reverie 的前后端工作台与 `reverie_runtime` 运行时内核均为独立设计与实现。开发过程中参考了以下开源项目，特此致谢：
+
+- [openai/codex](https://github.com/openai/codex)
+- [badlogic/pi-mono](https://github.com/badlogic/pi-mono)
+- [anomalyco/opencode](https://github.com/anomalyco/opencode)
+- [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)
+- [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)
+
+同时感谢 FastAPI、SQLAlchemy、Pydantic、React、Tailwind CSS、pgvector、PyMuPDF 与 Bubblewrap 等开源项目及社区维护者提供的底层技术支撑。
+
+---
+
+## 📄 开源协议
+
+本项目采用 [MIT License](LICENSE) 开源。
