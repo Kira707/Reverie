@@ -372,6 +372,7 @@ Reverie's frontend workbench and `reverie_runtime` kernel are independently desi
 - [anomalyco/opencode](https://github.com/anomalyco/opencode)
 - [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)
 - [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)
+- [lauxian5520/Apocalypse](https://github.com/lauxian5520/Apocalypse)
 
 We also thank the maintainers and communities behind FastAPI, SQLAlchemy, Pydantic, React, Tailwind CSS, pgvector, PyMuPDF, and Bubblewrap.
 

@@ -372,6 +372,7 @@ Reverie 的前后端工作台与 `reverie_runtime` 运行时内核均为独立�
 - [anomalyco/opencode](https://github.com/anomalyco/opencode)
 - [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)
 - [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness)
+- [lauxian5520/Apocalypse](https://github.com/lauxian5520/Apocalypse)
 
 同时感谢 FastAPI、SQLAlchemy、Pydantic、React、Tailwind CSS、pgvector、PyMuPDF 与 Bubblewrap 等开源项目及社区维护者提供的底层技术支撑。
 
