@@ -118,6 +118,29 @@ def _reset_dev_state() -> None:
     print("已清空本地开发数据（var/dev.sqlite 与 var/dev-workspaces）。", flush=True)
 
 
+def _mount_frontend_dist(app, dist_dir: Path) -> None:
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse
+
+    dist_root = dist_dir.resolve()
+    index_file = dist_root / "index.html"
+    if not index_file.is_file():
+        raise FileNotFoundError(
+            f"未找到前端构建产物 {index_file}，请先运行 `npm --prefix frontend run build`。"
+        )
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        cleaned = full_path.lstrip("/")
+        if cleaned:
+            candidate = (dist_root / cleaned).resolve()
+            if candidate.is_relative_to(dist_root) and candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(index_file)
+
+
 def _run_backend_server(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -151,6 +174,12 @@ def _run_backend_server(args: argparse.Namespace) -> int:
         auto_init_schema=True,
     )
     app = create_app(settings=settings, coordinator=InMemoryCoordinator())
+    if getattr(args, "serve_dist", False):
+        _mount_frontend_dist(app, ROOT / "frontend" / "dist")
+        print(
+            f"[Single-Port] 已同源托管 frontend/dist -> http://{args.host}:{args.backend_port}",
+            flush=True,
+        )
     print(
         f"[Backend] SQLite={DEV_DB_PATH.relative_to(ROOT).as_posix()} | "
         f"Endpoint={settings.default_llm_base_url} | Model={settings.default_llm_model} | "
@@ -171,6 +200,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help=f"平台默认 LLM 端点（默认 {DEFAULT_BASE_URL}）")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"平台默认模型名（默认 {DEFAULT_MODEL}）")
     parser.add_argument("--backend-only", action="store_true", help="仅启动后端，不启动 Vite 前端")
+    parser.add_argument("--serve-dist", action="store_true", help="单端口模式：由后端同源托管 frontend/dist（适合内网穿透分享）")
     parser.add_argument("--reset", action="store_true", help="启动前清空 var/dev.sqlite 与 var/dev-workspaces")
     parser.add_argument("--open", dest="open_browser", action="store_true", help="就绪后自动打开默认浏览器")
     parser.add_argument("--serve-backend-internal", action="store_true", help=argparse.SUPPRESS)
@@ -194,7 +224,7 @@ def main() -> int:
         print(f"错误：后端端口 {args.host}:{args.backend_port} 已被占用，请更换 --backend-port 或停止旧进程。", file=sys.stderr)
         return 1
 
-    if args.backend_only:
+    if args.backend_only or args.serve_dist:
         return _run_backend_server(args)
 
     if _port_in_use(args.host, args.frontend_port):
