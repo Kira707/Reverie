@@ -28,3 +28,11 @@ frontend/dist/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local agent tooling & internal docs
+docs/
+.agents/
+.kiro/
+.claude/
+.playwright-cli/
+skills-lock.json
